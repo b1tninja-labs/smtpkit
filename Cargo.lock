@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "berkit"
+version = "0.1.0"
+
+[[package]]
 name = "mxkit-core"
 version = "0.1.0"
 
@@ -11,6 +15,13 @@ name = "mxkit-message"
 version = "0.1.0"
 dependencies = [
  "mxkit-core",
+]
+
+[[package]]
+name = "pemkit"
+version = "0.1.0"
+dependencies = [
+ "berkit",
 ]
 
 [[package]]
@@ -26,4 +37,34 @@ version = "0.1.0"
 dependencies = [
  "mxkit-message",
  "smtpkit",
+ "tlskit",
+ "tlskit-io",
+ "tlskit-pki",
+]
+
+[[package]]
+name = "tlskit"
+version = "0.2.0"
+
+[[package]]
+name = "tlskit-io"
+version = "0.2.0"
+dependencies = [
+ "tlskit",
+]
+
+[[package]]
+name = "tlskit-pki"
+version = "0.2.0"
+dependencies = [
+ "pemkit",
+ "tlskit",
+ "x509kit",
+]
+
+[[package]]
+name = "x509kit"
+version = "0.1.0"
+dependencies = [
+ "berkit",
 ]

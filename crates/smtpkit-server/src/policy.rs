@@ -42,6 +42,10 @@ pub struct Settings {
     pub hostname: Domain,
     /// The addresses to listen on.
     pub listen: Vec<SocketAddr>,
+    /// Addresses that speak TLS from the first octet (RFC 8314 section 3.3).
+    pub listen_tls: Vec<SocketAddr>,
+    /// The PEM certificate chain and private key; without them no TLS is offered.
+    pub tls: Option<(PathBuf, PathBuf)>,
     /// The directory of the delivery store.
     pub store: PathBuf,
     /// Largest message accepted, in octets.
@@ -136,6 +140,9 @@ struct Draft {
     seen: HashSet<String>,
     hostname: Option<Domain>,
     listen: Vec<SocketAddr>,
+    listen_tls: Vec<SocketAddr>,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
     store: Option<PathBuf>,
     max_message_size: Option<usize>,
     limits: LimitsConfig,
@@ -176,6 +183,16 @@ impl Draft {
                 }
                 self.listen.push(address);
             }
+            "listen-tls" => {
+                let address = value.parse().map_err(|_| Problem::BadValue)?;
+                if self.listen_tls.contains(&address) {
+                    return Err(Problem::Repeated);
+                }
+                if self.listen_tls.len() >= MAX_LISTEN {
+                    return Err(Problem::BadValue);
+                }
+                self.listen_tls.push(address);
+            }
             _ => self.single(number, key, value)?,
         }
         Ok(())
@@ -187,11 +204,10 @@ impl Draft {
         match key {
             "hostname" => self.hostname = Some(domain_name(value)?),
             "store" => {
-                if value.is_empty() || value.len() > MAX_STORE_PATH || value.contains('\0') {
-                    return Err(Problem::BadValue);
-                }
-                self.store = Some(PathBuf::from(value));
+                self.store = Some(path(value)?);
             }
+            "tls-certificate" => self.certificate = Some(path(value)?),
+            "tls-key" => self.key = Some(path(value)?),
             "postmaster" => self.postmaster = Some((number, account(value)?)),
             "max-message-size" => {
                 let size = integer(value, MIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE)?;
@@ -236,6 +252,12 @@ impl Draft {
             return Err(missing("listen"));
         }
         let store = self.store.ok_or_else(|| missing("store"))?;
+        let tls = match (self.certificate, self.key) {
+            (Some(certificate), Some(key)) => Some((certificate, key)),
+            (None, None) if self.listen_tls.is_empty() => None,
+            (None, _) => return Err(missing("tls-certificate")),
+            (_, None) => return Err(missing("tls-key")),
+        };
         if self.domains.is_empty() {
             return Err(missing("domain"));
         }
@@ -270,6 +292,8 @@ impl Draft {
         Ok(Settings {
             hostname,
             listen: self.listen,
+            listen_tls: self.listen_tls,
+            tls,
             store,
             max_message_size: self.max_message_size.unwrap_or(DEFAULT_MESSAGE_SIZE),
             policy: Policy {
@@ -280,6 +304,14 @@ impl Draft {
             limits: self.limits,
         })
     }
+}
+
+/// The rest of a line as a path.
+fn path(value: &str) -> Result<PathBuf, Problem> {
+    if value.is_empty() || value.len() > MAX_STORE_PATH || value.contains('\0') {
+        return Err(Problem::BadValue);
+    }
+    Ok(PathBuf::from(value))
 }
 
 /// A domain name, not an address literal.

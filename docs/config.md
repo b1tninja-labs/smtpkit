@@ -33,6 +33,16 @@ max-per-peer 10
 command-timeout 300
 ```
 
+## TLS
+
+With `tls-certificate` and `tls-key`, the `listen` addresses offer `STARTTLS` and `listen-tls` addresses expect TLS at
+once. TLS is never required: a server that receives mail for a public domain has to take it in clear text from a sender
+that cannot do better. The files are read once, at start; restart after renewing a certificate. Keep the key readable
+only by the server's user. That the key belongs to the certificate is not checked at start.
+
+Use an ECDSA key (P-256). `tlskit`'s RSA signing has no blinding, so its timing may tell a patient attacker about an
+RSA key; the server warns at start. A sender too old to offer the extended main secret fails the TLS 1.2 handshake.
+
 ## Keys
 
 | Key | Value | Occurs | Default |
@@ -40,6 +50,9 @@ command-timeout 300
 | `hostname` | domain name of this server | once, required | |
 | `listen` | address and port, IPv6 in brackets | 1 to 64, required | |
 | `store` | directory of the delivery store, the rest of the line | once, required | |
+| `tls-certificate` | PEM file, the certificate chain, leaf first, the rest of the line | once, with `tls-key` | none: no TLS |
+| `tls-key` | PEM file, the unencrypted private key (RSA, or ECDSA P-256 or P-384) | once, with `tls-certificate` | none |
+| `listen-tls` | address and port that speaks TLS from the first octet (RFC 8314 section 3.3) | 0 to 64; needs the two keys above | |
 | `domain` | a local domain | one or more, required | |
 | `mailbox` | `local@domain` | any number | |
 | `alias` | `local@domain` and the mailbox it delivers to | any number | |

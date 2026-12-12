@@ -2,11 +2,7 @@
 
 // smtp.host.driver: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.tls"]
-fn host_tls() {
-    unimplemented!();
-}
+// smtp.host.tls: built, see ROADMAP.md.
 
 // smtp.host.recipients: built, see ROADMAP.md.
 

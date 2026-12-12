@@ -13,12 +13,15 @@ use crate::Account;
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
 use crate::store::Delivery;
+use crate::tls::{Identity, Received, Session, TlsError};
 use crate::trace::{TraceInfo, too_many_hops, trace_fields};
 
 /// How often a blocked read wakes to look at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(100);
 /// How long one write may block before the peer is given up on.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a TLS handshake may take, when the command timeout is not shorter.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Why the server could not start.
 #[derive(Debug)]
@@ -29,6 +32,8 @@ pub enum StartError {
     Config(ConfigError),
     /// No listen address was given.
     NoListener,
+    /// The certificate or key could not be used.
+    Tls(TlsError),
 }
 
 impl std::fmt::Display for StartError {
@@ -37,6 +42,7 @@ impl std::fmt::Display for StartError {
             Self::Io(e) => write!(f, "cannot listen: {e}"),
             Self::Config(e) => write!(f, "bad settings: {e}"),
             Self::NoListener => f.write_str("no listen address"),
+            Self::Tls(e) => write!(f, "cannot use TLS: {e}"),
         }
     }
 }
@@ -65,12 +71,15 @@ struct Shared {
     delivery: Arc<dyn Delivery>,
     stop: Arc<AtomicBool>,
     sequence: AtomicU64,
+    identity: Option<Identity>,
 }
 
 impl Shared {
-    fn config(&self) -> Config {
+    fn config(&self, implicit_tls: bool) -> Config {
         let mut config = Config::new(self.settings.hostname.clone());
         config.max_message_size = self.settings.max_message_size;
+        config.implicit_tls = implicit_tls;
+        config.starttls = self.identity.is_some() && !implicit_tls;
         config
     }
 
@@ -85,7 +94,8 @@ impl Shared {
 /// A bound server that has not yet started to accept.
 pub struct Host {
     shared: Arc<Shared>,
-    listeners: Vec<TcpListener>,
+    /// Each with whether it speaks TLS from the start.
+    listeners: Vec<(TcpListener, bool)>,
     limiter: Arc<Limiter>,
 }
 
@@ -99,20 +109,32 @@ impl Host {
         if settings.listen.is_empty() {
             return Err(StartError::NoListener);
         }
+        let identity = settings
+            .tls
+            .as_ref()
+            .map(|(certificate, key)| Identity::load(certificate, key))
+            .transpose()
+            .map_err(StartError::Tls)?;
+        if identity.as_ref().is_some_and(Identity::is_rsa) {
+            eprintln!("warning: RSA signing here has no blinding; prefer an ECDSA certificate");
+        }
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
             delivery,
             stop: Arc::new(AtomicBool::new(false)),
             sequence: AtomicU64::new(0),
+            identity,
         });
         // Fail now, not on the first connection.
-        Server::new(shared.config()).map_err(StartError::Config)?;
+        Server::new(shared.config(false)).map_err(StartError::Config)?;
         let mut listeners = Vec::new();
-        for address in &shared.settings.listen {
+        let plain = shared.settings.listen.iter().map(|a| (a, false));
+        let implicit = shared.settings.listen_tls.iter().map(|a| (a, true));
+        for (address, tls) in plain.chain(implicit) {
             let listener = TcpListener::bind(address)?;
             listener.set_nonblocking(true)?;
-            listeners.push(listener);
+            listeners.push((listener, tls));
         }
         Ok(Self {
             shared,
@@ -127,7 +149,7 @@ impl Host {
     ///
     /// The operating system's, when it cannot say.
     pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
-        self.listeners.iter().map(TcpListener::local_addr).collect()
+        self.listeners.iter().map(|(l, _)| l.local_addr()).collect()
     }
 
     /// A handle that stops [`run`](Self::run) from another thread.
@@ -141,11 +163,11 @@ impl Host {
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
         while !self.shared.stop.load(Ordering::SeqCst) {
             let mut idle = true;
-            for listener in &self.listeners {
+            for (listener, implicit) in &self.listeners {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         idle = false;
-                        threads.extend(self.start(stream, peer.ip()));
+                        threads.extend(self.start(stream, peer.ip(), *implicit));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     // Running out of descriptors and the like: report, and do not spin.
@@ -163,7 +185,7 @@ impl Host {
         }
     }
 
-    fn start(&self, mut stream: TcpStream, peer: IpAddr) -> Option<JoinHandle<()>> {
+    fn start(&self, mut stream: TcpStream, peer: IpAddr, implicit: bool) -> Option<JoinHandle<()>> {
         // Windows hands the listener's non-blocking mode on to the accepted socket.
         let prepared = stream
             .set_nonblocking(false)
@@ -174,10 +196,13 @@ impl Host {
         }
         let Ok(permit) = self.limiter.connect(peer, Instant::now()) else {
             // Best effort, on the accept thread: a few octets into an empty socket buffer.
-            if let Ok(mut server) = Server::new(self.shared.config()) {
-                let _ = server.take_output();
-                server.shutdown();
-                let _ = stream.write_all(&server.take_output());
+            // On a TLS port there is nothing a refused peer could read, so it is only dropped.
+            if !implicit {
+                if let Ok(mut server) = Server::new(self.shared.config(false)) {
+                    let _ = server.take_output();
+                    server.shutdown();
+                    let _ = stream.write_all(&server.take_output());
+                }
             }
             eprintln!("refused {peer}: connection limit");
             return None;
@@ -186,7 +211,7 @@ impl Host {
         thread::Builder::new()
             .name("smtp-connection".into())
             .spawn(move || {
-                if let Err(e) = serve(&shared, &permit, stream, peer) {
+                if let Err(e) = serve(&shared, &permit, stream, peer, implicit) {
                     eprintln!("connection from {peer} ended: {e}");
                 }
             })
@@ -196,24 +221,40 @@ impl Host {
 }
 
 /// One connection, from greeting to close.
-fn serve(shared: &Shared, permit: &Permit, mut stream: TcpStream, peer: IpAddr) -> io::Result<()> {
-    let limits = &shared.settings.limits;
-    let Ok(mut server) = Server::new(shared.config()) else {
+fn serve(
+    shared: &Shared,
+    permit: &Permit,
+    mut stream: TcpStream,
+    peer: IpAddr,
+    implicit: bool,
+) -> io::Result<()> {
+    let Ok(mut server) = Server::new(shared.config(implicit)) else {
         return Ok(());
     };
     let mut accounts: Vec<Account> = Vec::new();
     let mut buffer = vec![0u8; 16 * 1024];
     // When the current wait began: the last reply for a command, the last octets for data.
     let mut waiting_since = Instant::now();
-    let mut floor: Option<RateFloor> = None;
+    let mut clock = Clock::default();
     let mut counted = 0;
+    let mut tls = if implicit {
+        Some(new_session(shared)?)
+    } else {
+        None
+    };
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             server.shutdown();
         }
-        while let Some(event) = server.poll() {
-            answer(shared, permit, &mut server, event, peer, &mut accounts);
-        }
+        let suite = tls.as_ref().and_then(Session::suite);
+        let start_tls = answer_events(
+            shared,
+            permit,
+            &mut server,
+            peer,
+            suite.as_deref(),
+            &mut accounts,
+        );
         while counted < server.commands_received() {
             counted += 1;
             if permit.command(Instant::now()).is_err() {
@@ -221,46 +262,187 @@ fn serve(shared: &Shared, permit: &Permit, mut stream: TcpStream, peer: IpAddr) 
                 break;
             }
         }
-        let output = server.take_output();
-        if !output.is_empty() {
+        // While the handshake of a TLS port runs, the greeting waits in the server.
+        if tls.as_ref().is_none_or(Session::is_established) {
+            let output = server.take_output();
+            if !output.is_empty() {
+                send(&mut stream, tls.as_mut(), &output)?;
+                waiting_since = Instant::now();
+            }
+        }
+        if start_tls {
+            // The 220 has gone out in clear; everything after it is TLS.
+            let output = server.take_output();
             stream.write_all(&output)?;
+            tls = Some(new_session(shared)?);
             waiting_since = Instant::now();
         }
         if server.is_closed() {
+            if let Some(session) = &mut tls {
+                session.close();
+                stream.write_all(&session.take_output())?;
+            }
             return Ok(());
         }
-        let now = Instant::now();
-        if server.is_receiving_data() {
-            let floor = floor.get_or_insert_with(|| RateFloor::new(limits, now));
-            if now.duration_since(waiting_since) > limits.data_timeout || floor.too_slow(now) {
+        match clock.check(shared, &server, tls.as_ref(), waiting_since) {
+            Deadline::Running => {}
+            Deadline::Expired => {
                 server.shutdown();
                 continue;
             }
-            floor.checkpoint(now);
-        } else {
-            floor = None;
-            if now.duration_since(waiting_since) > limits.command_timeout {
-                server.shutdown();
-                continue;
-            }
+            // Mid-handshake there is nothing that can be said.
+            Deadline::Handshake => return Ok(()),
         }
-        match stream.read(&mut buffer) {
+        let n = match stream.read(&mut buffer) {
             Ok(0) => return Ok(()),
-            Ok(n) => {
-                if server.is_receiving_data() {
-                    waiting_since = Instant::now();
-                    if let Some(floor) = &mut floor {
-                        floor.record(n as u64);
-                    }
-                }
-                server.receive(&buffer[..n]);
-            }
+            Ok(n) => n,
             Err(e)
                 if matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                continue;
+            }
             Err(e) => return Err(e),
+        };
+        let decrypted;
+        let mut closing = false;
+        let data = match &mut tls {
+            None => &buffer[..n],
+            Some(session) => {
+                let received = decrypt(&mut stream, session, &mut server, &buffer[..n])?;
+                if received.established {
+                    waiting_since = Instant::now();
+                }
+                closing = received.closed;
+                decrypted = received.plaintext;
+                &decrypted[..]
+            }
+        };
+        if !data.is_empty() {
+            if server.is_receiving_data() {
+                waiting_since = Instant::now();
+                clock.record(data.len());
+            }
+            server.receive(data);
+        }
+        if closing {
+            // Nothing that arrived with the closure can be answered.
+            return Ok(());
+        }
+    }
+}
+
+/// What the time says about a connection.
+enum Deadline {
+    Running,
+    /// A command or data wait is over: say 421.
+    Expired,
+    /// The TLS handshake took too long.
+    Handshake,
+}
+
+/// The deadlines of one connection.
+#[derive(Default)]
+struct Clock {
+    floor: Option<RateFloor>,
+}
+
+impl Clock {
+    fn check(
+        &mut self,
+        shared: &Shared,
+        server: &Server,
+        tls: Option<&Session>,
+        waiting_since: Instant,
+    ) -> Deadline {
+        let limits = &shared.settings.limits;
+        let now = Instant::now();
+        let waited = now.duration_since(waiting_since);
+        if tls.is_some_and(|s| !s.is_established()) {
+            let limit = HANDSHAKE_TIMEOUT.min(limits.command_timeout);
+            if shared.stop.load(Ordering::SeqCst) || waited > limit {
+                return Deadline::Handshake;
+            }
+        } else if server.is_receiving_data() {
+            let floor = self
+                .floor
+                .get_or_insert_with(|| RateFloor::new(limits, now));
+            if waited > limits.data_timeout || floor.too_slow(now) {
+                return Deadline::Expired;
+            }
+            floor.checkpoint(now);
+        } else {
+            self.floor = None;
+            if waited > limits.command_timeout {
+                return Deadline::Expired;
+            }
+        }
+        Deadline::Running
+    }
+
+    fn record(&mut self, octets: usize) {
+        if let Some(floor) = &mut self.floor {
+            floor.record(octets as u64);
+        }
+    }
+}
+
+/// Pass arriving octets through TLS, send what TLS answers, and tell the server when a handshake completes.
+fn decrypt(
+    stream: &mut TcpStream,
+    session: &mut Session,
+    server: &mut Server,
+    ciphertext: &[u8],
+) -> io::Result<Received> {
+    let received = session.receive(ciphertext);
+    // Handshake flights, and the alert of a failure.
+    stream.write_all(&session.take_output())?;
+    if received.established {
+        // A TLS port has nothing to tell the server; after STARTTLS it forgets the clear text session.
+        let _ = server.tls_started();
+    }
+    Ok(received)
+}
+
+/// Answer everything the server asks. `true` when it asks for the TLS handshake to start.
+fn answer_events(
+    shared: &Shared,
+    permit: &Permit,
+    server: &mut Server,
+    peer: IpAddr,
+    cipher: Option<&str>,
+    accounts: &mut Vec<Account>,
+) -> bool {
+    let mut start_tls = false;
+    while let Some(event) = server.poll() {
+        if event == Event::StartTls {
+            start_tls = true;
+        } else {
+            answer(shared, permit, server, event, peer, cipher, accounts);
+        }
+    }
+    start_tls
+}
+
+fn new_session(shared: &Shared) -> io::Result<Session> {
+    let identity = shared
+        .identity
+        .as_ref()
+        .ok_or_else(|| io::Error::other("TLS is not configured"))?;
+    identity.session().map_err(io::Error::other)
+}
+
+/// Write protocol octets, through TLS when the connection has it.
+fn send(stream: &mut TcpStream, tls: Option<&mut Session>, data: &[u8]) -> io::Result<()> {
+    match tls {
+        None => stream.write_all(data),
+        Some(session) => {
+            if !session.send(data) {
+                return Err(io::Error::other("TLS can no longer send"));
+            }
+            stream.write_all(&session.take_output())
         }
     }
 }
@@ -276,6 +458,7 @@ fn answer(
     server: &mut Server,
     event: Event,
     peer: IpAddr,
+    cipher: Option<&str>,
     accounts: &mut Vec<Account>,
 ) {
     match event {
@@ -298,7 +481,7 @@ fn answer(
             }
         },
         Event::Message(message) => {
-            let verdict = take_message(shared, permit, server, &message, peer, accounts);
+            let verdict = take_message(shared, permit, server, &message, peer, cipher, accounts);
             accounts.clear();
             match verdict {
                 Ok(()) => {
@@ -311,7 +494,7 @@ fn answer(
                 }
             }
         }
-        // Neither is offered in the settings, so neither arrives; polling again would refuse them.
+        // `StartTls` is handled by the caller; `AUTH` is not offered, so it does not arrive.
         Event::StartTls | Event::Auth { .. } | Event::AuthResponse(_) => server.shutdown(),
     }
 }
@@ -323,6 +506,7 @@ fn take_message(
     server: &Server,
     message: &Message,
     peer: IpAddr,
+    cipher: Option<&str>,
     accounts: &[Account],
 ) -> Result<(), (u16, &'static str)> {
     if too_many_hops(&message.content) {
@@ -352,6 +536,7 @@ fn take_message(
         hostname: shared.settings.hostname.as_str(),
         extended: server.is_extended(),
         tls: server.is_tls(),
+        cipher,
         id: &id,
         return_path: return_path.as_deref(),
         recipient: recipient.as_deref(),

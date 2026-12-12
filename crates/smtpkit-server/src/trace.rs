@@ -39,6 +39,8 @@ pub struct TraceInfo<'a> {
     pub extended: bool,
     /// The message arrived inside TLS.
     pub tls: bool,
+    /// The TLS cipher suite, as its registered name or `0x` and four hex digits (RFC 8314 section 4.3).
+    pub cipher: Option<&'a str>,
     /// The queue identifier: an atom.
     pub id: &'a str,
     /// The reverse path without angle brackets; `None` is the null path `<>`.
@@ -92,6 +94,10 @@ pub fn trace_fields(info: &TraceInfo) -> Vec<u8> {
     }
     if let Some(to) = info.recipient.filter(|r| is_mailbox(r)) {
         clauses.push(format!("for <{to}>"));
+    }
+    // RFC 8314 section 4.3: the suite, as an additional clause after `for`.
+    if let Some(suite) = info.cipher.filter(|s| info.tls && is_atom(s)) {
+        clauses.push(format!("tls {suite}"));
     }
     if let Some(last) = clauses.last_mut() {
         last.push(';');

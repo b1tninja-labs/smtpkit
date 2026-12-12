@@ -11,7 +11,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Milestone | Ends with | State |
 |---|---|---|
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
-| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built without TLS, `AUTH`, submission, bounces and streaming |
+| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built without `AUTH`, submission, bounces and streaming |
 | M3 | the sending client, one transaction | built except AUTH and pipelining |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | open |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
@@ -57,12 +57,13 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | `smtp.host.driver`: a new crate with the only I/O: a listener and a server binary driving `Server` over sockets, with timeouts of at least 5 minutes per command and a 421 on shutdown. | RFC 5321 §3.8, §4.5.3.2.7 | `crates/smtpkit-server/tests/driver.rs::stopping_tells_open_connections_421` |
-| [open] | `smtp.host.tls`: `STARTTLS` and implicit TLS through `tlskit` with a certificate and key the operator supplies; blocked while `tlskit` calls its server roles test peers (D1). | RFC 3207 §4; RFC 8314 §3.3, §4; RFC 8997 | `crates/smtpkit/tests/roadmap_stubs.rs::host_tls` |
+| [ok] | `smtp.host.tls`: `STARTTLS` and implicit TLS through `tlskit` with a certificate and key the operator supplies. | RFC 3207 §4; RFC 8314 §3.3 | `crates/smtpkit-server/tests/tls.rs::starttls_delivers_and_the_trace_names_the_suite` |
 | [ok] | `smtp.host.recipients`: the binary takes its local domains and mailboxes from configuration, accepts postmaster for each, and relays for nobody unauthenticated. | RFC 5321 §4.5.1 | `crates/smtpkit-server/tests/driver.rs::nothing_is_relayed_and_unknown_mailboxes_are_refused` |
 | [ok] | `smtp.host.delivery`: a storage hook, and a first maildir-like store: 250 only after the message is durable, 451 when storing fails. | RFC 5321 §4.2.5, §6.1 | `crates/smtpkit-server/tests/driver.rs::success_is_said_only_after_the_store_succeeds_and_failure_is_temporary` |
 | [open] | `smtp.host.delivery.windows`: on Windows the rename into `new` and new directories are flushed too, so a power loss after 250 cannot lose the message (D7). | RFC 5321 §6.1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::delivery_windows` |
 | [ok] | `smtp.host.received`: a `Received` line is prepended with the date, the peer address, the `EHLO` name and the `with` type, and `Return-Path` on final delivery. | RFC 5321 §4.4; RFC 3848 §1; RFC 8314 §4.3 | `crates/smtpkit-server/tests/driver.rs::a_message_reaches_each_mailbox_with_trace_fields` |
-| [open] | `smtp.host.received.tls`: the trace line names the TLS cipher suite and the `with` types for TLS, authentication and `SMTPUTF8`. | RFC 8314 §4.3; RFC 3848 §1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::received_tls` |
+| [ok] | `smtp.host.received.tls`: a message received over TLS is marked `ESMTPS` and names the cipher suite. | RFC 8314 §4.3; RFC 3848 §1 | `crates/smtpkit-server/tests/tls.rs::starttls_delivers_and_the_trace_names_the_suite` |
+| [open] | `smtp.host.received.auth`: the `with` types for authenticated and `SMTPUTF8` sessions, once either is offered. | RFC 3848 §1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::received_auth` |
 | [ok] | `smtp.host.loops`: a message with 100 or more `Received` fields is refused. | RFC 5321 §6.3 | `crates/smtpkit-server/tests/driver.rs::a_looping_message_is_refused_and_not_stored` |
 | [ok] | `smtp.host.limits`: connections in total and per address, commands, messages and octets per time, and a minimum data rate are bounded. | RFC 5321 §7.8 | `crates/smtpkit-server/tests/driver.rs::too_many_connections_and_commands_are_answered_421` |
 | [ok] | `smtp.host.refuse`: a connection can be refused at the greeting with 554 or 521 while still answering `QUIT`. | RFC 5321 §3.1; RFC 7504 §3 | `crates/smtpkit/tests/server.rs::refused_at_the_greeting_serves_only_quit` |
@@ -102,11 +103,12 @@ The first use is hosting a server that receives mail, so the order is server fir
 
 ## Open owner decisions
 
-- **D1, TLS for a server on the internet.** `tlskit` documents `tls13_server` and `tls12_server` as test peers, not
-  hardened for internet exposure (its decision D3), and has no combined 1.3 and 1.2 server in the library. Options:
-  promote and harden the `tlskit` server roles; terminate TLS in a separate proxy and run `implicit_tls`; host
-  without TLS. Recommendation: take `tlskit` D3 and do the hardening, since `smtp.host.tls` and submission depend on
-  it. A TLS-terminating proxy is a stopgap for port 465 only; it cannot do `STARTTLS` on 25.
+- **D1, TLS for a server on the internet.** `STARTTLS` and implicit TLS are built. `tlskit`'s server engines had one
+  hostile-input review on 2026-12-12; its fixes (denial of service before the handshake among them) are on the local
+  `tlskit` branch `server-hardening` (`ebd8cc9`) and **not yet on `main`, which this workspace builds against**. No
+  external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
+  Recommendation: merge the branch before exposing the server, use an ECDSA key, and treat TLS here as opportunistic
+  transport encryption, not proof of anything.
 - **D2, the hosting crate (built 2026-12-12).** As recommended: a second crate here, `smtpkit-server` (std, library plus binary), so the
   protocol crate stays `no_std` without I/O.
 - **D3, bare CR or LF.** Built: 421 and close. The alternative, reading to the end of data and answering 554, keeps

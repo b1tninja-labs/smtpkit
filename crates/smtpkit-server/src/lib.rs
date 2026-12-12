@@ -5,6 +5,7 @@ pub mod driver;
 pub mod limits;
 pub mod policy;
 pub mod store;
+pub mod tls;
 pub mod trace;
 
 pub use account::{Account, AccountError};

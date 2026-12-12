@@ -13,8 +13,11 @@ SMTP in Rust, with no `unsafe` and no third-party dependency. Two crates:
 
 `docs/config.md` describes the settings file and `docs/store.md` where mail is put.
 
-**Not ready for the public internet.** There is no TLS, so mail arrives in clear text; no `AUTH` or submission; no
-SPF, DKIM, DMARC or spam filtering (`ROADMAP.md`). It has been tried against one other client, on loopback.
+With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port.
+
+**Not ready to be trusted on the public internet.** No `AUTH` or submission; no SPF, DKIM, DMARC or spam filtering;
+the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
+on loopback only. It expects `../mxkit` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
 
 ## Receiving, in your own program
 

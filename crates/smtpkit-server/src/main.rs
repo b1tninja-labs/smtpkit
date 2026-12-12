@@ -31,11 +31,21 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot read the settings: {e}"))?;
     let settings = Settings::parse(&text).map_err(|e| e.to_string())?;
     let store = DirStore::open(settings.store.clone()).map_err(|e| e.to_string())?;
+    let (plain, has_tls) = (settings.listen.len(), settings.tls.is_some());
     let host = Host::bind(settings, Arc::new(store)).map_err(|e| e.to_string())?;
-    for address in host.local_addrs().map_err(|e| e.to_string())? {
-        println!("listening on {address}");
+    for (i, address) in host
+        .local_addrs()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .enumerate()
+    {
+        // The plain listeners come first.
+        let kind = if i < plain { "" } else { " (TLS)" };
+        println!("listening on {address}{kind}");
     }
-    eprintln!("no TLS: mail arrives in clear text (ROADMAP.md, smtp.host.tls)");
+    if !has_tls {
+        eprintln!("no tls-certificate: mail arrives in clear text");
+    }
     if stop_on_eof {
         let stop = host.stop_handle();
         std::thread::spawn(move || {

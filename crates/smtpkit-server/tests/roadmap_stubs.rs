@@ -7,7 +7,7 @@ fn delivery_windows() {
 }
 
 #[test]
-#[ignore = "smtp.host.received.tls"]
-fn received_tls() {
+#[ignore = "smtp.host.received.auth"]
+fn received_auth() {
     unimplemented!();
 }
