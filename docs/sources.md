@@ -19,11 +19,11 @@ be checked before an extension is added.
 
 | Project | Read | Use here |
 |---|---|---|
-| `mailkit-core` | its sources | lines, dot-stuffing, base64 |
+| `mxkit-core` | its sources | lines, dot-stuffing, base64 |
 | `tlskit` | `README.md`, `PLAN.md`, `ROADMAP.md` in part | the server roles are documented as test peers (its D3): see this roadmap's D1 |
-| `mailkit-sasl` | nothing (being written) | `AUTH` mechanisms, later |
+| `mxkit-sasl` | nothing (being written) | `AUTH` mechanisms, later |
 
-## Wanted from `mailkit-core`
+## Wanted from `mxkit-core`
 
 - A recoverable over-long line: `LineBuffer` is poisoned by `TooLong`, so this server closes the connection where
   RFC 5321 would let it answer 500 and go on. Discarding up to the next CRLF, while still refusing a bare CR or LF,

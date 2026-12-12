@@ -38,4 +38,4 @@ Anything you do not accept is refused. `STARTTLS` and `AUTH` are handed to you a
 ## Documents
 
 `PLAN.md` design, `ROADMAP.md` obligations and owner decisions, `docs/rfc-map.md` the RFC spine. Build with the four
-commands in `AGENTS.md`; it expects `../mailkit` beside this repository. Apache-2.0.
+commands in `AGENTS.md`; it expects `../mxkit` beside this repository. Apache-2.0.

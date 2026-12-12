@@ -1,6 +1,6 @@
 //! A small deterministic sweep of garbage through every parser and both state machines: no panic.
 
-use mailkit_core::LineBuffer;
+use mxkit_core::LineBuffer;
 use smtpkit::{
     Client, ClientConfig, Command, Config, DataReader, Domain, Event, Extensions, Mailbox,
     Recipient, ReplyParser, Server, TlsPolicy, Transaction, xtext_decode,

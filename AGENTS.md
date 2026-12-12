@@ -1,7 +1,7 @@
 # Instructions for coding agents
 
 `smtpkit` is a Rust workspace (edition 2024, MSRV 1.85): a sans-I/O SMTP client and server protocol library.
-Lines, dot-stuffing and base64 come from `../mailkit/crates/mailkit-core`; do not copy them here.
+Lines, dot-stuffing and base64 come from `../mxkit/crates/mxkit-core`; do not copy them here.
 `PLAN.md` is the design, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/rfc-map.md` the RFC
 spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project.
 

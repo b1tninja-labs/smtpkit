@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use mailkit_core::dot::{self, DotLine};
-use mailkit_core::{LineBuffer, LineError};
+use mxkit_core::dot::{self, DotLine};
+use mxkit_core::{LineBuffer, LineError};
 
 /// Longest line of message text, CRLF included and the stuffed dot not counted (RFC 5321 section 4.5.3.1.6).
 pub const MAX_TEXT_LINE: usize = 1000;

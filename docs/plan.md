@@ -7,7 +7,7 @@ authority on sequencing; `../ROADMAP.md` governs the work itself.
 
 ## Depends on
 
-- `mailkit-core` (path). Proposed, not yet used: `mailkit-sasl` for AUTH, `dnskit` for MX lookup, `tlskit` for STARTTLS in an I/O driver.
+- `mxkit-core` (path). Proposed, not yet used: `mxkit-sasl` for AUTH, `dnskit` for MX lookup, `tlskit` for STARTTLS in an I/O driver.
 
 ## Consumed by
 

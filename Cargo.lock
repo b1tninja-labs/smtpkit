@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "mailkit-core"
+name = "mxkit-core"
 version = "0.1.0"
 
 [[package]]
 name = "smtpkit"
 version = "0.1.0"
 dependencies = [
- "mailkit-core",
+ "mxkit-core",
 ]

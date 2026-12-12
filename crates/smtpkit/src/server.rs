@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use mailkit_core::{LineBuffer, LineError, base64};
+use mxkit_core::{LineBuffer, LineError, base64};
 
 use crate::address::{Domain, Mailbox, Recipient};
 use crate::command::{

@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use mailkit_core::base64;
+use mxkit_core::base64;
 
 use crate::address::{AddressError, Domain, Mailbox, PathArg, Recipient, take_path};
 use crate::param::Param;

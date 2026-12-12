@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use mailkit_core::{LineBuffer, LineError};
+use mxkit_core::{LineBuffer, LineError};
 
 /// Longest reply line, code and CRLF included (RFC 5321 section 4.5.3.1.5).
 pub const MAX_REPLY_LINE: usize = 512;

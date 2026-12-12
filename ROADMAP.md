@@ -65,7 +65,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [open] | `smtp.host.limits`: connections in total and per address, commands, messages and octets per time, and a minimum data rate are bounded. | RFC 5321 §7.8 | `crates/smtpkit/tests/roadmap_stubs.rs::host_limits` |
 | [open] | `smtp.host.refuse`: a connection can be refused at the greeting with 554 or 521 while still answering `QUIT`. | RFC 5321 §3.1; RFC 7504 §3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_refuse` |
 | [open] | `smtp.host.bounce`: a failure found after 250 sends one delivery report with the null reverse path. | RFC 5321 §4.4, §4.5.5; RFC 3464 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::host_bounce` |
-| [open] | `smtp.host.auth`: `AUTH` is finished with `mailkit-sasl` mechanisms against a credential hook, `PLAIN` over TLS first, with failed attempts limited. | RFC 4954 §4, §6 | `crates/smtpkit/tests/roadmap_stubs.rs::host_auth` |
+| [open] | `smtp.host.auth`: `AUTH` is finished with `mxkit-sasl` mechanisms against a credential hook, `PLAIN` over TLS first, with failed attempts limited. | RFC 4954 §4, §6 | `crates/smtpkit/tests/roadmap_stubs.rs::host_auth` |
 | [open] | `smtp.host.submission`: the submission listener requires authentication and fully qualified envelope domains, answering 554 otherwise. | RFC 6409 §4.2, §4.3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_submission` |
 | [open] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_stream` |
 
@@ -80,7 +80,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.client.starttls_injection`: plaintext after the 220 to `STARTTLS` ends the session. | RFC 3207 §6 | `crates/smtpkit/tests/client.rs::starttls_plaintext_injection_is_refused_by_the_client` |
 | [ok] | `smtp.client.requirements`: `SMTPUTF8`, `8BITMIME` and `SIZE` are checked before `MAIL`, `HELO` is the fallback, and content with bare CR or LF is never sent. | RFC 6531 §3.2; RFC 6152 §2; RFC 1870 §6; RFC 5321 §4.1.1.4 | `crates/smtpkit/tests/client.rs::client_requirements_and_fallback` |
 | [ok] | `smtp.client.refusals`: a refusal or a 421 at any stage ends the transaction with that stage and reply. | RFC 5321 §4.3.2 | `crates/smtpkit/tests/client.rs::server_refusals_end_the_transaction` |
-| [open] | `smtp.client.auth`: `AUTH` with `mailkit-sasl`, only inside TLS by default. | RFC 4954 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::client_auth` |
+| [open] | `smtp.client.auth`: `AUTH` with `mxkit-sasl`, only inside TLS by default. | RFC 4954 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::client_auth` |
 | [open] | `smtp.client.pipelining`: commands are grouped when offered, every reply checked. | RFC 2920 §3.1 | `crates/smtpkit/tests/roadmap_stubs.rs::client_pipelining` |
 
 ## M4 further extensions

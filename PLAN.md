@@ -36,9 +36,9 @@ The owner, 2026-12-12: "yes i think a python sibling / or optional feature using
 | Need | State |
 |---|---|
 | TLS server | `tlskit` has one and calls it a test peer (D1) |
-| SASL for submission | `mailkit-sasl`, being written |
+| SASL for submission | `mxkit-sasl`, being written |
 | MX lookup, DNS | only for sending and for SPF, DKIM, DMARC; later |
-| Message parsing | `mailkit-message`, not needed to receive and store |
+| Message parsing | `mxkit-message`, not needed to receive and store |
 
 ## Not in scope
 
