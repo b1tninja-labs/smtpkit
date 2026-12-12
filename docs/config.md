@@ -1,0 +1,81 @@
+# Server configuration
+
+One setting per line: a key, white space, its value. Empty lines and lines whose first character is `#` are
+ignored; there are no comments after a value. An unknown key, a second use of a key that may occur once, a repeated
+entry and a bad value are errors that name the line. The whole file is at most 1 MiB.
+
+## Example
+
+`crates/smtpkit-server/tests/policy.rs` parses this block.
+
+```text
+# Who this server is and where it listens.
+hostname mx.example.org
+listen 0.0.0.0:25
+listen [::]:25
+store /var/spool/smtpkit
+
+# Whose mail it takes.
+domain example.org
+domain example.net
+mailbox alice@example.org
+mailbox bob@example.org
+mailbox postmaster@example.net
+alias sales@example.org bob@example.org
+alias info@example.net alice@example.org
+
+# Takes <Postmaster> and postmaster@example.org.
+postmaster alice@example.org
+
+max-message-size 26214400
+max-connections 200
+max-per-peer 10
+command-timeout 300
+```
+
+## Keys
+
+| Key | Value | Occurs | Default |
+|---|---|---|---|
+| `hostname` | domain name of this server | once, required | |
+| `listen` | address and port, IPv6 in brackets | 1 to 64, required | |
+| `store` | directory of the delivery store, the rest of the line | once, required | |
+| `domain` | a local domain | one or more, required | |
+| `mailbox` | `local@domain` | any number | |
+| `alias` | `local@domain` and the mailbox it delivers to | any number | |
+| `postmaster` | a configured mailbox | once, required | |
+| `max-message-size` | octets, 65536 to 1073741824 | once | 10485760 |
+| `max-connections` | open at once, 1 to 100000 | once | 100 |
+| `max-per-peer` | open at once from one address, 1 to 100000 | once | 10 |
+| `messages-per-window` | messages from one address per window, at least 1 | once | 100 |
+| `octets-per-window` | message octets from one address per window, at least 1 | once | 209715200 |
+| `commands-per-window` | commands from one address per window, at least 1 | once | 2000 |
+| `max-tracked-peers` | addresses the limiter remembers, 1 to 1000000 | once | 10000 |
+| `window` | seconds, 1 to 2592000 | once | 3600 |
+| `command-timeout` | seconds, 1 to 2592000 | once | 300 |
+| `data-timeout` | seconds, 1 to 2592000 | once | 180 |
+| `min-data-rate` | octets per second; 0 sets no minimum | once | 100 |
+| `data-grace` | seconds before the minimum rate applies, 0 to 2592000 | once | 60 |
+
+RFC 5321 section 4.5.3.2.7 says a server should wait at least five minutes for the next command. A smaller
+`command-timeout` is accepted and goes against that.
+
+## Addresses
+
+- A local part is 1 to 64 of `a-z 0-9 . _ + -`, starting and ending with a letter or digit, without `..`. Names
+  Windows reserves for devices (`con`, `nul`, `com1` and so on) are refused.
+- Case does not matter. RFC 5321 treats a local part as case sensitive but asks a receiving host not to depend on
+  it (sections 2.4 and 4.1.2); `Alice@EXAMPLE.org` and `alice@example.org` are one mailbox here.
+- The domain of a mailbox or alias must have a `domain` line.
+- An alias points at a mailbox, never at another alias, and has one target.
+
+## Postmaster
+
+Every local domain accepts `postmaster` (RFC 5321 section 4.5.1). A domain delivers it to its own `postmaster`
+mailbox or alias when it has one, and otherwise to the mailbox of the `postmaster` line. The recipient
+`<Postmaster>`, without a domain, always goes to the `postmaster` line.
+
+## What is refused
+
+Every other recipient. There is no relaying, no catch-all and no rewriting of `%` or `!` forms. Address literals
+such as `postmaster@[192.0.2.1]` are not local domains.

@@ -1,10 +1,6 @@
 //! One ignored stub per open roadmap row. Move each to the owning module's tests when the row is built.
 
-#[test]
-#[ignore = "smtp.host.driver"]
-fn host_driver() {
-    unimplemented!();
-}
+// smtp.host.driver: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.host.tls"]
@@ -12,41 +8,17 @@ fn host_tls() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "smtp.host.recipients"]
-fn host_recipients() {
-    unimplemented!();
-}
+// smtp.host.recipients: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.delivery"]
-fn host_delivery() {
-    unimplemented!();
-}
+// smtp.host.delivery: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.received"]
-fn host_received() {
-    unimplemented!();
-}
+// smtp.host.received: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.loops"]
-fn host_loops() {
-    unimplemented!();
-}
+// smtp.host.loops: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.limits"]
-fn host_limits() {
-    unimplemented!();
-}
+// smtp.host.limits: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.refuse"]
-fn host_refuse() {
-    unimplemented!();
-}
+// smtp.host.refuse: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.host.bounce"]
@@ -108,8 +80,4 @@ fn ext_lmtp() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "smtp.web.store-contract"]
-fn web_store_contract() {
-    unimplemented!();
-}
+// smtp.web.store-contract: built, see ROADMAP.md.

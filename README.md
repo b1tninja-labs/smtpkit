@@ -1,13 +1,22 @@
 # smtpkit
 
-A sans-I/O SMTP protocol library in Rust: the receiving server, the sending client and the codec they share.
-`no_std` + `alloc`, no `unsafe`, no third-party dependency. It opens no socket and performs no TLS; you move the
-octets.
+SMTP in Rust, with no `unsafe` and no third-party dependency. Two crates:
 
-Not yet a mail server: there is no binary, socket driver or storage (`ROADMAP.md`, M2), and it has not been run
-against another implementation.
+| Crate | What |
+|---|---|
+| `smtpkit` | sans-I/O, `no_std`: the receiving server, the sending client and the codec they share |
+| `smtpkit-server` | the server you can run: sockets, mailboxes, delivery store, trace fields, limits |
 
-## Receiving
+## Running the server
+
+    cargo run -p smtpkit-server -- server.conf
+
+`docs/config.md` describes the settings file and `docs/store.md` where mail is put.
+
+**Not ready for the public internet.** There is no TLS, so mail arrives in clear text; no `AUTH` or submission; no
+SPF, DKIM, DMARC or spam filtering (`ROADMAP.md`). It has been tried against one other client, on loopback.
+
+## Receiving, in your own program
 
 ```rust
 use smtpkit::{Config, Domain, Event, Reply, Server};

@@ -55,3 +55,15 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 9989 | DMARC | Proposed Standard, obsoletes 7489 and 9091; text not read | built on SPF and DKIM; separate (D5) |
 | 8601 | Authentication-Results | Proposed Standard; text not read | written by whatever does the three above |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
+
+## Read for the server crate (M2, 2026-12-12)
+
+| Section | What it governs |
+|---|---|
+| RFC 5321 §3.1, §3.8; RFC 7504 §3 | refusing at the greeting; when a server may close |
+| RFC 5321 §2.4, §4.1.1.3, §4.1.2, §4.5.1 | local-part case, `postmaster` |
+| RFC 5321 §4.2.5, §6.1 | 250 only when the message is stored |
+| RFC 5321 §4.4; RFC 3848 §1; RFC 5322 §3.3; RFC 8314 §4.3 | trace fields and their date |
+| RFC 5321 §6.3 | loop detection, at least 100 `Received` fields |
+| RFC 5321 §4.5.3.2, §7.8 | timeouts and limits |
+| RFC 4291 §2.5.1, §2.5.5.2 | grouping IPv6 peers, mapped IPv4 |

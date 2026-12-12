@@ -606,3 +606,40 @@ fn unread_input_is_bounded() {
     assert!(s.is_closed());
     assert!(text(&mut s).starts_with("421 4.7.0 "));
 }
+
+#[test]
+fn refused_at_the_greeting_serves_only_quit() {
+    for (code, again) in [(554, "503 "), (521, "521 ")] {
+        let reply = smtpkit::Reply::new(code, "No mail here").unwrap();
+        let mut server = Server::refused(config(), &reply).unwrap();
+        assert!(text(&mut server).starts_with(&format!("{code} ")));
+        let out = send(
+            &mut server,
+            "EHLO a.example\r\nMAIL FROM:<a@example.com>\r\n",
+        );
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.lines().all(|l| l.starts_with(again)), "{out}");
+        assert!(send(&mut server, "quit\r\n").starts_with("221 "));
+        assert!(server.is_closed());
+    }
+    let ok = smtpkit::Reply::new(220, "hello").unwrap();
+    assert!(Server::refused(config(), &ok).is_err());
+}
+
+#[test]
+fn data_phase_is_reported() {
+    let mut server = in_transaction(config());
+    assert!(!server.is_receiving_data());
+    send(&mut server, "DATA\r\n");
+    assert!(server.is_receiving_data());
+    send(&mut server, ".\r\n");
+    assert!(!server.is_receiving_data());
+}
+
+#[test]
+fn command_lines_are_counted() {
+    let mut s = server(config());
+    assert_eq!(s.commands_received(), 0);
+    send(&mut s, "EHLO a.example\r\nNOOP\r\nbogus\r\n");
+    assert_eq!(s.commands_received(), 3);
+}

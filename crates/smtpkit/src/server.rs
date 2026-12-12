@@ -101,6 +101,8 @@ pub enum ConfigError {
     Mechanism,
     /// Authentication is required and no mechanism is offered.
     NoMechanism,
+    /// The greeting given to [`Server::refused`] is not a 554 or 521 reply.
+    Greeting,
 }
 
 impl fmt::Display for ConfigError {
@@ -110,6 +112,7 @@ impl fmt::Display for ConfigError {
             Self::RecipientLimit => "recipient limit below 100",
             Self::Mechanism => "bad SASL mechanism list",
             Self::NoMechanism => "authentication required but no mechanism offered",
+            Self::Greeting => "a refusing greeting must be 554 or 521",
         })
     }
 }
@@ -196,6 +199,8 @@ enum State {
     AwaitingTls,
     Auth,
     AuthLine,
+    /// The connection was refused at the greeting with this code; only `QUIT` is served.
+    Refused(u16),
     Closed,
 }
 
@@ -216,6 +221,7 @@ pub struct Server {
     authenticated: bool,
     transaction: Option<Transaction>,
     errors: u32,
+    commands: u64,
 }
 
 impl fmt::Debug for Server {
@@ -266,7 +272,38 @@ impl Server {
             authenticated: false,
             transaction: None,
             errors: 0,
+            commands: 0,
         })
+    }
+
+    /// A connection refused from the start: `reply`, a 554 or 521, is the greeting. `QUIT` is answered with 221; a
+    /// 554 server answers anything else with 503 (RFC 5321 section 3.1), a 521 server repeats 521 (RFC 7504
+    /// section 3). The error limit still closes a peer that keeps sending.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`], or [`ConfigError::Greeting`] when the reply is neither 554 nor 521.
+    pub fn refused(config: Config, reply: &Reply) -> Result<Self, ConfigError> {
+        if !matches!(reply.code(), 554 | 521) {
+            return Err(ConfigError::Greeting);
+        }
+        let mut server = Self::new(config)?;
+        server.output.clear();
+        reply.write(&mut server.output);
+        server.state = State::Refused(reply.code());
+        Ok(server)
+    }
+
+    /// How many command lines have been read, so a caller can bound them over time.
+    #[must_use]
+    pub fn commands_received(&self) -> u64 {
+        self.commands
+    }
+
+    /// Whether message data is being received, for a caller that times data and commands differently.
+    #[must_use]
+    pub fn is_receiving_data(&self) -> bool {
+        matches!(self.state, State::Data(_))
     }
 
     /// Append octets received from the transport. Octets offered between [`Event::StartTls`] and
@@ -424,7 +461,9 @@ impl Server {
         self.refuse_undecided();
         loop {
             let step = match self.state {
-                State::Command => self.input.next_line(MAX_EXTENDED_COMMAND_LINE),
+                State::Command | State::Refused(_) => {
+                    self.input.next_line(MAX_EXTENDED_COMMAND_LINE)
+                }
                 State::AuthLine => self.input.next_line(MAX_AUTH_LINE),
                 State::Data(_) => {
                     let event = self.poll_data();
@@ -438,10 +477,16 @@ impl Server {
             };
             match step {
                 Ok(Some(line)) => {
-                    let event = if matches!(self.state, State::AuthLine) {
-                        self.auth_line(line)
-                    } else {
-                        self.command(&line)
+                    if !matches!(self.state, State::AuthLine) {
+                        self.commands = self.commands.saturating_add(1);
+                    }
+                    let event = match self.state {
+                        State::AuthLine => self.auth_line(line),
+                        State::Refused(code) => {
+                            self.refused_command(code, &line);
+                            None
+                        }
+                        _ => self.command(&line),
                     };
                     if event.is_some() {
                         return event;
@@ -453,6 +498,18 @@ impl Server {
                     return None;
                 }
             }
+        }
+    }
+
+    fn refused_command(&mut self, code: u16, line: &[u8]) {
+        if line.eq_ignore_ascii_case(b"QUIT") {
+            self.reply(221, Some((0, 0)), "Bye");
+            self.close();
+        } else if code == 521 {
+            self.reply(521, Some((3, 2)), "Server does not accept mail");
+            self.count_error();
+        } else {
+            self.error(503, (5, 1), "Bad sequence of commands");
         }
     }
 

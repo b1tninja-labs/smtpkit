@@ -1,0 +1,346 @@
+//! The configuration file, and who the server accepts mail for.
+//!
+//! The format is described in `docs/config.md`.
+//!
+//! **Case.** RFC 5321 section 2.4 makes a local part case sensitive and section 4.1.2 asks a receiving host not to
+//! rely on that. These are this host's own mailboxes, and [`Account`] keeps them in lower case, so a recipient
+//! matches whatever its ASCII case. `postmaster` has to (section 4.5.1). The envelope keeps what the client wrote.
+//!
+//! **Relaying.** There is none: a recipient resolves to a configured local account or to nothing.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use smtpkit::{Domain, Recipient};
+
+use crate::Account;
+use crate::limits::LimitsConfig;
+
+/// Longest configuration text, in octets. It bounds every list the text can build.
+const MAX_CONFIG: usize = 1 << 20;
+/// Most `listen` lines.
+const MAX_LISTEN: usize = 64;
+/// RFC 5321 section 4.5.3.1.7: a message of at least this many octets must be receivable.
+const MIN_MESSAGE_SIZE: u64 = 64 * 1024;
+/// A message is held in memory while it is received.
+const MAX_MESSAGE_SIZE: u64 = 1 << 30;
+const DEFAULT_MESSAGE_SIZE: usize = 10 << 20;
+const MAX_CONNECTIONS: u64 = 100_000;
+/// The most peers the limiter may be told to remember.
+const MAX_TRACKED_PEERS: u64 = 1_000_000;
+/// Thirty days: long enough for any window, short enough to add to a clock reading.
+const MAX_SECONDS: u64 = 30 * 86_400;
+const MAX_STORE_PATH: usize = 4096;
+
+/// Everything the server is configured with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// The name in the greeting and in trace fields.
+    pub hostname: Domain,
+    /// The addresses to listen on.
+    pub listen: Vec<SocketAddr>,
+    /// The directory of the delivery store.
+    pub store: PathBuf,
+    /// Largest message accepted, in octets.
+    pub max_message_size: usize,
+    /// Who mail is accepted for.
+    pub policy: Policy,
+    /// Connection and rate limits.
+    pub limits: LimitsConfig,
+}
+
+/// The local addresses, and the account each delivers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    /// Local domains, lower case.
+    domains: HashSet<String>,
+    /// Every mailbox (to itself) and alias (to its target).
+    routes: HashMap<Account, Account>,
+    /// Takes `<Postmaster>`, and the postmaster of a domain that names no other.
+    postmaster: Account,
+}
+
+impl Policy {
+    /// The account that mail for `to` is delivered to; `None` means the recipient is refused.
+    ///
+    /// Quoting is removed first (RFC 5321 section 4.1.2: all quoted forms are equivalent). A domain that is not
+    /// configured, address literals included, is refused whatever its local part.
+    #[must_use]
+    pub fn resolve(&self, to: &Recipient) -> Option<Account> {
+        let Some(mailbox) = to.mailbox() else {
+            return Some(self.postmaster.clone());
+        };
+        let wanted = Account::new(&mailbox.local_unquoted(), mailbox.domain().as_str()).ok()?;
+        if let Some(account) = self.routes.get(&wanted) {
+            return Some(account.clone());
+        }
+        (wanted.local() == "postmaster" && self.domains.contains(wanted.domain()))
+            .then(|| self.postmaster.clone())
+    }
+}
+
+/// What is wrong with a configuration. No variant carries text from the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// The text is longer than 1 MiB.
+    TooLong,
+    /// The line starts with a word that is no key.
+    UnknownKey,
+    /// A key that may occur once occurs again, or an entry is given twice.
+    Repeated,
+    /// The value is missing, malformed, out of range or followed by something else.
+    BadValue,
+    /// A mailbox or alias is in a domain that no `domain` line names.
+    UnknownDomain,
+    /// An alias or `postmaster` points at something that is not a `mailbox`.
+    UnknownTarget,
+    /// A required key is absent.
+    Missing(&'static str),
+}
+
+/// A configuration was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsError {
+    /// The line at fault, counted from 1; `None` when something is absent from the whole text.
+    pub line: Option<usize>,
+    /// What is wrong.
+    pub problem: Problem,
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        match self.problem {
+            Problem::TooLong => f.write_str("configuration longer than 1 MiB"),
+            Problem::UnknownKey => f.write_str("unknown key"),
+            Problem::Repeated => f.write_str("repeated key or entry"),
+            Problem::BadValue => f.write_str("bad value"),
+            Problem::UnknownDomain => f.write_str("domain is not configured"),
+            Problem::UnknownTarget => f.write_str("target is not a configured mailbox"),
+            Problem::Missing(key) => write!(f, "missing `{key}`"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+/// What the lines said, before the cross-references are checked.
+#[derive(Default)]
+struct Draft {
+    /// Single-valued keys already given.
+    seen: HashSet<String>,
+    hostname: Option<Domain>,
+    listen: Vec<SocketAddr>,
+    store: Option<PathBuf>,
+    max_message_size: Option<usize>,
+    limits: LimitsConfig,
+    domains: HashSet<String>,
+    mailboxes: Vec<(usize, Account)>,
+    aliases: Vec<(usize, Account, Account)>,
+    postmaster: Option<(usize, Account)>,
+}
+
+impl Draft {
+    fn line(&mut self, number: usize, key: &str, value: &str) -> Result<(), Problem> {
+        match key {
+            "domain" => {
+                let domain = domain_name(value)?;
+                // The same rules as the domain of a mailbox, so that every domain can have a postmaster.
+                let probe = Account::new("postmaster", domain.as_str());
+                let probe = probe.map_err(|_| Problem::BadValue)?;
+                if !self.domains.insert(probe.domain().to_owned()) {
+                    return Err(Problem::Repeated);
+                }
+            }
+            "mailbox" => self.mailboxes.push((number, account(value)?)),
+            "alias" => {
+                let mut words = value.split_whitespace();
+                let (Some(from), Some(to), None) = (words.next(), words.next(), words.next())
+                else {
+                    return Err(Problem::BadValue);
+                };
+                self.aliases.push((number, account(from)?, account(to)?));
+            }
+            "listen" => {
+                let address = value.parse().map_err(|_| Problem::BadValue)?;
+                if self.listen.contains(&address) {
+                    return Err(Problem::Repeated);
+                }
+                if self.listen.len() >= MAX_LISTEN {
+                    return Err(Problem::BadValue);
+                }
+                self.listen.push(address);
+            }
+            _ => self.single(number, key, value)?,
+        }
+        Ok(())
+    }
+
+    /// A key that may be given once.
+    fn single(&mut self, number: usize, key: &str, value: &str) -> Result<(), Problem> {
+        let limits = &mut self.limits;
+        match key {
+            "hostname" => self.hostname = Some(domain_name(value)?),
+            "store" => {
+                if value.is_empty() || value.len() > MAX_STORE_PATH || value.contains('\0') {
+                    return Err(Problem::BadValue);
+                }
+                self.store = Some(PathBuf::from(value));
+            }
+            "postmaster" => self.postmaster = Some((number, account(value)?)),
+            "max-message-size" => {
+                let size = integer(value, MIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE)?;
+                self.max_message_size = Some(size);
+            }
+            "max-connections" => limits.max_connections = integer(value, 1, MAX_CONNECTIONS)?,
+            "max-per-peer" => limits.max_per_peer = integer(value, 1, MAX_CONNECTIONS)?,
+            "messages-per-window" => {
+                limits.messages_per_window = integer(value, 1, u32::MAX.into())?;
+            }
+            "octets-per-window" => limits.octets_per_window = integer(value, 1, u64::MAX)?,
+            "commands-per-window" => {
+                limits.commands_per_window = integer(value, 1, u32::MAX.into())?;
+            }
+            "max-tracked-peers" => limits.max_tracked_peers = integer(value, 1, MAX_TRACKED_PEERS)?,
+            "window" => limits.window = seconds(value, 1)?,
+            "command-timeout" => limits.command_timeout = seconds(value, 1)?,
+            "data-timeout" => limits.data_timeout = seconds(value, 1)?,
+            "min-data-rate" => limits.min_data_rate = integer(value, 0, u64::MAX)?,
+            "data-grace" => limits.data_grace = seconds(value, 0)?,
+            _ => return Err(Problem::UnknownKey),
+        }
+        if self.seen.insert(key.to_owned()) {
+            Ok(())
+        } else {
+            Err(Problem::Repeated)
+        }
+    }
+
+    /// Check what refers to what and put the settings together.
+    fn finish(self) -> Result<Settings, SettingsError> {
+        let at = |line, problem| SettingsError {
+            line: Some(line),
+            problem,
+        };
+        let missing = |key| SettingsError {
+            line: None,
+            problem: Problem::Missing(key),
+        };
+        let hostname = self.hostname.ok_or_else(|| missing("hostname"))?;
+        if self.listen.is_empty() {
+            return Err(missing("listen"));
+        }
+        let store = self.store.ok_or_else(|| missing("store"))?;
+        if self.domains.is_empty() {
+            return Err(missing("domain"));
+        }
+        let (postmaster_line, postmaster) = self.postmaster.ok_or_else(|| missing("postmaster"))?;
+
+        let mut routes = HashMap::new();
+        for (line, mailbox) in self.mailboxes {
+            if !self.domains.contains(mailbox.domain()) {
+                return Err(at(line, Problem::UnknownDomain));
+            }
+            if routes.insert(mailbox.clone(), mailbox).is_some() {
+                return Err(at(line, Problem::Repeated));
+            }
+        }
+        // Targets are looked up among the mailboxes alone, so there are no chains and no loops.
+        let mailboxes: HashSet<Account> = routes.keys().cloned().collect();
+        for (line, from, to) in self.aliases {
+            if !self.domains.contains(from.domain()) {
+                return Err(at(line, Problem::UnknownDomain));
+            }
+            if !mailboxes.contains(&to) {
+                return Err(at(line, Problem::UnknownTarget));
+            }
+            if routes.insert(from, to).is_some() {
+                return Err(at(line, Problem::Repeated));
+            }
+        }
+        if !mailboxes.contains(&postmaster) {
+            return Err(at(postmaster_line, Problem::UnknownTarget));
+        }
+
+        Ok(Settings {
+            hostname,
+            listen: self.listen,
+            store,
+            max_message_size: self.max_message_size.unwrap_or(DEFAULT_MESSAGE_SIZE),
+            policy: Policy {
+                domains: self.domains,
+                routes,
+                postmaster,
+            },
+            limits: self.limits,
+        })
+    }
+}
+
+/// A domain name, not an address literal.
+fn domain_name(value: &str) -> Result<Domain, Problem> {
+    Domain::parse(value)
+        .ok()
+        .filter(|d| !d.is_literal())
+        .ok_or(Problem::BadValue)
+}
+
+/// `local@domain` as an account.
+fn account(value: &str) -> Result<Account, Problem> {
+    let (local, domain) = value.split_once('@').ok_or(Problem::BadValue)?;
+    Account::new(local, domain).map_err(|_| Problem::BadValue)
+}
+
+/// Decimal digits only, within the bounds and the type.
+fn integer<T: TryFrom<u64>>(value: &str, min: u64, max: u64) -> Result<T, Problem> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Problem::BadValue);
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .and_then(|n| T::try_from(n).ok())
+        .ok_or(Problem::BadValue)
+}
+
+fn seconds(value: &str, min: u64) -> Result<Duration, Problem> {
+    integer(value, min, MAX_SECONDS).map(Duration::from_secs)
+}
+
+impl Settings {
+    /// Read a configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`SettingsError`], with the line at fault when there is one.
+    pub fn parse(text: &str) -> Result<Self, SettingsError> {
+        if text.len() > MAX_CONFIG {
+            return Err(SettingsError {
+                line: None,
+                problem: Problem::TooLong,
+            });
+        }
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut draft = Draft::default();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            draft
+                .line(index + 1, key, value.trim_start())
+                .map_err(|problem| SettingsError {
+                    line: Some(index + 1),
+                    problem,
+                })?;
+        }
+        draft.finish()
+    }
+}

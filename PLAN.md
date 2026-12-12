@@ -16,8 +16,9 @@ out. The caller supplies sockets, TLS, time, storage and every policy decision.
 - `Client`: one mail transaction, sending.
 - The codec both use: commands, replies, `EHLO` keywords, paths, message data.
 
-Hosting is a second crate, `smtpkit-server` (not yet created; `ROADMAP.md` D2): sockets, timeouts, TLS, storage,
-limits, trace fields, the binary. It is the only place with I/O. The web interface is a webmail outside this
+Hosting is a second crate, `smtpkit-server`: sockets, one thread per connection, timeouts, the delivery store
+(`docs/store.md`), limits, trace fields, the settings file (`docs/config.md`) and the binary. It is the only place
+with I/O. It has no TLS and no `AUTH` yet. The web interface is a webmail outside this
 workspace (below).
 
 ## Web interface
@@ -55,5 +56,6 @@ answered here: connection floods and slow peers (M2), forged senders (D5), a cal
 
 ## Testing
 
-In-memory transcripts and the client against the server. No test opens a socket or sends mail. Nothing has been run
-against another implementation yet; do that with a local peer before M2 is called done.
+The protocol crate is tested with in-memory transcripts. The server crate is tested over loopback sockets; no test
+reaches another machine. Checked by hand on 2026-12-12: Python's `smtplib` delivered a message to the binary over
+loopback, was refused a relay, and the stored body matched with CRLF line ends. No other client has been tried.

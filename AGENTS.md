@@ -21,7 +21,8 @@ Run these from this directory; all must pass before a change is done.
    in, never delete them. `roadmap_rows.rs` checks this.
 2. **No number or wording from memory.** RFCs through the `rfc_*` tools of `primarysource`, errata included. Read a
    section before building on it and record it in `docs/rfc-map.md`.
-3. **Sans-I/O.** No socket, clock, file or entropy source in the library crates. Randomness is a caller's argument.
+3. **Sans-I/O.** No socket, clock, file or entropy source in `crates/smtpkit`; `crates/smtpkit-server` is the one
+   place with I/O. Randomness is a caller's argument.
 4. **The peer is hostile, at both ends.** Bound every line, list and count before allocating for it. A bare CR or LF
    is an error, never repaired.
 5. **No command injection.** A value the caller supplies that holds CR, LF or NUL is refused before it is written.

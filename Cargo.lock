@@ -7,8 +7,23 @@ name = "mxkit-core"
 version = "0.1.0"
 
 [[package]]
+name = "mxkit-message"
+version = "0.1.0"
+dependencies = [
+ "mxkit-core",
+]
+
+[[package]]
 name = "smtpkit"
 version = "0.1.0"
 dependencies = [
  "mxkit-core",
+]
+
+[[package]]
+name = "smtpkit-server"
+version = "0.1.0"
+dependencies = [
+ "mxkit-message",
+ "smtpkit",
 ]

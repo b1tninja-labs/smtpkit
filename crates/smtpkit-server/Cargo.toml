@@ -1,0 +1,16 @@
+[package]
+name = "smtpkit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The hosted SMTP server: sockets, policy, delivery store and limits around the sans-I/O smtpkit core."
+readme = "../../README.md"
+publish = false
+
+[dependencies]
+smtpkit = { path = "../smtpkit", version = "0.1.0" }
+mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
+
+[lints]
+workspace = true
