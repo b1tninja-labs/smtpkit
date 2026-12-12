@@ -1,0 +1,455 @@
+//! The sending side of one mail transaction on one connection, as a sans-I/O state machine.
+//!
+//! Push what arrived with [`Client::receive`], call [`Client::poll`] until it returns `Ok(None)`, then send
+//! [`Client::take_output`]. Commands are sent one at a time; `PIPELINING` is not used yet. Timeouts are the
+//! caller's (RFC 5321 section 4.5.3.2).
+
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::address::{Domain, Mailbox, Recipient};
+use crate::command::{Command, CommandError};
+use crate::data::{DataError, MAX_TEXT_LINE, write_data};
+use crate::ehlo::Extensions;
+use crate::param::Param;
+use crate::reply::{Reply, ReplyError, ReplyParser};
+
+/// What to do about TLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsPolicy {
+    /// `STARTTLS` must succeed, or nothing is sent.
+    Required,
+    /// Use `STARTTLS` when offered. This gives no protection against an active attacker.
+    Opportunistic,
+    /// The connection is already inside TLS (implicit TLS, RFC 8314 section 3.3).
+    Active,
+    /// Send in clear. For tests and trusted local links.
+    Never,
+}
+
+/// How the client introduces itself and what it insists on.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// The `EHLO` argument: this host's name or an address literal.
+    pub name: Domain,
+    /// The TLS policy.
+    pub tls: TlsPolicy,
+}
+
+/// The message to send. `Debug` shows the length of the content only.
+#[derive(Clone)]
+pub struct Transaction {
+    /// The reverse path; `None` for `<>`.
+    pub from: Option<Mailbox>,
+    /// The recipients.
+    pub recipients: Vec<Recipient>,
+    /// The message, lines ending in CRLF. UTF-8 header fields also need `SMTPUTF8` (RFC 6531 section 3.2);
+    /// only the envelope addresses are examined for that.
+    pub content: Vec<u8>,
+}
+
+impl fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction")
+            .field("from", &self.from)
+            .field("recipients", &self.recipients)
+            .field("content_length", &self.content.len())
+            .finish()
+    }
+}
+
+/// Where the dialogue was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Waiting for the greeting.
+    Greeting,
+    /// `EHLO` or `HELO`.
+    Hello,
+    /// `STARTTLS`.
+    StartTls,
+    /// `MAIL`.
+    Mail,
+    /// `RCPT`.
+    Recipient,
+    /// `DATA`.
+    Data,
+    /// The message text.
+    Content,
+}
+
+/// Why the message was not sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    /// The server's replies could not be read.
+    Reply(ReplyError),
+    /// A command could not be written.
+    Command(CommandError),
+    /// The content has a bare CR or LF or a line that is too long.
+    Content(DataError),
+    /// No recipients were given.
+    NoRecipients,
+    /// The server refused at this stage, or answered out of turn.
+    Refused(Stage, Reply),
+    /// TLS is required and not offered.
+    TlsUnavailable,
+    /// Plaintext followed the reply that accepted `STARTTLS` (injection).
+    PlaintextInjection,
+    /// An address needs `SMTPUTF8`, which the server does not offer.
+    NeedsSmtpUtf8,
+    /// The content is 8 bit and the server does not offer `8BITMIME`.
+    Needs8BitMime,
+    /// The message is larger than the server's stated maximum.
+    TooLarge,
+    /// The call does not fit the state.
+    State,
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reply(e) => e.fmt(f),
+            Self::Command(e) => e.fmt(f),
+            Self::Content(e) => e.fmt(f),
+            Self::NoRecipients => f.write_str("no recipients"),
+            Self::Refused(stage, reply) => write!(f, "{stage:?} refused with {}", reply.code()),
+            Self::TlsUnavailable => f.write_str("server does not offer STARTTLS"),
+            Self::PlaintextInjection => f.write_str("plaintext after the STARTTLS reply"),
+            Self::NeedsSmtpUtf8 => f.write_str("server does not offer SMTPUTF8"),
+            Self::Needs8BitMime => f.write_str("server does not offer 8BITMIME"),
+            Self::TooLarge => f.write_str("message larger than the server accepts"),
+            Self::State => f.write_str("call does not fit the state"),
+        }
+    }
+}
+
+impl core::error::Error for ClientError {}
+
+/// How a delivered message fared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// Recipients the server took responsibility for.
+    pub accepted: Vec<Recipient>,
+    /// Recipients it refused, each with its reply.
+    pub refused: Vec<(Recipient, Reply)>,
+    /// The reply to the end of the data.
+    pub reply: Reply,
+}
+
+/// Something the caller has to do or learn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientEvent {
+    /// Send nothing more, perform the TLS handshake, then call [`Client::tls_started`].
+    StartTls,
+    /// The message was accepted. `QUIT` is in the output.
+    Delivered(Outcome),
+    /// Every recipient was refused, so nothing was sent. `QUIT` is in the output.
+    AllRefused(Vec<(Recipient, Reply)>),
+    /// The `QUIT` was answered: close the connection.
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum State {
+    Greeting,
+    Ehlo,
+    Helo,
+    StartTls,
+    AwaitingTls,
+    Mail,
+    Recipient,
+    Data,
+    Content,
+    Quit,
+    Done,
+}
+
+/// One connection, as the sending client sees it.
+pub struct Client {
+    config: ClientConfig,
+    transaction: Transaction,
+    parser: ReplyParser,
+    output: Vec<u8>,
+    state: State,
+    tls: bool,
+    extensions: Extensions,
+    utf8: bool,
+    eight_bit: bool,
+    next: usize,
+    accepted: Vec<Recipient>,
+    refused: Vec<(Recipient, Reply)>,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("tls", &self.tls)
+            .field("transaction", &self.transaction)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// A client that will send `transaction` once the greeting arrives.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NoRecipients`], or [`ClientError::Content`] for content that may not be sent.
+    pub fn new(config: ClientConfig, transaction: Transaction) -> Result<Self, ClientError> {
+        if transaction.recipients.is_empty() {
+            return Err(ClientError::NoRecipients);
+        }
+        // Refuse bad content before the server is told anything.
+        write_data(&transaction.content, MAX_TEXT_LINE, &mut Vec::new())
+            .map_err(ClientError::Content)?;
+        let mailboxes = transaction
+            .recipients
+            .iter()
+            .filter_map(Recipient::mailbox)
+            .chain(&transaction.from);
+        let utf8 = { mailboxes }.any(|m| !m.is_ascii());
+        let eight_bit = !transaction.content.is_ascii();
+        Ok(Self {
+            tls: config.tls == TlsPolicy::Active,
+            config,
+            transaction,
+            parser: ReplyParser::new(),
+            output: Vec::new(),
+            state: State::Greeting,
+            extensions: Extensions::default(),
+            utf8,
+            eight_bit,
+            next: 0,
+            accepted: Vec::new(),
+            refused: Vec::new(),
+        })
+    }
+
+    /// Append octets received from the transport.
+    pub fn receive(&mut self, data: &[u8]) {
+        // Octets offered while the handshake is awaited are kept, so that `tls_started` sees them and fails.
+        if !matches!(self.state, State::Done) {
+            self.parser.push(data);
+        }
+    }
+
+    /// The octets to send, which are then forgotten.
+    #[must_use]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.output)
+    }
+
+    /// The extensions of the last `EHLO` reply.
+    #[must_use]
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+
+    /// The TLS handshake succeeded: forget what the server said in clear and greet again (RFC 3207
+    /// section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] unless [`ClientEvent::StartTls`] is outstanding, and
+    /// [`ClientError::PlaintextInjection`] when octets were offered in the meantime.
+    pub fn tls_started(&mut self) -> Result<(), ClientError> {
+        if !matches!(self.state, State::AwaitingTls) {
+            return Err(ClientError::State);
+        }
+        if self.parser.pending() > 0 {
+            return Err(self.fail(ClientError::PlaintextInjection));
+        }
+        self.tls = true;
+        self.extensions = Extensions::default();
+        self.parser = ReplyParser::new();
+        self.hello(State::Ehlo)
+    }
+
+    /// Handle waiting replies up to the next event.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`]; the client is then finished. When the dialogue allows, `QUIT` is in the output.
+    pub fn poll(&mut self) -> Result<Option<ClientEvent>, ClientError> {
+        loop {
+            if matches!(self.state, State::AwaitingTls | State::Done) {
+                return Ok(None);
+            }
+            let reply = match self.parser.next_reply() {
+                Ok(Some(reply)) => reply,
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(self.fail(ClientError::Reply(e))),
+            };
+            if let Some(event) = self.handle(reply)? {
+                return Ok(Some(event));
+            }
+        }
+    }
+
+    fn fail(&mut self, error: ClientError) -> ClientError {
+        self.state = State::Done;
+        error
+    }
+
+    /// Give up on the transaction and leave politely.
+    fn abandon(&mut self, error: ClientError) -> ClientError {
+        self.output.extend_from_slice(b"QUIT\r\n");
+        self.fail(error)
+    }
+
+    fn send(&mut self, command: &Command, next: State) -> Result<(), ClientError> {
+        command
+            .write(&mut self.output, self.utf8)
+            .map_err(|e| self.abandon(ClientError::Command(e)))?;
+        self.state = next;
+        Ok(())
+    }
+
+    fn hello(&mut self, kind: State) -> Result<(), ClientError> {
+        let name = self.config.name.clone();
+        let command = if matches!(kind, State::Helo) {
+            Command::Helo(name)
+        } else {
+            Command::Ehlo(name)
+        };
+        self.send(&command, kind)
+    }
+
+    fn handle(&mut self, reply: Reply) -> Result<Option<ClientEvent>, ClientError> {
+        match self.state {
+            State::Greeting if reply.code() == 220 => self.hello(State::Ehlo)?,
+            State::Greeting => return Err(self.abandon(refused(Stage::Greeting, reply))),
+            State::Ehlo if reply.code() == 250 => return self.greeted(Some(&reply)),
+            // A server without extensions; HELO cannot lead to STARTTLS.
+            State::Ehlo
+                if matches!(reply.code(), 500 | 502) && self.config.tls != TlsPolicy::Required =>
+            {
+                self.hello(State::Helo)?;
+            }
+            State::Helo if reply.code() == 250 => return self.greeted(None),
+            State::Ehlo | State::Helo => {
+                return Err(self.abandon(refused(Stage::Hello, reply)));
+            }
+            State::StartTls if reply.code() == 220 => {
+                if self.parser.pending() > 0 {
+                    return Err(self.fail(ClientError::PlaintextInjection));
+                }
+                self.state = State::AwaitingTls;
+                return Ok(Some(ClientEvent::StartTls));
+            }
+            State::StartTls if self.config.tls == TlsPolicy::Opportunistic => self.mail()?,
+            State::StartTls => return Err(self.abandon(refused(Stage::StartTls, reply))),
+            State::Mail if reply.code() == 250 => self.recipient()?,
+            State::Mail => return Err(self.abandon(refused(Stage::Mail, reply))),
+            State::Recipient => return self.recipient_reply(reply),
+            State::Data if reply.code() == 354 => {
+                write_data(&self.transaction.content, MAX_TEXT_LINE, &mut self.output)
+                    .map_err(|e| self.fail(ClientError::Content(e)))?;
+                self.state = State::Content;
+            }
+            State::Data => return Err(self.abandon(refused(Stage::Data, reply))),
+            State::Content if reply.is_positive() => {
+                self.send(&Command::Quit, State::Quit)?;
+                return Ok(Some(ClientEvent::Delivered(Outcome {
+                    accepted: core::mem::take(&mut self.accepted),
+                    refused: core::mem::take(&mut self.refused),
+                    reply,
+                })));
+            }
+            State::Content => return Err(self.abandon(refused(Stage::Content, reply))),
+            State::Quit => {
+                self.state = State::Done;
+                return Ok(Some(ClientEvent::Closed));
+            }
+            State::AwaitingTls | State::Done => {}
+        }
+        Ok(None)
+    }
+
+    fn greeted(&mut self, ehlo: Option<&Reply>) -> Result<Option<ClientEvent>, ClientError> {
+        self.extensions = ehlo.map(Extensions::from_reply).unwrap_or_default();
+        if !self.tls && self.config.tls != TlsPolicy::Never {
+            if self.extensions.starttls {
+                self.send(&Command::StartTls, State::StartTls)?;
+                return Ok(None);
+            }
+            if self.config.tls == TlsPolicy::Required {
+                return Err(self.abandon(ClientError::TlsUnavailable));
+            }
+        }
+        self.mail()?;
+        Ok(None)
+    }
+
+    fn mail(&mut self) -> Result<(), ClientError> {
+        let ext = &self.extensions;
+        let content = &self.transaction.content;
+        // A missing final CRLF is added on the wire and counts (RFC 1870 section 5).
+        let added = if content.is_empty() || content.ends_with(b"\r\n") {
+            0
+        } else {
+            2
+        };
+        let length = content.len() as u64 + added;
+        let mut params = Vec::new();
+        if self.utf8 && !ext.smtputf8 {
+            return Err(self.abandon(ClientError::NeedsSmtpUtf8));
+        }
+        if self.eight_bit && !ext.eight_bit_mime {
+            return Err(self.abandon(ClientError::Needs8BitMime));
+        }
+        if let Some(max) = ext.size {
+            if max != 0 && length > max {
+                return Err(self.abandon(ClientError::TooLarge));
+            }
+            params.push(Param::new("SIZE", &length.to_string()));
+        }
+        if self.eight_bit {
+            params.push(Param::new("BODY", "8BITMIME"));
+        }
+        if self.utf8 {
+            params.push(Param::flag("SMTPUTF8"));
+        }
+        let from = self.transaction.from.clone();
+        self.send(&Command::Mail { from, params }, State::Mail)
+    }
+
+    /// Ask for the next recipient, or go on to `DATA`.
+    fn recipient(&mut self) -> Result<(), ClientError> {
+        match self.transaction.recipients.get(self.next) {
+            Some(to) => {
+                let command = Command::Rcpt {
+                    to: to.clone(),
+                    params: Vec::new(),
+                };
+                self.send(&command, State::Recipient)
+            }
+            None => self.send(&Command::Data, State::Data),
+        }
+    }
+
+    fn recipient_reply(&mut self, reply: Reply) -> Result<Option<ClientEvent>, ClientError> {
+        if reply.code() == 421 {
+            return Err(self.fail(refused(Stage::Recipient, reply)));
+        }
+        if let Some(to) = self.transaction.recipients.get(self.next) {
+            if reply.is_positive() {
+                self.accepted.push(to.clone());
+            } else {
+                self.refused.push((to.clone(), reply));
+            }
+        }
+        self.next += 1;
+        if self.next == self.transaction.recipients.len() && self.accepted.is_empty() {
+            self.send(&Command::Quit, State::Quit)?;
+            let refused = core::mem::take(&mut self.refused);
+            return Ok(Some(ClientEvent::AllRefused(refused)));
+        }
+        self.recipient()?;
+        Ok(None)
+    }
+}
+
+fn refused(stage: Stage, reply: Reply) -> ClientError {
+    ClientError::Refused(stage, reply)
+}

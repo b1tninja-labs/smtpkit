@@ -1,0 +1,15 @@
+[package]
+name = "smtpkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-I/O SMTP client and server protocol library in Rust."
+readme = "../../README.md"
+publish = false
+
+[dependencies]
+mailkit-core = { path = "../../../mailkit/crates/mailkit-core", version = "0.1.0" }
+
+[lints]
+workspace = true

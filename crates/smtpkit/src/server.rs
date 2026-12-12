@@ -1,0 +1,791 @@
+//! The receiving side of one connection, as a sans-I/O state machine.
+//!
+//! Push what arrived with [`Server::receive`], call [`Server::poll`] until it returns `None`, answering each
+//! [`Event`], then send [`Server::take_output`]. Commands a client pipelined wait, unread, while a decision is
+//! pending. A decision that is not made is a refusal: calling [`Server::poll`] again refuses a sender or
+//! recipient permanently, and a message or authentication temporarily.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use mailkit_core::{LineBuffer, LineError, base64};
+
+use crate::address::{Domain, Mailbox, Recipient};
+use crate::command::{
+    Command, CommandError, MAX_AUTH_LINE, MAX_EXTENDED_COMMAND_LINE, Secret, is_mechanism,
+};
+use crate::data::{DataError, DataReader, MAX_TEXT_LINE};
+use crate::ehlo::Extensions;
+use crate::param::{Param, xtext_decode};
+use crate::reply::Reply;
+
+/// Octets that may wait unread before the connection is dropped. A caller that polls after every read never
+/// comes near it.
+const MAX_PENDING_INPUT: usize = 1 << 20;
+/// The smallest recipient limit RFC 5321 section 4.5.3.1.8 allows.
+const MIN_RECIPIENTS: usize = 100;
+
+/// What one server accepts and offers.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Independent switches.
+pub struct Config {
+    /// The name in the greeting and the `EHLO` reply.
+    pub domain: Domain,
+    /// Largest message, counted as RFC 1870 section 5 does.
+    pub max_message_size: usize,
+    /// Most accepted recipients of one message; at least 100.
+    pub max_recipients: usize,
+    /// Refusals and errors tolerated before the connection is closed.
+    pub max_errors: u32,
+    /// Longest line of message text, CRLF included.
+    pub max_text_line: usize,
+    /// Offer `STARTTLS`; the caller then performs the handshake.
+    pub starttls: bool,
+    /// The connection is already inside TLS (port 465, RFC 8314 section 3.3).
+    pub implicit_tls: bool,
+    /// Refuse `MAIL` and `AUTH` outside TLS.
+    pub require_tls: bool,
+    /// SASL mechanisms to offer with `AUTH`; none means no `AUTH`.
+    pub auth_mechanisms: Vec<String>,
+    /// Refuse `MAIL` before authentication, as a submission server does (RFC 6409 section 4.3).
+    pub require_auth: bool,
+    /// Offer `AUTH` without TLS. RFC 4954 section 4 says a server SHOULD NOT for password mechanisms.
+    pub allow_plaintext_auth: bool,
+    /// Offer `SMTPUTF8`. The caller must then handle UTF-8 addresses and headers.
+    pub smtputf8: bool,
+}
+
+impl Config {
+    /// A server receiving mail for its own domains (port 25): no `AUTH`, 10 MiB messages.
+    #[must_use]
+    pub fn new(domain: Domain) -> Self {
+        Self {
+            domain,
+            max_message_size: 10 << 20,
+            max_recipients: MIN_RECIPIENTS,
+            max_errors: 20,
+            max_text_line: MAX_TEXT_LINE,
+            starttls: false,
+            implicit_tls: false,
+            require_tls: false,
+            auth_mechanisms: Vec::new(),
+            require_auth: false,
+            allow_plaintext_auth: false,
+            smtputf8: false,
+        }
+    }
+
+    /// A submission server with `STARTTLS` (port 587): TLS and authentication are required. For implicit TLS
+    /// (port 465) set `implicit_tls` and clear `starttls`.
+    #[must_use]
+    pub fn submission(domain: Domain, mechanisms: &[&str]) -> Self {
+        Self {
+            starttls: true,
+            require_tls: true,
+            require_auth: true,
+            auth_mechanisms: mechanisms.iter().map(|&m| m.into()).collect(),
+            ..Self::new(domain)
+        }
+    }
+}
+
+/// Why a configuration was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The server name is not ASCII (RFC 6531 section 3.7.1 requires LDH labels or A-labels there).
+    Domain,
+    /// `max_recipients` is below 100.
+    RecipientLimit,
+    /// An entry of `auth_mechanisms` is not a SASL mechanism name, or there are more than 32.
+    Mechanism,
+    /// Authentication is required and no mechanism is offered.
+    NoMechanism,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Domain => "server name is not ASCII",
+            Self::RecipientLimit => "recipient limit below 100",
+            Self::Mechanism => "bad SASL mechanism list",
+            Self::NoMechanism => "authentication required but no mechanism offered",
+        })
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+/// The answer given does not fit what is pending, or is not a refusal where one is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateError;
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no such decision is pending")
+    }
+}
+
+impl core::error::Error for StateError {}
+
+/// The accepted or proposed reverse path and what `MAIL` declared about the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailFrom {
+    /// `None` is the null reverse path `<>`, used by delivery reports.
+    pub from: Option<Mailbox>,
+    /// The declared size (RFC 1870).
+    pub size: Option<u64>,
+    /// `BODY=8BITMIME` was declared (RFC 6152).
+    pub eight_bit: bool,
+    /// The `SMTPUTF8` parameter was given (RFC 6531).
+    pub smtputf8: bool,
+}
+
+/// A received message with its envelope. `Debug` shows the length of the content only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Message {
+    /// The reverse path and declarations.
+    pub mail: MailFrom,
+    /// The accepted recipients, in order.
+    pub recipients: Vec<Recipient>,
+    /// The message, dot-stuffing removed, every line ending in CRLF. No trace header has been added.
+    pub content: Vec<u8>,
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("mail", &self.mail)
+            .field("recipients", &self.recipients)
+            .field("content_length", &self.content.len())
+            .finish()
+    }
+}
+
+/// Something the caller has to decide or do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// `MAIL` arrived: [`accept`](Server::accept) or [`reject`](Server::reject).
+    Mail(MailFrom),
+    /// `RCPT` arrived: accept only what this server delivers or may relay.
+    Recipient(Recipient),
+    /// A whole message arrived. Accept only once it is stored: the reply takes responsibility for it
+    /// (RFC 5321 section 4.2.5).
+    Message(Message),
+    /// The 220 to `STARTTLS` is in the output: send it, perform the TLS handshake, then call
+    /// [`tls_started`](Server::tls_started). Do not pass ciphertext to [`receive`](Server::receive).
+    StartTls,
+    /// `AUTH` arrived with an offered mechanism: [`auth_challenge`](Server::auth_challenge),
+    /// [`accept`](Server::accept) or [`reject`](Server::reject).
+    Auth {
+        /// The mechanism, upper case.
+        mechanism: String,
+        /// The initial response, still encoded.
+        initial: Option<Secret>,
+    },
+    /// The client answered a challenge; decide as for [`Event::Auth`].
+    AuthResponse(Secret),
+}
+
+enum State {
+    Command,
+    Mail(MailFrom),
+    Recipient(Recipient),
+    Data(DataReader),
+    Message,
+    AwaitingTls,
+    Auth,
+    AuthLine,
+    Closed,
+}
+
+struct Transaction {
+    mail: MailFrom,
+    recipients: Vec<Recipient>,
+}
+
+/// One connection, as the server sees it.
+pub struct Server {
+    config: Config,
+    input: LineBuffer,
+    output: Vec<u8>,
+    state: State,
+    helo: Option<Domain>,
+    extended: bool,
+    tls: bool,
+    authenticated: bool,
+    transaction: Option<Transaction>,
+    errors: u32,
+}
+
+impl fmt::Debug for Server {
+    // The input and output may hold credentials and message text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Server")
+            .field("helo", &self.helo)
+            .field("tls", &self.tls)
+            .field("authenticated", &self.authenticated)
+            .field("errors", &self.errors)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// A new connection; the greeting is already waiting in the output.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`].
+    pub fn new(config: Config) -> Result<Self, ConfigError> {
+        if !config.domain.as_str().is_ascii() {
+            return Err(ConfigError::Domain);
+        }
+        if config.max_recipients < MIN_RECIPIENTS {
+            return Err(ConfigError::RecipientLimit);
+        }
+        if config.auth_mechanisms.len() > 32
+            || !config.auth_mechanisms.iter().all(|m| is_mechanism(m))
+        {
+            return Err(ConfigError::Mechanism);
+        }
+        if config.require_auth && config.auth_mechanisms.is_empty() {
+            return Err(ConfigError::NoMechanism);
+        }
+        let mut output = Vec::new();
+        output.extend_from_slice(b"220 ");
+        output.extend_from_slice(config.domain.as_str().as_bytes());
+        output.extend_from_slice(b" ESMTP\r\n");
+        Ok(Self {
+            tls: config.implicit_tls,
+            config,
+            input: LineBuffer::new(),
+            output,
+            state: State::Command,
+            helo: None,
+            extended: false,
+            authenticated: false,
+            transaction: None,
+            errors: 0,
+        })
+    }
+
+    /// Append octets received from the transport. Octets offered between [`Event::StartTls`] and
+    /// [`tls_started`](Self::tls_started) were sent in clear and close the connection.
+    pub fn receive(&mut self, data: &[u8]) {
+        match self.state {
+            State::Closed => {}
+            State::AwaitingTls if !data.is_empty() => self.close(),
+            _ if self.input.len().saturating_add(data.len()) > MAX_PENDING_INPUT => {
+                self.reply(421, Some((7, 0)), "Too much unread input");
+                self.close();
+            }
+            _ => self.input.push(data),
+        }
+    }
+
+    /// The octets to send, which are then forgotten.
+    #[must_use]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.output)
+    }
+
+    /// Whether the connection is over: send what is in the output, then close.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        matches!(self.state, State::Closed)
+    }
+
+    /// The name the client gave, once it has greeted.
+    #[must_use]
+    pub fn helo(&self) -> Option<&Domain> {
+        self.helo.as_ref()
+    }
+
+    /// Whether the client used `EHLO`.
+    #[must_use]
+    pub fn is_extended(&self) -> bool {
+        self.extended
+    }
+
+    /// Whether the connection is inside TLS.
+    #[must_use]
+    pub fn is_tls(&self) -> bool {
+        self.tls
+    }
+
+    /// Whether `AUTH` succeeded.
+    #[must_use]
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    /// Say 421 and close, for a shutdown or a timeout (RFC 5321 section 3.8).
+    pub fn shutdown(&mut self) {
+        if !self.is_closed() {
+            // Inside the TLS handshake there is nothing that may be written.
+            if !matches!(self.state, State::AwaitingTls) {
+                self.reply(421, Some((3, 2)), "Service closing");
+            }
+            self.close();
+        }
+    }
+
+    /// The TLS handshake succeeded. Everything learned from the client is forgotten (RFC 3207 section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`] unless [`Event::StartTls`] is outstanding.
+    pub fn tls_started(&mut self) -> Result<(), StateError> {
+        if !matches!(self.state, State::AwaitingTls) {
+            return Err(StateError);
+        }
+        self.tls = true;
+        self.helo = None;
+        self.extended = false;
+        self.authenticated = false;
+        self.transaction = None;
+        self.input = LineBuffer::new();
+        self.state = State::Command;
+        Ok(())
+    }
+
+    /// Accept the pending sender, recipient, message or authentication.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`] when nothing of those is pending.
+    pub fn accept(&mut self) -> Result<(), StateError> {
+        match core::mem::replace(&mut self.state, State::Command) {
+            State::Mail(mail) => {
+                self.transaction = Some(Transaction {
+                    mail,
+                    recipients: Vec::new(),
+                });
+                self.reply(250, Some((1, 0)), "OK");
+            }
+            State::Recipient(recipient) => {
+                if let Some(t) = &mut self.transaction {
+                    t.recipients.push(recipient);
+                }
+                self.reply(250, Some((1, 5)), "OK");
+            }
+            State::Message => self.reply(250, Some((0, 0)), "OK"),
+            State::Auth => {
+                self.authenticated = true;
+                self.reply(235, Some((7, 0)), "Authentication successful");
+            }
+            other => {
+                self.state = other;
+                return Err(StateError);
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse the pending sender, recipient, message or authentication with a 4yz or 5yz reply.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`] when nothing is pending or the reply is not a refusal.
+    pub fn reject(&mut self, reply: &Reply) -> Result<(), StateError> {
+        let pending = matches!(
+            self.state,
+            State::Mail(_) | State::Recipient(_) | State::Message | State::Auth
+        );
+        if !pending || !(reply.is_transient() || reply.is_permanent()) {
+            return Err(StateError);
+        }
+        self.state = State::Command;
+        reply.write(&mut self.output);
+        self.count_error();
+        Ok(())
+    }
+
+    /// Send a SASL challenge (a 334 reply); the next line is the client's response.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`] unless an authentication decision is pending.
+    pub fn auth_challenge(&mut self, challenge: &[u8]) -> Result<(), StateError> {
+        if !matches!(self.state, State::Auth) || challenge.len() > MAX_AUTH_LINE / 4 * 3 - 6 {
+            return Err(StateError);
+        }
+        self.state = State::AuthLine;
+        self.output.extend_from_slice(b"334 ");
+        self.output
+            .extend_from_slice(base64::encode(challenge).as_bytes());
+        self.output.extend_from_slice(b"\r\n");
+        Ok(())
+    }
+
+    /// Process waiting input up to the next thing the caller must handle. `None` means more input is needed,
+    /// TLS is awaited or the connection is closed.
+    pub fn poll(&mut self) -> Option<Event> {
+        self.refuse_undecided();
+        loop {
+            let step = match self.state {
+                State::Command => self.input.next_line(MAX_EXTENDED_COMMAND_LINE),
+                State::AuthLine => self.input.next_line(MAX_AUTH_LINE),
+                State::Data(_) => {
+                    let event = self.poll_data();
+                    // A refused message is answered here, and pipelined commands may follow it.
+                    if event.is_none() && matches!(self.state, State::Command) {
+                        continue;
+                    }
+                    return event;
+                }
+                _ => return None,
+            };
+            match step {
+                Ok(Some(line)) => {
+                    let event = if matches!(self.state, State::AuthLine) {
+                        self.auth_line(line)
+                    } else {
+                        self.command(&line)
+                    };
+                    if event.is_some() {
+                        return event;
+                    }
+                }
+                Ok(None) => return None,
+                Err(e) => {
+                    self.framing(e);
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn refuse_undecided(&mut self) {
+        let reply = match self.state {
+            State::Mail(_) => Reply::fixed(550, Some((7, 1)), "Sender refused"),
+            State::Recipient(_) => Reply::fixed(550, Some((7, 1)), "Relaying denied"),
+            State::Message => Reply::fixed(451, Some((3, 0)), "Message not stored"),
+            State::Auth => Reply::fixed(454, Some((7, 0)), "Authentication unavailable"),
+            _ => return,
+        };
+        // A pending state and a refusal reply: this cannot fail.
+        let _ = self.reject(&reply);
+    }
+
+    fn poll_data(&mut self) -> Option<Event> {
+        let State::Data(reader) = &mut self.state else {
+            return None;
+        };
+        let content = match reader.read(&mut self.input) {
+            Ok(None) => return None,
+            Ok(Some(content)) => content,
+            Err(e) => {
+                self.framing(e);
+                return None;
+            }
+        };
+        self.state = State::Command;
+        let transaction = self.transaction.take()?;
+        match content {
+            Ok(content) => {
+                self.state = State::Message;
+                Some(Event::Message(Message {
+                    mail: transaction.mail,
+                    recipients: transaction.recipients,
+                    content,
+                }))
+            }
+            Err(DataError::TooLarge) => {
+                self.error(552, (3, 4), "Message too large");
+                None
+            }
+            Err(_) => {
+                self.error(554, (6, 0), "Text line too long");
+                None
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.state = State::Closed;
+        self.input = LineBuffer::new();
+        self.transaction = None;
+    }
+
+    fn reply(&mut self, code: u16, enhanced: Option<(u16, u16)>, text: &str) {
+        Reply::fixed(code, enhanced, text).write(&mut self.output);
+    }
+
+    fn error(&mut self, code: u16, enhanced: (u16, u16), text: &str) {
+        self.reply(code, Some(enhanced), text);
+        self.count_error();
+    }
+
+    /// Bound the errors of one connection, which also bounds address harvesting (RFC 5321 section 7.8).
+    fn count_error(&mut self) {
+        self.errors = self.errors.saturating_add(1);
+        if self.errors > self.config.max_errors {
+            self.reply(421, Some((7, 0)), "Too many errors");
+            self.close();
+        }
+    }
+
+    /// A bare CR or LF, or a line with no end in sight. Nothing after it can be trusted to be a command: two
+    /// parsers that disagree about line ends is how a second message is smuggled (RFC 5321 section 2.3.8).
+    fn framing(&mut self, e: LineError) {
+        let text = match e {
+            LineError::TooLong { .. } => "Line too long",
+            LineError::BareCr | LineError::BareLf => "Bare CR or LF not allowed",
+        };
+        self.reply(421, Some((5, 2)), text);
+        self.close();
+    }
+
+    fn command(&mut self, line: &[u8]) -> Option<Event> {
+        // Once SMTPUTF8 is offered its syntax is parsed; MAIL and RCPT then require the parameter.
+        match Command::parse(line, self.config.smtputf8) {
+            Ok(command) => self.run(command),
+            Err(e) => {
+                let verb = line.get(..4).unwrap_or_default();
+                match e {
+                    CommandError::Unrecognized => self.error(500, (5, 1), "Command unrecognized"),
+                    CommandError::TooLong => self.error(500, (5, 2), "Line too long"),
+                    CommandError::Path(_) if verb.eq_ignore_ascii_case(b"MAIL") => {
+                        self.error(501, (1, 7), "Bad sender address syntax");
+                    }
+                    CommandError::Path(_) => {
+                        self.error(501, (1, 3), "Bad recipient address syntax");
+                    }
+                    CommandError::Parameter => self.error(501, (5, 4), "Bad parameter"),
+                    CommandError::Syntax => self.error(501, (5, 2), "Syntax error"),
+                }
+                // What follows a BDAT line is message data, not commands.
+                if verb.eq_ignore_ascii_case(b"BDAT") {
+                    self.close();
+                }
+                None
+            }
+        }
+    }
+
+    fn run(&mut self, command: Command) -> Option<Event> {
+        match command {
+            Command::Ehlo(name) => self.greet(name, true),
+            Command::Helo(name) => self.greet(name, false),
+            Command::Mail { from, params } => return self.mail(from, &params),
+            Command::Rcpt { to, params } => return self.recipient(to, &params),
+            Command::Data => self.data(),
+            Command::Rset => {
+                self.transaction = None;
+                self.reply(250, Some((0, 0)), "OK");
+            }
+            Command::Noop(_) => self.reply(250, Some((0, 0)), "OK"),
+            Command::Quit => {
+                self.reply(221, Some((0, 0)), "Bye");
+                self.close();
+            }
+            Command::Vrfy { .. } => {
+                self.reply(252, Some((0, 0)), "Cannot verify, send to find out");
+            }
+            Command::Help(_) => self.reply(214, Some((0, 0)), "See RFC 5321"),
+            Command::Expn { .. } => self.error(502, (5, 1), "Not implemented"),
+            Command::StartTls => return self.start_tls(),
+            Command::Auth { mechanism, initial } => return self.auth(mechanism, initial),
+            Command::Lhlo(_) => self.error(500, (5, 1), "This is SMTP, not LMTP"),
+            Command::Bdat { .. } => {
+                // Not offered, so the chunk that follows would be read as commands.
+                self.error(502, (5, 1), "CHUNKING not offered");
+                self.close();
+            }
+        }
+        None
+    }
+
+    fn greet(&mut self, name: Domain, extended: bool) {
+        self.helo = Some(name);
+        self.extended = extended;
+        self.transaction = None;
+        let mut lines = Vec::from([String::from(self.config.domain.as_str())]);
+        if extended {
+            let auth_allowed =
+                !self.authenticated && (self.tls || self.config.allow_plaintext_auth);
+            let offered = Extensions {
+                pipelining: true,
+                eight_bit_mime: true,
+                enhanced_status_codes: true,
+                smtputf8: self.config.smtputf8,
+                starttls: self.config.starttls && !self.tls,
+                size: Some(self.config.max_message_size as u64),
+                auth: if auth_allowed {
+                    self.config.auth_mechanisms.clone()
+                } else {
+                    Vec::new()
+                },
+                ..Extensions::default()
+            };
+            lines.extend(offered.to_lines());
+        }
+        match Reply::multiline(250, lines.iter().map(String::as_str)) {
+            Ok(reply) => reply.write(&mut self.output),
+            // The configured name and at most 32 short mechanisms always fit.
+            Err(_) => self.reply(451, None, "Local error"),
+        }
+    }
+
+    fn mail(&mut self, from: Option<Mailbox>, params: &[Param]) -> Option<Event> {
+        if self.helo.is_none() {
+            self.error(503, (5, 1), "Send EHLO first");
+        } else if self.transaction.is_some() {
+            self.error(503, (5, 1), "Sender already given");
+        } else if self.config.require_tls && !self.tls {
+            self.error(530, (7, 0), "Must issue a STARTTLS command first");
+        } else if self.config.require_auth && !self.authenticated {
+            self.error(530, (7, 0), "Authentication required");
+        } else {
+            match self.mail_params(from, params) {
+                Ok(mail) => {
+                    self.state = State::Mail(mail.clone());
+                    return Some(Event::Mail(mail));
+                }
+                Err(reply) => {
+                    reply.write(&mut self.output);
+                    self.count_error();
+                }
+            }
+        }
+        None
+    }
+
+    fn mail_params(&self, from: Option<Mailbox>, params: &[Param]) -> Result<MailFrom, Reply> {
+        let bad_value = || Reply::fixed(501, Some((5, 4)), "Bad parameter value");
+        let unknown = || Reply::fixed(555, Some((5, 4)), "Parameter not recognized");
+        if !self.extended && !params.is_empty() {
+            return Err(unknown());
+        }
+        let mut mail = MailFrom {
+            from,
+            size: None,
+            eight_bit: false,
+            smtputf8: false,
+        };
+        for (i, p) in params.iter().enumerate() {
+            let is = |k: &str| p.keyword.eq_ignore_ascii_case(k);
+            if params[..i].iter().any(|q| is(&q.keyword)) {
+                return Err(Reply::fixed(501, Some((5, 4)), "Parameter repeated"));
+            }
+            if is("SIZE") {
+                let value = p.value.as_deref().ok_or_else(bad_value)?;
+                if value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad_value());
+                }
+                // Twenty digits may not fit; that is too large all the same.
+                let size = value.parse::<u64>().unwrap_or(u64::MAX);
+                if size > self.config.max_message_size as u64 {
+                    return Err(Reply::fixed(552, Some((3, 4)), "Message too large"));
+                }
+                mail.size = Some(size);
+            } else if is("BODY") {
+                match p.value.as_deref() {
+                    Some(v) if v.eq_ignore_ascii_case("8BITMIME") => mail.eight_bit = true,
+                    Some(v) if v.eq_ignore_ascii_case("7BIT") => {}
+                    _ => return Err(bad_value()),
+                }
+            } else if is("SMTPUTF8") && self.config.smtputf8 {
+                if p.value.is_some() {
+                    return Err(bad_value());
+                }
+                mail.smtputf8 = true;
+            } else if is("AUTH") && !self.config.auth_mechanisms.is_empty() {
+                // Checked and discarded, which is AUTH=<> (RFC 4954 section 5): no client is trusted.
+                let value = p.value.as_deref().ok_or_else(bad_value)?;
+                xtext_decode(value).map_err(|_| bad_value())?;
+            } else {
+                return Err(unknown());
+            }
+        }
+        if !mail.smtputf8 && mail.from.as_ref().is_some_and(|m| !m.is_ascii()) {
+            return Err(Reply::fixed(550, Some((6, 7)), "Address needs SMTPUTF8"));
+        }
+        Ok(mail)
+    }
+
+    fn recipient(&mut self, to: Recipient, params: &[Param]) -> Option<Event> {
+        let Some(t) = &self.transaction else {
+            self.error(503, (5, 1), "Send MAIL first");
+            return None;
+        };
+        let utf8 = to.mailbox().is_some_and(|m| !m.is_ascii());
+        if utf8 && !t.mail.smtputf8 {
+            self.error(553, (6, 7), "Address needs SMTPUTF8");
+        } else if !params.is_empty() {
+            self.error(555, (5, 4), "Parameter not recognized");
+        } else if t.recipients.len() >= self.config.max_recipients {
+            // Not counted as an error: the client is told to send the rest later.
+            self.reply(452, Some((5, 3)), "Too many recipients");
+        } else {
+            self.state = State::Recipient(to.clone());
+            return Some(Event::Recipient(to));
+        }
+        None
+    }
+
+    fn data(&mut self) {
+        match &self.transaction {
+            None => self.error(503, (5, 1), "Send MAIL first"),
+            Some(t) if t.recipients.is_empty() => self.error(554, (5, 1), "No valid recipients"),
+            Some(_) => {
+                self.state = State::Data(DataReader::new(
+                    self.config.max_message_size,
+                    self.config.max_text_line,
+                ));
+                self.reply(354, None, "End data with <CR><LF>.<CR><LF>");
+            }
+        }
+    }
+
+    fn start_tls(&mut self) -> Option<Event> {
+        if self.tls {
+            self.error(503, (5, 1), "TLS already active");
+        } else if !self.config.starttls {
+            self.error(502, (5, 1), "Not implemented");
+        } else if !self.input.is_empty() {
+            // Plaintext sent behind STARTTLS would otherwise be read as if it had come through TLS.
+            self.reply(554, Some((5, 0)), "Data pipelined after STARTTLS");
+            self.close();
+        } else {
+            self.reply(220, Some((0, 0)), "Ready to start TLS");
+            self.state = State::AwaitingTls;
+            return Some(Event::StartTls);
+        }
+        None
+    }
+
+    fn auth(&mut self, mechanism: String, initial: Option<Secret>) -> Option<Event> {
+        if self.config.auth_mechanisms.is_empty() {
+            self.error(502, (5, 1), "Not implemented");
+        } else if self.helo.is_none() || !self.extended {
+            self.error(503, (5, 1), "Send EHLO first");
+        } else if self.authenticated {
+            self.error(503, (5, 1), "Already authenticated");
+        } else if self.transaction.is_some() {
+            self.error(503, (5, 1), "Not during a mail transaction");
+        } else if !self.tls && (self.config.require_tls || !self.config.allow_plaintext_auth) {
+            self.error(504, (5, 4), "Encryption required");
+        } else if !self.config.auth_mechanisms.contains(&mechanism) {
+            self.error(504, (5, 4), "Mechanism not supported");
+        } else {
+            self.state = State::Auth;
+            return Some(Event::Auth { mechanism, initial });
+        }
+        None
+    }
+
+    fn auth_line(&mut self, line: Vec<u8>) -> Option<Event> {
+        self.state = State::Command;
+        if line == b"*" {
+            self.error(501, (7, 0), "Authentication aborted");
+        } else if base64::decode(&line).is_err() {
+            self.error(501, (5, 2), "Cannot decode response");
+        } else {
+            self.state = State::Auth;
+            return Some(Event::AuthResponse(Secret::new(line)));
+        }
+        None
+    }
+}

@@ -1,0 +1,57 @@
+# RFC spine
+
+Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by" from `rfc_info`, errata from
+`rfc_errata`, text with `rfc_read` or `rfc_grep`. "Text not read" means the title, status and abstract only.
+
+| RFC | Title | Status | Obsoletes / updated by | Errata checked (which matter) | What we take from it | Milestone |
+|---|---|---|---|---|---|---|
+| 5321 | Simple Mail Transfer Protocol | Draft Standard, current | obsoletes 2821; updates 1123; updated by 7504 | 3 verified: 1683 (trace ABNF, matters for `Received`), 4198 (the client, not the server, tests the first digit), 2578 (editorial) | read §2.2.2, §2.3.5, §2.3.8, §2.4, §3.1, §3.3, §3.8, §4.1 to §4.3, §4.4, §4.5.1 to §4.5.3, §6.3, §7.8, D.1 | M1, M2, M3 |
+| 5322 | Internet Message Format | Draft Standard, current | obsoletes 2822; updated by 6854 | 8 verified, none on the sections read | §3.2.3 `atext`; §3.3 date-time for `Received` | M1, M2 |
+| 1035 | Domain names | text not read beyond one line | | not checked | label limit of 63 octets (§2.3.4, by grep) | M1 |
+| 1870 | Message Size Declaration | Internet Standard 10, current | obsoletes 1653 | none | §3 to §6: `SIZE`, what counts, 452 and 552 | M1, M3 |
+| 6152 | 8-bit MIME Transport | Internet Standard 71, current | obsoletes 1652 | none verified (one rejected) | §2: `BODY=7BIT` and `8BITMIME` | M1, M3 |
+| 2920 | Command Pipelining | Internet Standard 60, current | obsoletes 2197 | none | §3: server ordering (M1), client grouping (open) | M1, M3 |
+| 2034 | Returning Enhanced Error Codes | Proposed Standard, current | | none | §4, §5: the code on every 2xx, 4xx, 5xx line except greeting and `EHLO`/`HELO` | M1 |
+| 3463 | Enhanced Mail System Status Codes | Draft Standard, current | obsoletes 1893; updated by 3886, 4468, 4865, 4954, 5248 | none verified (one held, a typo) | §2, §3: syntax and codes | M1 |
+| 5248 | Registry for enhanced status codes | BCP 138, current | updates 3463, 4468, 4954 | none verified (one on file); text not read | the registry; `5.6.7` is taken from RFC 6531 | M1 |
+| 3207 | STARTTLS | Proposed Standard, current | obsoletes 2487; updated by 7817 | 1 verified (324, a missing reference) | §4, §6: the handoff, discarding state, last in a pipelined group | M1, M3 |
+| 4954 | Authentication | Proposed Standard, current | obsoletes 2554; updated by 5248 | 5 verified: 5224 (the initial response reference is RFC 2222 §5.1), 1, 1021, 1022, 4015 editorial | §3 to §6: the exchange, line lengths, reply codes, `AUTH=` | M1, M2, M3 |
+| 4422 | SASL | Proposed Standard, current | obsoletes 2222 | none | §3.1: mechanism names | M1 |
+| 6409 | Message Submission | Internet Standard 72, current | obsoletes 4409; updated by 8314 | 1 verified (3995, §8.7, editorial) | §4: authentication by default, 530, 554 | M1, M2 |
+| 8314 | Implicit TLS for submission and access | Proposed Standard, current | updated by 8997; updates 6409 and others | none verified (one on file) | §3.3 port 465; §4 server duties and the `tls` trace clause | M1, M2 |
+| 8997 | Deprecation of TLS 1.1 for submission | Proposed Standard, current | updates 8314 | none; text not read | TLS version floor | M2 |
+| 7817 | TLS server identity for email | Proposed Standard, current | updates 3207 and others | none; text not read | the client driver's certificate check | M3 |
+| 3848 | ESMTP and LMTP transmission types | Draft Standard, current | | none | §1: `with ESMTPS`, `ESMTPSA` and the rest | M2 |
+| 7504 | 521 and 556 reply codes | Proposed Standard, current | updates 1846, 5321 | none | §3: refusing at the greeting | M2 |
+| 3461 | Delivery Status Notifications (SMTP) | Draft Standard, current | obsoletes 1891; updated by 3798, 3885, 5337, 6533, 8098 | 5 verified: 686 (xtext is in §4), others editorial | §4 xtext and parameters | M1 (xtext), M4 |
+| 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, not read; text not read | the bounce message | M2 |
+| 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT`; refused until built | M1, M4 |
+| 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
+| 8689 | REQUIRETLS | Proposed Standard, current | | none verified (one reported on §4.2.1, one rejected) | §2, §4: recognized in `EHLO`; offering it is later | M4 |
+| 2033 | LMTP | Informational, current | | none | §4: `LHLO` parsed; per-recipient replies later | M1 (codec), M4 |
+
+## Line endings and SMTP smuggling
+
+What the current specification requires, from §2.3.8 and §4.1.1.4 of RFC 5321:
+
+- A conforming implementation MUST NOT recognize or generate any terminator other than CRLF.
+- A client MUST NOT send a bare CR or LF.
+- A server MUST NOT accept bare LF line endings, and in particular MUST NOT take `<LF>.<LF>` as the end of data.
+
+What this library does beyond that: a bare CR or LF anywhere ends the connection with 421 (the text does not say what
+to reply), nothing of an unfinished message is delivered, an unoffered `BDAT` closes the connection, and octets
+behind `STARTTLS` are refused. The client refuses content holding a bare CR or LF. No Internet-Draft revising RFC
+5321 is stored in `primarysource`; the datatracker was not checked.
+
+## Outside this library
+
+| RFC | Title | Status | Why not here |
+|---|---|---|---|
+| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported; §1 read | a sending MTA's policy, fetched over DNS and HTTPS: belongs in a delivery agent with a resolver and HTTP client, which then asks `Client` for `TlsPolicy::Required` and checks the certificate |
+| 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
+| 8460 | SMTP TLS Reporting | Proposed Standard; text not read | reporting by the sending MTA, later than both of the above |
+| 7208 | SPF | Proposed Standard; text not read | receipt policy needing DNS; a separate crate (ROADMAP D5) |
+| 6376 | DKIM | Internet Standard 76; text not read | message signatures needing DNS and crypto; separate (D5) |
+| 9989 | DMARC | Proposed Standard, obsoletes 7489 and 9091; text not read | built on SPF and DKIM; separate (D5) |
+| 8601 | Authentication-Results | Proposed Standard; text not read | written by whatever does the three above |
+| 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |

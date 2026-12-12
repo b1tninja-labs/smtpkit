@@ -1,0 +1,122 @@
+# smtpkit roadmap: the obligation matrix and the open decisions
+
+Written 2026-12-12. Rows are `Status | Obligation | Anchor | Test`; the row id leads the Obligation cell. `PLAN.md` holds
+scope, `docs/rfc-map.md` the RFC spine. An anchor is where to read, not proof that every word of the obligation was
+checked there; read it and its errata before building an open row.
+
+The first use is hosting a server that receives mail, so the order is server first.
+
+## Milestones
+
+| Milestone | Ends with | State |
+|---|---|---|
+| M1 | the receiving state machine and the wire codec, sans I/O | built |
+| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | open |
+| M3 | the sending client, one transaction | built except AUTH and pipelining |
+| M4 | DSN, chunking, REQUIRETLS, LMTP | open |
+| M5 | webmail (`../mxweb`): the store contract it reads | open |
+
+## M1 receiving server
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `smtp.server.hello`: greeting, `EHLO` with only the implemented extensions, `HELO`, and 503 for `MAIL` before either. | RFC 5321 §3.1, §4.1.1.1, §4.1.4 | `crates/smtpkit/tests/server.rs::greeting_and_hello` |
+| [ok] | `smtp.server.transaction`: `MAIL`, `RCPT`, `DATA` and the final dot, the caller deciding the sender, each recipient and the stored message, the envelope and unstuffed content handed over. | RFC 5321 §3.3, §4.5.2, D.1 | `crates/smtpkit/tests/server.rs::rfc5321_d1_transaction` |
+| [ok] | `smtp.server.default_deny`: a decision that is not made is a refusal, so a caller with no policy relays and stores nothing. | RFC 5321 §3.3, §4.2.5 | `crates/smtpkit/tests/server.rs::undecided_is_refused` |
+| [ok] | `smtp.server.decisions`: an answer that does not fit what is pending, or a success code used to refuse, is an error that changes nothing. | RFC 5321 §4.2 | `crates/smtpkit/tests/server.rs::answers_must_fit_what_is_pending` |
+| [ok] | `smtp.server.recipients`: a recipient limit of at least 100, answered 452 beyond it. | RFC 5321 §4.5.3.1.8, §4.5.3.1.10 | `crates/smtpkit/tests/server.rs::recipient_limit` |
+| [ok] | `smtp.server.errors`: errors and refused recipients are counted and the connection is closed with 421 past the limit. | RFC 5321 §3.8, §7.8 | `crates/smtpkit/tests/server.rs::too_many_errors_close` |
+| [ok] | `smtp.server.size`: `SIZE` is offered and checked, and data over the limit is read to its end, discarded and answered 552. | RFC 1870 §3, §5, §6 | `crates/smtpkit/tests/server.rs::size_limit` |
+| [ok] | `smtp.server.lines`: command lines are limited to 512 octets and text lines to 1000, and a line with no end closes the connection. | RFC 5321 §4.5.3.1.4, §4.5.3.1.6 | `crates/smtpkit/tests/server.rs::line_limits` |
+| [ok] | `smtp.server.smuggling`: only CRLF ends a line and only `<CRLF>.<CRLF>` ends data; a bare CR or LF closes the connection and nothing is delivered. | RFC 5321 §2.3.8, §4.1.1.4 | `crates/smtpkit/tests/server.rs::smuggling_is_refused` |
+| [ok] | `smtp.server.starttls`: `STARTTLS` hands the handshake to the caller, then forgets the greeting and transaction and is not offered again. | RFC 3207 §4, §4.2 | `crates/smtpkit/tests/server.rs::starttls_resets_the_session` |
+| [ok] | `smtp.server.starttls_injection`: octets pipelined behind `STARTTLS`, or offered before the handshake ends, close the connection and are never read as protected. | RFC 3207 §4, §6 | `crates/smtpkit/tests/server.rs::starttls_plaintext_injection_is_refused` |
+| [ok] | `smtp.server.commands`: `RSET`, `NOOP`, `QUIT`, `VRFY`, `HELP`, refused `EXPN` and unknown commands, ordering errors and a 421 shutdown. | RFC 5321 §4.1.1, §4.3.2, §4.5.1 | `crates/smtpkit/tests/server.rs::other_commands` |
+| [ok] | `smtp.server.pipelining`: pipelined commands are answered in order and wait while a decision is pending. | RFC 2920 §3.2 | `crates/smtpkit/tests/server.rs::pipelined_commands_wait_for_decisions` |
+| [ok] | `smtp.server.bdat`: `BDAT` is not offered, so it closes the connection before its chunk can be read as commands. | RFC 3030 §2 | `crates/smtpkit/tests/server.rs::unoffered_bdat_closes` |
+| [ok] | `smtp.server.mail_params`: `SIZE`, `BODY` and their errors; unknown `MAIL` and `RCPT` parameters are answered 555. | RFC 5321 §4.1.1.11; RFC 6152 §2 | `crates/smtpkit/tests/server.rs::mail_parameters` |
+| [ok] | `smtp.server.smtputf8`: `SMTPUTF8` is opt-in, and UTF-8 addresses are refused without the parameter. | RFC 6531 §3.1, §3.5 | `crates/smtpkit/tests/server.rs::smtputf8_addresses` |
+| [ok] | `smtp.server.auth`: the `AUTH` exchange is carried as opaque base64, only inside TLS by default, with 530 where authentication is required and secrets hidden from `Debug`. | RFC 4954 §4, §6; RFC 6409 §4.3 | `crates/smtpkit/tests/server.rs::auth_exchange_is_carried` |
+| [ok] | `smtp.server.split`: the dialogue is the same however the input is split. | RFC 5321 §2.4 | `crates/smtpkit/tests/server.rs::any_split_gives_the_same_dialogue` |
+| [ok] | `smtp.server.backlog`: input left unread is bounded. | RFC 5321 §7.8 | `crates/smtpkit/tests/server.rs::unread_input_is_bounded` |
+| [ok] | `smtp.path.syntax`: mailboxes, quoted local parts, address literals and source routes (dropped) parse, and bad forms are refused. | RFC 5321 §4.1.2, §4.1.3 | `crates/smtpkit/tests/codec.rs::paths_and_mailboxes` |
+| [ok] | `smtp.path.limits`: local part 64, domain 255, label 63 and path 256 octets. | RFC 5321 §4.5.3.1.1 to §4.5.3.1.3; RFC 1035 §2.3.4 | `crates/smtpkit/tests/codec.rs::address_limits` |
+| [ok] | `smtp.command.roundtrip`: every command is written and read back unchanged. | RFC 5321 §4.1.1 | `crates/smtpkit/tests/codec.rs::commands_round_trip` |
+| [ok] | `smtp.command.syntax`: verbs are case insensitive, trailing white space is tolerated and every other deviation is refused. | RFC 5321 §2.4, §4.1.1, §4.1.2 | `crates/smtpkit/tests/codec.rs::command_syntax` |
+| [ok] | `smtp.command.injection`: a caller value that would change what is read (CR, LF, NUL, a stray space) is not written. | RFC 5321 §2.3.8 | `crates/smtpkit/tests/codec.rs::writing_refuses_injection` |
+| [ok] | `smtp.reply.parse`: multiline replies and enhanced status codes are read. | RFC 5321 §4.2.1; RFC 2034 §4; RFC 3463 §2 | `crates/smtpkit/tests/codec.rs::replies_multiline_and_enhanced` |
+| [ok] | `smtp.reply.hostile`: differing codes, bad codes, bare LF, endless and over-long replies are permanent errors. | RFC 5321 §4.2, §4.5.3.1.5 | `crates/smtpkit/tests/codec.rs::hostile_replies` |
+| [ok] | `smtp.reply.write`: replies are written with the enhanced code on every line, and text that could inject is refused. | RFC 2034 §4; RFC 5321 §4.2 | `crates/smtpkit/tests/codec.rs::replies_written` |
+| [ok] | `smtp.ehlo.parse`: `EHLO` keywords and their parameters are read without regard to case. | RFC 5321 §4.1.1.1 | `crates/smtpkit/tests/codec.rs::ehlo_keywords` |
+| [ok] | `smtp.data.stuffing`: dot-stuffing in both directions with size and line limits; bare CR or LF is never written. | RFC 5321 §4.5.2, §4.5.3.1.6 | `crates/smtpkit/tests/codec.rs::data_is_stuffed_and_bounded` |
+| [ok] | `smtp.xtext`: xtext encodes and decodes. | RFC 3461 §4 | `crates/smtpkit/tests/codec.rs::xtext` |
+| [ok] | `smtp.hostile.garbage`: no input makes a parser or a state machine panic. | RFC 5321 §7.8 | `crates/smtpkit/tests/hostile.rs::garbage_never_panics` |
+
+## M2 hosting
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `smtp.host.driver`: a new crate with the only I/O: a listener and a server binary driving `Server` over sockets, with timeouts of at least 5 minutes per command and a 421 on shutdown. | RFC 5321 §3.8, §4.5.3.2.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_driver` |
+| [open] | `smtp.host.tls`: `STARTTLS` and implicit TLS through `tlskit` with a certificate and key the operator supplies; blocked while `tlskit` calls its server roles test peers (D1). | RFC 3207 §4; RFC 8314 §3.3, §4; RFC 8997 | `crates/smtpkit/tests/roadmap_stubs.rs::host_tls` |
+| [open] | `smtp.host.recipients`: the binary takes its local domains and mailboxes from configuration, accepts postmaster for each, and relays for nobody unauthenticated. | RFC 5321 §4.5.1 | `crates/smtpkit/tests/roadmap_stubs.rs::host_recipients` |
+| [open] | `smtp.host.delivery`: a storage hook, and a first maildir-like store: 250 only after the message is durable, 451 when storing fails. | RFC 5321 §4.2.5, §6.1 | `crates/smtpkit/tests/roadmap_stubs.rs::host_delivery` |
+| [open] | `smtp.host.received`: a `Received` line is prepended with the caller's date, the peer address, the `EHLO` name, the `with` type and the TLS cipher suite, and `Return-Path` on final delivery. | RFC 5321 §4.4; RFC 3848 §1; RFC 8314 §4.3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_received` |
+| [open] | `smtp.host.loops`: a message with 100 or more `Received` fields is refused. | RFC 5321 §6.3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_loops` |
+| [open] | `smtp.host.limits`: connections in total and per address, commands, messages and octets per time, and a minimum data rate are bounded. | RFC 5321 §7.8 | `crates/smtpkit/tests/roadmap_stubs.rs::host_limits` |
+| [open] | `smtp.host.refuse`: a connection can be refused at the greeting with 554 or 521 while still answering `QUIT`. | RFC 5321 §3.1; RFC 7504 §3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_refuse` |
+| [open] | `smtp.host.bounce`: a failure found after 250 sends one delivery report with the null reverse path. | RFC 5321 §4.4, §4.5.5; RFC 3464 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::host_bounce` |
+| [open] | `smtp.host.auth`: `AUTH` is finished with `mailkit-sasl` mechanisms against a credential hook, `PLAIN` over TLS first, with failed attempts limited. | RFC 4954 §4, §6 | `crates/smtpkit/tests/roadmap_stubs.rs::host_auth` |
+| [open] | `smtp.host.submission`: the submission listener requires authentication and fully qualified envelope domains, answering 554 otherwise. | RFC 6409 §4.2, §4.3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_submission` |
+| [open] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_stream` |
+
+## M3 sending client
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `smtp.client.transaction`: one transaction from greeting to `QUIT`, reporting accepted and refused recipients. | RFC 5321 §3.3, D.1 | `crates/smtpkit/tests/client.rs::rfc5321_d1_as_client` |
+| [ok] | `smtp.client.loopback`: client and server complete a transaction with `STARTTLS` at any chunk size. | RFC 5321 §3.3; RFC 3207 §4 | `crates/smtpkit/tests/client.rs::client_and_server_agree_at_any_chunk_size` |
+| [ok] | `smtp.client.all_refused`: no `DATA` is sent when every recipient is refused. | RFC 5321 §3.3 | `crates/smtpkit/tests/client.rs::all_refused_sends_no_data` |
+| [ok] | `smtp.client.starttls`: required TLS is never skipped, and what was said in clear is forgotten. | RFC 3207 §4, §4.2, §6 | `crates/smtpkit/tests/client.rs::starttls_is_required_and_forgets` |
+| [ok] | `smtp.client.starttls_injection`: plaintext after the 220 to `STARTTLS` ends the session. | RFC 3207 §6 | `crates/smtpkit/tests/client.rs::starttls_plaintext_injection_is_refused_by_the_client` |
+| [ok] | `smtp.client.requirements`: `SMTPUTF8`, `8BITMIME` and `SIZE` are checked before `MAIL`, `HELO` is the fallback, and content with bare CR or LF is never sent. | RFC 6531 §3.2; RFC 6152 §2; RFC 1870 §6; RFC 5321 §4.1.1.4 | `crates/smtpkit/tests/client.rs::client_requirements_and_fallback` |
+| [ok] | `smtp.client.refusals`: a refusal or a 421 at any stage ends the transaction with that stage and reply. | RFC 5321 §4.3.2 | `crates/smtpkit/tests/client.rs::server_refusals_end_the_transaction` |
+| [open] | `smtp.client.auth`: `AUTH` with `mailkit-sasl`, only inside TLS by default. | RFC 4954 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::client_auth` |
+| [open] | `smtp.client.pipelining`: commands are grouped when offered, every reply checked. | RFC 2920 §3.1 | `crates/smtpkit/tests/roadmap_stubs.rs::client_pipelining` |
+
+## M4 further extensions
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `smtp.ext.dsn`: `RET`, `ENVID`, `NOTIFY` and `ORCPT` are parsed, stored and sent. | RFC 3461 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_dsn` |
+| [open] | `smtp.ext.chunking`: `CHUNKING` and `BINARYMIME`: `BDAT` in both directions. | RFC 3030 §2, §3 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_chunking` |
+| [open] | `smtp.ext.requiretls`: the `REQUIRETLS` parameter is offered inside TLS, carried with the message and honoured when sending. | RFC 8689 §2, §4 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_requiretls` |
+| [open] | `smtp.ext.lmtp`: LMTP: `LHLO` and one reply per accepted recipient after the data. | RFC 2033 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_lmtp` |
+
+## M5 webmail (optional)
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `smtp.web.store-contract`: the layout of the delivery store is a written contract that `../mxweb` reads without linking to these crates. | PLAN.md, Web interface | `crates/smtpkit/tests/roadmap_stubs.rs::web_store_contract` |
+
+## Open owner decisions
+
+- **D1, TLS for a server on the internet.** `tlskit` documents `tls13_server` and `tls12_server` as test peers, not
+  hardened for internet exposure (its decision D3), and has no combined 1.3 and 1.2 server in the library. Options:
+  promote and harden the `tlskit` server roles; terminate TLS in a separate proxy and run `implicit_tls`; host
+  without TLS. Recommendation: take `tlskit` D3 and do the hardening, since `smtp.host.tls` and submission depend on
+  it. A TLS-terminating proxy is a stopgap for port 465 only; it cannot do `STARTTLS` on 25.
+- **D2, the hosting crate.** Recommendation: a second crate here, `smtpkit-server` (std, library plus binary), so the
+  protocol crate stays `no_std` without I/O.
+- **D3, bare CR or LF.** Built: 421 and close. The alternative, reading to the end of data and answering 554, keeps
+  the connection for a broken but honest sender and keeps a parser running on hostile input. Recommendation: keep
+  the close.
+- **D4, leniency for deployed clients.** Refused today: a space after `FROM:` or `TO:`, an underscore in the `EHLO`
+  name. Both are common enough in the field that a hosted server may lose mail or users (not measured).
+  Recommendation: stay strict until a real client is refused, then add one named switch.
+- **D5, where MX, SPF, DKIM and DMARC go.** None is in this library. MX lookup is only needed to send to other
+  domains (`dnskit`, later). Checking SPF (RFC 7208), DKIM (RFC 6376) and DMARC (RFC 9989) on receipt needs DNS
+  and signature verification and works on the message and the peer address the server already hands over.
+  Recommendation: a later, separate crate, needed before the hosted server is trusted with public mail; say so in
+  its documentation until then.
+- **D6, the web interface (decided by the owner, 2026-12-12).** A webmail in Python served through `rustgi`, a sibling
+  project (`../mxweb`), after the server path. No crate here depends on Python. No administration interface is planned.

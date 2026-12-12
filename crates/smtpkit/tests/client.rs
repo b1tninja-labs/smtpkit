@@ -1,0 +1,319 @@
+//! The sending side, against scripted replies and against the crate's own server.
+
+use smtpkit::{
+    Client, ClientConfig, ClientError, ClientEvent, Config, DataError, Domain, Event, Mailbox,
+    Outcome, Recipient, Server, Stage, TlsPolicy, Transaction,
+};
+
+fn transaction(recipients: &[&str], content: &[u8]) -> Transaction {
+    Transaction {
+        from: Some(Mailbox::parse_with("Smith@bar.com", true).unwrap()),
+        recipients: recipients
+            .iter()
+            .map(|r| Recipient::Mailbox(Mailbox::parse_with(r, true).unwrap()))
+            .collect(),
+        content: content.to_vec(),
+    }
+}
+
+fn client(tls: TlsPolicy, t: Transaction) -> Client {
+    let name = Domain::parse("bar.com").unwrap();
+    Client::new(ClientConfig { name, tls }, t).unwrap()
+}
+
+fn plain(t: Transaction) -> Client {
+    client(TlsPolicy::Never, t)
+}
+
+fn sent(c: &mut Client) -> String {
+    String::from_utf8(c.take_output()).unwrap()
+}
+
+/// Give one reply, expect no event, return what is sent next.
+fn step(c: &mut Client, reply: &str) -> String {
+    c.receive(reply.as_bytes());
+    assert_eq!(c.poll(), Ok(None), "{reply}");
+    sent(c)
+}
+
+#[test]
+fn rfc5321_d1_as_client() {
+    let t = transaction(
+        &["Jones@foo.com", "Green@foo.com", "Brown@foo.com"],
+        b"Blah blah blah...\r\n.etc. etc. etc.",
+    );
+    let mut c = plain(t);
+    assert_eq!(c.poll(), Ok(None));
+    assert_eq!(
+        step(&mut c, "220 foo.com Simple Mail Transfer Service Ready\r\n"),
+        "EHLO bar.com\r\n"
+    );
+    let ehlo = "250-foo.com greets bar.com\r\n250-8BITMIME\r\n250-SIZE\r\n250-DSN\r\n250 HELP\r\n";
+    assert_eq!(step(&mut c, ehlo), "MAIL FROM:<Smith@bar.com> SIZE=36\r\n");
+    assert_eq!(step(&mut c, "250 OK\r\n"), "RCPT TO:<Jones@foo.com>\r\n");
+    assert_eq!(step(&mut c, "250 OK\r\n"), "RCPT TO:<Green@foo.com>\r\n");
+    assert_eq!(
+        step(&mut c, "550 No such user here\r\n"),
+        "RCPT TO:<Brown@foo.com>\r\n"
+    );
+    assert_eq!(step(&mut c, "250 OK\r\n"), "DATA\r\n");
+    assert_eq!(
+        step(&mut c, "354 Start mail input; end with <CRLF>.<CRLF>\r\n"),
+        "Blah blah blah...\r\n..etc. etc. etc.\r\n.\r\n"
+    );
+    c.receive(b"250 OK\r\n");
+    let Ok(Some(ClientEvent::Delivered(outcome))) = c.poll() else {
+        panic!("not delivered")
+    };
+    assert_eq!(outcome.accepted.len(), 2);
+    assert_eq!(outcome.refused[0].0.to_string(), "Green@foo.com");
+    assert_eq!(outcome.refused[0].1.code(), 550);
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+    c.receive(b"221 foo.com Service closing transmission channel\r\n");
+    assert_eq!(c.poll(), Ok(Some(ClientEvent::Closed)));
+}
+
+/// Join a client and a server; `None` for the server's choice refuses that recipient.
+fn converse(
+    c: &mut Client,
+    s: &mut Server,
+    split: usize,
+) -> (Option<Outcome>, Vec<Vec<u8>>, Result<(), ClientError>) {
+    let mut outcome = None;
+    let mut stored = Vec::new();
+    loop {
+        let to_client = s.take_output();
+        for chunk in to_client.chunks(split) {
+            c.receive(chunk);
+            loop {
+                match c.poll() {
+                    Ok(Some(ClientEvent::StartTls)) => c.tls_started().unwrap(),
+                    Ok(Some(ClientEvent::Delivered(o))) => outcome = Some(o),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => return (outcome, stored, Err(e)),
+                }
+            }
+        }
+        let to_server = c.take_output();
+        if to_server.is_empty() {
+            return (outcome, stored, Ok(()));
+        }
+        for chunk in to_server.chunks(split) {
+            s.receive(chunk);
+            while let Some(event) = s.poll() {
+                match event {
+                    Event::Recipient(to) if to.to_string().starts_with("no") => {}
+                    Event::Mail(_) | Event::Recipient(_) => s.accept().unwrap(),
+                    Event::Message(m) => {
+                        stored.push(m.content);
+                        s.accept().unwrap();
+                    }
+                    Event::StartTls => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // The test stands in for TLS: once the client has moved on, so has the server.
+        let _ = s.tls_started();
+    }
+}
+
+#[test]
+fn client_and_server_agree_at_any_chunk_size() {
+    let content = b".start\r\n\r\n..\r\ncaf\xc3\xa9\r\n";
+    for split in [1, 2, 3, 7, 4096] {
+        let mut config = Config::new(Domain::parse("foo.com").unwrap());
+        config.starttls = true;
+        config.smtputf8 = true;
+        let mut s = Server::new(config).unwrap();
+        let t = transaction(&["a@foo.com", "nobody@foo.com", "j\u{e9}@foo.com"], content);
+        let mut c = client(TlsPolicy::Required, t);
+        let (outcome, stored, result) = converse(&mut c, &mut s, split);
+        result.unwrap();
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.accepted.len(), 2, "split {split}");
+        assert_eq!(outcome.refused.len(), 1);
+        assert_eq!(stored, [content.to_vec()]);
+        assert!(s.is_tls() && s.is_closed());
+    }
+}
+
+#[test]
+fn all_refused_sends_no_data() {
+    let mut s = Server::new(Config::new(Domain::parse("foo.com").unwrap())).unwrap();
+    let mut c = plain(transaction(&["nobody@foo.com", "no2@foo.com"], b"x\r\n"));
+    let (outcome, stored, result) = converse(&mut c, &mut s, 4096);
+    result.unwrap();
+    assert!(outcome.is_none() && stored.is_empty());
+    assert!(s.is_closed());
+}
+
+#[test]
+fn starttls_is_required_and_forgets() {
+    let mut c = client(TlsPolicy::Required, transaction(&["a@foo.com"], b""));
+    step(&mut c, "220 foo.com\r\n");
+    c.receive(b"250-foo.com\r\n250 SIZE 10\r\n");
+    assert_eq!(c.poll(), Err(ClientError::TlsUnavailable));
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+
+    let mut c = client(TlsPolicy::Required, transaction(&["a@foo.com"], b""));
+    step(&mut c, "220 foo.com\r\n");
+    assert_eq!(
+        step(&mut c, "250-foo.com\r\n250-SIZE 10\r\n250 STARTTLS\r\n"),
+        "STARTTLS\r\n"
+    );
+    c.receive(b"220 go\r\n");
+    assert_eq!(c.poll(), Ok(Some(ClientEvent::StartTls)));
+    assert_eq!(sent(&mut c), "");
+    c.tls_started().unwrap();
+    assert_eq!(c.extensions().size, None);
+    assert_eq!(sent(&mut c), "EHLO bar.com\r\n");
+    assert_eq!(
+        step(&mut c, "250 foo.com\r\n"),
+        "MAIL FROM:<Smith@bar.com>\r\n"
+    );
+
+    // A refused STARTTLS ends a required session and not an opportunistic one.
+    for (policy, next) in [
+        (TlsPolicy::Required, "QUIT\r\n"),
+        (TlsPolicy::Opportunistic, "MAIL FROM:<Smith@bar.com>\r\n"),
+    ] {
+        let mut c = client(policy, transaction(&["a@foo.com"], b""));
+        step(&mut c, "220 foo.com\r\n");
+        step(&mut c, "250-foo.com\r\n250 STARTTLS\r\n");
+        c.receive(b"454 4.7.0 not now\r\n");
+        let _ = c.poll();
+        assert_eq!(sent(&mut c), next);
+    }
+    // HELO is never a way around required TLS.
+    let mut c = client(TlsPolicy::Required, transaction(&["a@foo.com"], b""));
+    step(&mut c, "220 foo.com\r\n");
+    c.receive(b"502 no\r\n");
+    assert!(matches!(
+        c.poll(),
+        Err(ClientError::Refused(Stage::Hello, _))
+    ));
+}
+
+#[test]
+fn starttls_plaintext_injection_is_refused_by_the_client() {
+    let ready = |c: &mut Client| {
+        step(c, "220 foo.com\r\n");
+        step(c, "250-foo.com\r\n250 STARTTLS\r\n");
+    };
+    // In the same read as the 220.
+    for tail in ["250 injected\r\n", "2"] {
+        let mut c = client(TlsPolicy::Required, transaction(&["a@foo.com"], b""));
+        ready(&mut c);
+        c.receive(format!("220 go\r\n{tail}").as_bytes());
+        assert_eq!(c.poll(), Err(ClientError::PlaintextInjection));
+        assert_eq!(c.tls_started(), Err(ClientError::State));
+        assert_eq!(sent(&mut c), "");
+    }
+    // In a later read, before the handshake.
+    let mut c = client(TlsPolicy::Required, transaction(&["a@foo.com"], b""));
+    ready(&mut c);
+    c.receive(b"220 go\r\n");
+    assert_eq!(c.poll(), Ok(Some(ClientEvent::StartTls)));
+    c.receive(b"250 injected\r\n");
+    assert_eq!(c.tls_started(), Err(ClientError::PlaintextInjection));
+    assert_eq!(c.poll(), Ok(None));
+}
+
+#[test]
+fn client_requirements_and_fallback() {
+    let fails = |t: Transaction, ehlo: &str| {
+        let mut c = plain(t);
+        step(&mut c, "220 foo.com\r\n");
+        c.receive(ehlo.as_bytes());
+        let e = c.poll().unwrap_err();
+        assert_eq!(sent(&mut c), "QUIT\r\n");
+        e
+    };
+    let bare = "250 foo.com\r\n";
+    assert_eq!(
+        fails(transaction(&["a@foo.com"], b"\xff\r\n"), bare),
+        ClientError::Needs8BitMime
+    );
+    assert_eq!(
+        fails(transaction(&["j\u{e9}@foo.com"], b""), bare),
+        ClientError::NeedsSmtpUtf8
+    );
+    assert_eq!(
+        fails(
+            transaction(&["a@foo.com"], b"12345"),
+            "250-foo.com\r\n250 SIZE 6\r\n"
+        ),
+        ClientError::TooLarge
+    );
+    // No EHLO: fall back to HELO, then send no parameters.
+    let mut c = plain(transaction(&["a@foo.com"], b""));
+    step(&mut c, "220 foo.com\r\n");
+    assert_eq!(step(&mut c, "500 what\r\n"), "HELO bar.com\r\n");
+    assert_eq!(
+        step(&mut c, "250 foo.com\r\n"),
+        "MAIL FROM:<Smith@bar.com>\r\n"
+    );
+
+    let config = ClientConfig {
+        name: Domain::parse("bar.com").unwrap(),
+        tls: TlsPolicy::Never,
+    };
+    let smuggle = transaction(&["a@foo.com"], b"a\n.\nMAIL FROM:<x@y.example>\r\n");
+    assert!(matches!(
+        Client::new(config.clone(), smuggle),
+        Err(ClientError::Content(DataError::Framing(_)))
+    ));
+    assert!(matches!(
+        Client::new(config, transaction(&[], b"")),
+        Err(ClientError::NoRecipients)
+    ));
+}
+
+#[test]
+fn server_refusals_end_the_transaction() {
+    let cases = [
+        (vec!["554 go away\r\n"], Stage::Greeting),
+        (vec!["220 x\r\n", "421 busy\r\n"], Stage::Hello),
+        (vec!["220 x\r\n", "250 x\r\n", "451 later\r\n"], Stage::Mail),
+        (
+            vec!["220 x\r\n", "250 x\r\n", "250 ok\r\n", "421 bye\r\n"],
+            Stage::Recipient,
+        ),
+        (
+            vec![
+                "220 x\r\n",
+                "250 x\r\n",
+                "250 ok\r\n",
+                "250 ok\r\n",
+                "554 no\r\n",
+            ],
+            Stage::Data,
+        ),
+        (
+            vec![
+                "220 x\r\n",
+                "250 x\r\n",
+                "250 ok\r\n",
+                "250 ok\r\n",
+                "354 go\r\n",
+                "552 big\r\n",
+            ],
+            Stage::Content,
+        ),
+    ];
+    for (script, stage) in cases {
+        let mut c = plain(transaction(&["a@foo.com"], b"x\r\n"));
+        let (last, first) = script.split_last().unwrap();
+        for reply in first {
+            step(&mut c, reply);
+        }
+        c.receive(last.as_bytes());
+        match c.poll() {
+            Err(ClientError::Refused(at, _)) => assert_eq!(at, stage),
+            other => panic!("{stage:?}: {other:?}"),
+        }
+        assert_eq!(c.poll(), Ok(None));
+    }
+}

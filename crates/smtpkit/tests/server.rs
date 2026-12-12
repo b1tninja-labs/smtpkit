@@ -1,0 +1,608 @@
+//! The receiving side, driven through the public API with in-memory transcripts.
+
+use smtpkit::{Config, ConfigError, Domain, Event, Message, Recipient, Reply, Server, StateError};
+
+fn domain(name: &str) -> Domain {
+    Domain::parse(name).unwrap()
+}
+
+fn config() -> Config {
+    Config::new(domain("foo.com"))
+}
+
+fn server(config: Config) -> Server {
+    let mut server = Server::new(config).unwrap();
+    assert_eq!(text(&mut server), "220 foo.com ESMTP\r\n");
+    server
+}
+
+fn text(server: &mut Server) -> String {
+    String::from_utf8(server.take_output()).unwrap()
+}
+
+/// Accept every sender and every recipient at foo.com; collect what else happens.
+fn drive(server: &mut Server) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Some(event) = server.poll() {
+        match &event {
+            Event::Mail(_) | Event::Message(_) => server.accept().unwrap(),
+            Event::Recipient(to) => {
+                let local = to
+                    .mailbox()
+                    .is_none_or(|m| m.domain().as_str() == "foo.com");
+                if local {
+                    server.accept().unwrap();
+                }
+            }
+            _ => {}
+        }
+        events.push(event);
+    }
+    events
+}
+
+fn send(server: &mut Server, input: &str) -> String {
+    server.receive(input.as_bytes());
+    drive(server);
+    text(server)
+}
+
+fn messages(events: &[Event]) -> Vec<&Message> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Message(m) => Some(m),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A server with an open transaction and one accepted recipient.
+fn in_transaction(config: Config) -> Server {
+    let mut s = server(config);
+    let out = send(
+        &mut s,
+        "EHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\n",
+    );
+    assert!(out.ends_with("250 2.1.0 OK\r\n250 2.1.5 OK\r\n"), "{out}");
+    s
+}
+
+#[test]
+fn greeting_and_hello() {
+    let mut s = server(config());
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\n"),
+        "503 5.5.1 Send EHLO first\r\n"
+    );
+    assert_eq!(
+        send(&mut s, "EHLO bar.com\r\n"),
+        "250-foo.com\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250 SIZE 10485760\r\n"
+    );
+    assert!(s.is_extended());
+    assert_eq!(s.helo().unwrap().as_str(), "bar.com");
+    assert_eq!(send(&mut s, "helo [192.0.2.1]\r\n"), "250 foo.com\r\n");
+    assert!(!s.is_extended());
+    // Without EHLO there are no parameters.
+    assert!(send(&mut s, "MAIL FROM:<a@bar.com> SIZE=1\r\n").starts_with("555 "));
+    assert!(send(&mut s, "EHLO under_score\r\n").starts_with("501 "));
+}
+
+#[test]
+fn rfc5321_d1_transaction() {
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"MAIL FROM:<Smith@bar.com>\r\n");
+    drive(&mut s);
+    assert_eq!(text(&mut s), "250 2.1.0 OK\r\n");
+    assert_eq!(
+        send(&mut s, "RCPT TO:<Jones@foo.com>\r\n"),
+        "250 2.1.5 OK\r\n"
+    );
+    s.receive(b"RCPT TO:<Green@foo.com>\r\n");
+    assert!(matches!(s.poll(), Some(Event::Recipient(_))));
+    s.reject(&Reply::new(550, "No such user here").unwrap())
+        .unwrap();
+    assert_eq!(text(&mut s), "550 No such user here\r\n");
+    send(&mut s, "RCPT TO:<Brown@foo.com>\r\n");
+    assert_eq!(
+        send(&mut s, "DATA\r\n"),
+        "354 End data with <CR><LF>.<CR><LF>\r\n"
+    );
+    s.receive(b"Blah blah blah...\r\n..etc. etc. etc.\r\n.\r\n");
+    let events = drive(&mut s);
+    let message = messages(&events)[0];
+    assert_eq!(message.content, b"Blah blah blah...\r\n.etc. etc. etc.\r\n");
+    assert_eq!(
+        message.mail.from.as_ref().unwrap().to_string(),
+        "Smith@bar.com"
+    );
+    let names: Vec<String> = message.recipients.iter().map(ToString::to_string).collect();
+    assert_eq!(names, ["Jones@foo.com", "Brown@foo.com"]);
+    assert_eq!(text(&mut s), "250 2.0.0 OK\r\n");
+    assert_eq!(send(&mut s, "QUIT\r\n"), "221 2.0.0 Bye\r\n");
+    assert!(s.is_closed());
+    assert_eq!(send(&mut s, "NOOP\r\n"), "");
+}
+
+#[test]
+fn undecided_is_refused() {
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"MAIL FROM:<a@bar.com>\r\n");
+    assert!(matches!(s.poll(), Some(Event::Mail(_))));
+    assert_eq!(s.poll(), None);
+    assert_eq!(text(&mut s), "550 5.7.1 Sender refused\r\n");
+    send(&mut s, "MAIL FROM:<a@bar.com>\r\n");
+    // A recipient elsewhere is not decided by `drive`, so nothing is relayed.
+    assert_eq!(
+        send(&mut s, "RCPT TO:<victim@elsewhere.example>\r\n"),
+        "550 5.7.1 Relaying denied\r\n"
+    );
+    assert_eq!(
+        send(&mut s, "DATA\r\n"),
+        "554 5.5.1 No valid recipients\r\n"
+    );
+    send(&mut s, "RCPT TO:<b@foo.com>\r\n");
+    send(&mut s, "DATA\r\n");
+    s.receive(b"hello\r\n.\r\n");
+    assert!(matches!(s.poll(), Some(Event::Message(_))));
+    assert_eq!(s.poll(), None);
+    assert_eq!(text(&mut s), "451 4.3.0 Message not stored\r\n");
+}
+
+#[test]
+fn answers_must_fit_what_is_pending() {
+    let mut s = server(config());
+    assert_eq!(s.accept(), Err(StateError));
+    assert_eq!(s.tls_started(), Err(StateError));
+    assert_eq!(s.auth_challenge(b""), Err(StateError));
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"MAIL FROM:<a@bar.com>\r\n");
+    s.poll();
+    // A refusal must be 4yz or 5yz.
+    assert_eq!(s.reject(&Reply::new(250, "OK").unwrap()), Err(StateError));
+    assert_eq!(s.accept(), Ok(()));
+}
+
+#[test]
+fn recipient_limit() {
+    let utf8 = Domain::parse_with("b\u{fc}cher.example", true).unwrap();
+    assert_eq!(
+        Server::new(Config::new(utf8)).err(),
+        Some(ConfigError::Domain)
+    );
+    let mut low = config();
+    low.max_recipients = 99;
+    assert_eq!(Server::new(low).err(), Some(ConfigError::RecipientLimit));
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\n");
+    for i in 0..100 {
+        let out = send(&mut s, &format!("RCPT TO:<u{i}@foo.com>\r\n"));
+        assert_eq!(out, "250 2.1.5 OK\r\n");
+    }
+    assert_eq!(
+        send(&mut s, "RCPT TO:<u100@foo.com>\r\n"),
+        "452 4.5.3 Too many recipients\r\n"
+    );
+    send(&mut s, "DATA\r\n");
+    s.receive(b".\r\n");
+    assert_eq!(messages(&drive(&mut s))[0].recipients.len(), 100);
+}
+
+#[test]
+fn too_many_errors_close() {
+    let mut s = server(config());
+    for _ in 0..20 {
+        assert_eq!(
+            send(&mut s, "WHAT\r\n"),
+            "500 5.5.1 Command unrecognized\r\n"
+        );
+    }
+    assert_eq!(
+        send(&mut s, "WHAT\r\nNOOP\r\n"),
+        "500 5.5.1 Command unrecognized\r\n421 4.7.0 Too many errors\r\n"
+    );
+    assert!(s.is_closed());
+    // Refused recipients count too, which bounds address harvesting.
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\n");
+    let probes = "RCPT TO:<x@elsewhere.example>\r\n".repeat(30);
+    let out = send(&mut s, &probes);
+    assert_eq!(out.matches("550 ").count(), 21);
+    assert!(out.ends_with("421 4.7.0 Too many errors\r\n"));
+    assert!(s.is_closed());
+}
+
+#[test]
+fn size_limit() {
+    let mut small = config();
+    small.max_message_size = 20;
+    let mut s = server(small.clone());
+    assert!(send(&mut s, "EHLO bar.com\r\n").contains("250 SIZE 20\r\n"));
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com> SIZE=21\r\n"),
+        "552 5.3.4 Message too large\r\n"
+    );
+    assert!(
+        send(
+            &mut s,
+            "MAIL FROM:<a@bar.com> SIZE=99999999999999999999\r\n"
+        )
+        .starts_with("552")
+    );
+    assert!(send(&mut s, "MAIL FROM:<a@bar.com> SIZE=20\r\n").starts_with("250"));
+
+    // Twenty octets with CRLF fit; the stuffed dot is not counted.
+    let mut s = in_transaction(small.clone());
+    send(&mut s, "DATA\r\n");
+    s.receive(b"..2345678\r\n12345678\r\n.\r\n");
+    assert_eq!(messages(&drive(&mut s))[0].content.len(), 20);
+    // One more does not, and the dialogue stays in step.
+    let mut s = in_transaction(small);
+    send(&mut s, "DATA\r\n");
+    s.receive(b"123456789\r\n12345678\r\nRSET\r\n.\r\nNOOP\r\n");
+    assert_eq!(messages(&drive(&mut s)).len(), 0);
+    assert_eq!(
+        text(&mut s),
+        "552 5.3.4 Message too large\r\n250 2.0.0 OK\r\n"
+    );
+}
+
+#[test]
+fn line_limits() {
+    let mut s = server(config());
+    // 512 octets with CRLF pass, 513 do not, and the connection goes on.
+    let at = format!("NOOP {}\r\n", "x".repeat(505));
+    assert_eq!(at.len(), 512);
+    assert_eq!(send(&mut s, &at), "250 2.0.0 OK\r\n");
+    let over = format!("NOOP {}\r\n", "x".repeat(506));
+    assert_eq!(send(&mut s, &over), "500 5.5.2 Line too long\r\n");
+    assert!(!s.is_closed());
+    // A line with no end in sight closes it.
+    assert_eq!(
+        send(&mut s, &"x".repeat(2000)),
+        "421 4.5.2 Line too long\r\n"
+    );
+    assert!(s.is_closed());
+
+    let mut s = in_transaction(config());
+    send(&mut s, "DATA\r\n");
+    let longest = format!("{}\r\n", "y".repeat(998));
+    let stuffed = format!("..{}\r\n", "y".repeat(997));
+    s.receive(format!("{longest}{stuffed}.\r\n").as_bytes());
+    assert_eq!(messages(&drive(&mut s))[0].content.len(), 2000);
+    send(
+        &mut s,
+        "MAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\nDATA\r\n",
+    );
+    s.receive(format!("{}\r\n.\r\n", "y".repeat(999)).as_bytes());
+    assert_eq!(messages(&drive(&mut s)).len(), 0);
+    assert_eq!(text(&mut s), "554 5.6.0 Text line too long\r\n");
+}
+
+/// The server sees each of these after `DATA`; none may deliver a message or run the smuggled commands.
+#[test]
+fn smuggling_is_refused() {
+    let smuggled = "MAIL FROM:<evil@bar.com>\r\nRCPT TO:<b@foo.com>\r\nDATA\r\nfake\r\n.\r\n";
+    for fake_end in [
+        "\n.\n",
+        "\n.\r\n",
+        "\r\n.\n",
+        "\r.\r",
+        "\r\n.\r\r\n",
+        "\n\r.\r\n",
+    ] {
+        let mut s = in_transaction(config());
+        send(&mut s, "DATA\r\n");
+        s.receive(format!("real{fake_end}{smuggled}").as_bytes());
+        let events = drive(&mut s);
+        assert!(events.is_empty(), "{fake_end:?}: {events:?}");
+        assert_eq!(
+            text(&mut s),
+            "421 4.5.2 Bare CR or LF not allowed\r\n",
+            "{fake_end:?}"
+        );
+        assert!(s.is_closed());
+    }
+    // The same in a command.
+    for command in [
+        "NOOP\n",
+        "NOOP\rQUIT\r\n",
+        "EHLO a.example\nMAIL FROM:<>\r\n",
+    ] {
+        let mut s = server(config());
+        assert!(send(&mut s, command).starts_with("421 "), "{command:?}");
+        assert!(s.is_closed());
+    }
+}
+
+#[test]
+fn starttls_resets_the_session() {
+    let mut c = config();
+    c.starttls = true;
+    let mut s = server(c);
+    assert!(send(&mut s, "EHLO bar.com\r\n").contains("250-STARTTLS\r\n"));
+    send(&mut s, "MAIL FROM:<a@bar.com>\r\n");
+    s.receive(b"STARTTLS\r\n");
+    assert_eq!(s.poll(), Some(Event::StartTls));
+    assert_eq!(text(&mut s), "220 2.0.0 Ready to start TLS\r\n");
+    assert_eq!(s.poll(), None);
+    assert!(!s.is_tls());
+    s.tls_started().unwrap();
+    assert!(s.is_tls());
+    assert!(s.helo().is_none());
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\n"),
+        "503 5.5.1 Send EHLO first\r\n"
+    );
+    assert!(!send(&mut s, "EHLO bar.com\r\n").contains("STARTTLS"));
+    // The transaction from before TLS is gone.
+    assert_eq!(
+        send(&mut s, "RCPT TO:<b@foo.com>\r\n"),
+        "503 5.5.1 Send MAIL first\r\n"
+    );
+    assert_eq!(
+        send(&mut s, "STARTTLS\r\n"),
+        "503 5.5.1 TLS already active\r\n"
+    );
+
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\n");
+    assert_eq!(
+        send(&mut s, "STARTTLS\r\n"),
+        "502 5.5.1 Not implemented\r\n"
+    );
+}
+
+#[test]
+fn starttls_plaintext_injection_is_refused() {
+    let mut c = config();
+    c.starttls = true;
+    // Behind the command in the same read, a whole line or a fragment.
+    for tail in ["MAIL FROM:<evil@bar.com>\r\n", "M"] {
+        let mut s = server(c.clone());
+        send(&mut s, "EHLO bar.com\r\n");
+        s.receive(format!("STARTTLS\r\n{tail}").as_bytes());
+        assert_eq!(s.poll(), None);
+        assert_eq!(text(&mut s), "554 5.5.0 Data pipelined after STARTTLS\r\n");
+        assert!(s.is_closed());
+        assert_eq!(s.tls_started(), Err(StateError));
+    }
+    // In a later read, before the handshake.
+    let mut s = server(c);
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"STARTTLS\r\n");
+    assert_eq!(s.poll(), Some(Event::StartTls));
+    s.receive(b"NOOP\r\n");
+    assert!(s.is_closed());
+    assert_eq!(s.tls_started(), Err(StateError));
+}
+
+#[test]
+fn other_commands() {
+    let mut s = server(config());
+    for (command, reply) in [
+        ("NOOP", "250 2.0.0 OK"),
+        ("noop anything", "250 2.0.0 OK"),
+        ("RSET", "250 2.0.0 OK"),
+        ("RSET now", "501 5.5.2 Syntax error"),
+        (
+            "VRFY postmaster",
+            "252 2.0.0 Cannot verify, send to find out",
+        ),
+        ("HELP", "214 2.0.0 See RFC 5321"),
+        ("EXPN list", "502 5.5.1 Not implemented"),
+        ("LHLO bar.com", "500 5.5.1 This is SMTP, not LMTP"),
+        ("DATA", "503 5.5.1 Send MAIL first"),
+        ("AUTH PLAIN", "502 5.5.1 Not implemented"),
+        (
+            "MAIL FROM: <a@bar.com>",
+            "501 5.1.7 Bad sender address syntax",
+        ),
+    ] {
+        assert_eq!(
+            send(&mut s, &format!("{command}\r\n")),
+            format!("{reply}\r\n"),
+            "{command}"
+        );
+    }
+    let mut s = in_transaction(config());
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\n"),
+        "503 5.5.1 Sender already given\r\n"
+    );
+    assert_eq!(
+        send(&mut s, "RSET\r\nDATA\r\n"),
+        "250 2.0.0 OK\r\n503 5.5.1 Send MAIL first\r\n"
+    );
+    s.shutdown();
+    assert_eq!(text(&mut s), "421 4.3.2 Service closing\r\n");
+    assert!(s.is_closed());
+}
+
+#[test]
+fn pipelined_commands_wait_for_decisions() {
+    let mut s = server(config());
+    s.receive(b"EHLO bar.com\r\nMAIL FROM:<>\r\nRCPT TO:<Postmaster>\r\nDATA\r\n.\r\nQUIT\r\n");
+    assert!(matches!(s.poll(), Some(Event::Mail(m)) if m.from.is_none()));
+    assert!(!text(&mut s).contains("250 2.1.0"));
+    s.accept().unwrap();
+    assert_eq!(s.poll(), Some(Event::Recipient(Recipient::Postmaster)));
+    assert_eq!(text(&mut s), "250 2.1.0 OK\r\n");
+    s.accept().unwrap();
+    assert!(matches!(s.poll(), Some(Event::Message(m)) if m.content.is_empty()));
+    s.accept().unwrap();
+    assert_eq!(s.poll(), None);
+    assert!(s.is_closed());
+}
+
+#[test]
+fn unoffered_bdat_closes() {
+    for line in ["BDAT 6 LAST", "bdat junk"] {
+        let mut s = in_transaction(config());
+        let out = send(&mut s, &format!("{line}\r\nNOOP\r\n"));
+        assert!(out.starts_with("50"), "{out}");
+        assert!(!out.contains("250"), "{out}");
+        assert!(s.is_closed());
+    }
+}
+
+#[test]
+fn mail_parameters() {
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\n");
+    for (params, code) in [
+        ("SIZE", "501"),
+        ("SIZE=x", "501"),
+        ("SIZE=1 size=2", "501"),
+        ("BODY=BINARYMIME", "501"),
+        ("RET=HDRS", "555"),
+        ("SMTPUTF8", "555"),
+        ("AUTH=<>", "555"),
+        ("X==1", "501"),
+    ] {
+        let out = send(&mut s, &format!("MAIL FROM:<a@bar.com> {params}\r\n"));
+        assert_eq!(&out[..3], code, "{params}");
+    }
+    s.receive(b"MAIL FROM:<a@bar.com> BODY=8BITMIME SIZE=10\r\n");
+    let Some(Event::Mail(mail)) = s.poll() else {
+        panic!("no MAIL event")
+    };
+    assert!(mail.eight_bit);
+    assert_eq!(mail.size, Some(10));
+    s.accept().unwrap();
+    assert_eq!(text(&mut s), "250 2.1.0 OK\r\n");
+    assert!(send(&mut s, "RCPT TO:<b@foo.com> NOTIFY=NEVER\r\n").starts_with("555 "));
+}
+
+#[test]
+fn smtputf8_addresses() {
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\n");
+    assert!(send(&mut s, "MAIL FROM:<jos\u{e9}@bar.com>\r\n").starts_with("501 "));
+
+    let mut c = config();
+    c.smtputf8 = true;
+    let mut s = server(c);
+    assert!(send(&mut s, "EHLO bar.com\r\n").contains("SMTPUTF8"));
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<jos\u{e9}@bar.com>\r\n"),
+        "550 5.6.7 Address needs SMTPUTF8\r\n"
+    );
+    assert!(send(&mut s, "MAIL FROM:<a@bar.com>\r\n").starts_with("250"));
+    assert_eq!(
+        send(&mut s, "RCPT TO:<p\u{e9}@foo.com>\r\n"),
+        "553 5.6.7 Address needs SMTPUTF8\r\n"
+    );
+    send(&mut s, "RSET\r\n");
+    let out = send(
+        &mut s,
+        "MAIL FROM:<jos\u{e9}@bar.com> SMTPUTF8\r\nRCPT TO:<p\u{e9}@foo.com>\r\n",
+    );
+    assert_eq!(out, "250 2.1.0 OK\r\n250 2.1.5 OK\r\n");
+}
+
+#[test]
+fn auth_exchange_is_carried() {
+    let c = Config::submission(domain("foo.com"), &["PLAIN", "LOGIN"]);
+    let mut s = server(c);
+    // Nothing before TLS.
+    assert!(!send(&mut s, "EHLO bar.com\r\n").contains("AUTH"));
+    assert_eq!(
+        send(&mut s, "AUTH PLAIN AHUAcA==\r\n"),
+        "504 5.5.4 Encryption required\r\n"
+    );
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\n"),
+        "530 5.7.0 Must issue a STARTTLS command first\r\n"
+    );
+    s.receive(b"STARTTLS\r\n");
+    s.poll();
+    s.tls_started().unwrap();
+    text(&mut s);
+    assert!(send(&mut s, "EHLO bar.com\r\n").ends_with("250 AUTH PLAIN LOGIN\r\n"));
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\n"),
+        "530 5.7.0 Authentication required\r\n"
+    );
+    assert!(send(&mut s, "AUTH CRAM-MD5\r\n").starts_with("504 "));
+    assert!(send(&mut s, "AUTH PLAIN !!\r\n").starts_with("501 "));
+
+    // Cancelled, then undecodable.
+    for (answer, code) in [("*", "501 5.7.0"), ("####", "501 5.5.2")] {
+        s.receive(b"AUTH LOGIN\r\n");
+        assert!(matches!(s.poll(), Some(Event::Auth { .. })));
+        s.auth_challenge(b"Username:").unwrap();
+        assert_eq!(text(&mut s), "334 VXNlcm5hbWU6\r\n");
+        assert!(send(&mut s, &format!("{answer}\r\n")).starts_with(code));
+    }
+
+    s.receive(b"AUTH PLAIN\r\n");
+    let event = s.poll().unwrap();
+    assert!(matches!(&event, Event::Auth { initial: None, .. }));
+    s.auth_challenge(b"").unwrap();
+    assert_eq!(text(&mut s), "334 \r\n");
+    s.receive(b"dGVzdAB0ZXN0ADEyMzQ=\r\n");
+    let event = s.poll().unwrap();
+    let Event::AuthResponse(secret) = &event else {
+        panic!("{event:?}")
+    };
+    assert_eq!(secret.decode().unwrap(), b"test\0test\x001234");
+    assert_eq!(format!("{event:?}"), "AuthResponse(Secret(..))");
+    assert!(!format!("{s:?}").contains("dGVz"));
+    s.accept().unwrap();
+    assert_eq!(text(&mut s), "235 2.7.0 Authentication successful\r\n");
+    assert!(s.is_authenticated());
+    assert!(send(&mut s, "AUTH PLAIN\r\n").starts_with("503 "));
+    // AUTH= is checked and ignored.
+    assert!(send(&mut s, "MAIL FROM:<a@bar.com> AUTH=<>\r\n").starts_with("250"));
+
+    // An undecided authentication does not succeed.
+    let mut c = Config::submission(domain("foo.com"), &["PLAIN"]);
+    c.implicit_tls = true;
+    c.starttls = false;
+    let mut s = server(c);
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"AUTH PLAIN AHUAcA==\r\n");
+    assert!(s.poll().is_some());
+    assert_eq!(s.poll(), None);
+    assert_eq!(text(&mut s), "454 4.7.0 Authentication unavailable\r\n");
+    assert!(!s.is_authenticated());
+}
+
+#[test]
+fn any_split_gives_the_same_dialogue() {
+    let session: &[u8] = b"EHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\nDATA\r\n..dot\r\n\r\n.\r\nQUIT\r\n";
+    let run = |pieces: &[&[u8]]| {
+        let mut s = Server::new(config()).unwrap();
+        let mut events = Vec::new();
+        for piece in pieces {
+            s.receive(piece);
+            events.extend(drive(&mut s));
+        }
+        (s.take_output(), events)
+    };
+    let whole = run(&[session]);
+    assert_eq!(messages(&whole.1)[0].content, b".dot\r\n\r\n");
+    for at in 0..=session.len() {
+        assert_eq!(
+            run(&[&session[..at], &session[at..]]),
+            whole,
+            "split at {at}"
+        );
+    }
+    let octets: Vec<&[u8]> = session.chunks(1).collect();
+    assert_eq!(run(&octets), whole);
+}
+
+#[test]
+fn unread_input_is_bounded() {
+    let mut s = server(config());
+    send(&mut s, "EHLO bar.com\r\n");
+    let flood = "NOOP\r\n".repeat(100_000);
+    s.receive(flood.as_bytes());
+    s.receive(flood.as_bytes());
+    assert!(s.is_closed());
+    assert!(text(&mut s).starts_with("421 4.7.0 "));
+}
