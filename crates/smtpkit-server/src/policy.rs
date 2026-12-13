@@ -26,6 +26,8 @@ const MAX_CONFIG: usize = 1 << 20;
 const MAX_LISTEN: usize = 64;
 /// Most `resolver` lines.
 const MAX_RESOLVERS: usize = 8;
+/// The most domains with a signing key.
+const MAX_DKIM_KEYS: usize = 64;
 /// Well inside the ten minutes a client waits for the answer to the data (RFC 5321 section 4.5.3.2.6).
 const CHECK_BUDGET: Duration = Duration::from_secs(60);
 /// RFC 5321 section 4.5.3.1.7: a message of at least this many octets must be receivable.
@@ -72,6 +74,19 @@ pub struct Settings {
     pub relay: Option<RelaySettings>,
     /// How senders of arriving mail are checked; without it, they are not.
     pub checks: Option<CheckSettings>,
+    /// The keys that sign submitted mail, at most one a domain.
+    pub dkim: Vec<DkimSettings>,
+}
+
+/// The DKIM key that signs what is submitted from one local domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimSettings {
+    /// The domain, lower case: `d=`.
+    pub domain: String,
+    /// The selector under which the public key is published: `s=`.
+    pub selector: String,
+    /// The PEM file of the unencrypted RSA private key.
+    pub key: PathBuf,
 }
 
 /// SPF, DKIM and DMARC on mail that arrives from elsewhere.
@@ -150,7 +165,13 @@ impl Policy {
         let Some(mailbox) = to.mailbox() else {
             return Some(self.postmaster.clone());
         };
-        let wanted = Account::new(&mailbox.local_unquoted(), mailbox.domain().as_str()).ok()?;
+        self.resolve_address(&mailbox.local_unquoted(), mailbox.domain().as_str())
+    }
+
+    /// As [`resolve`](Self::resolve), for an address given as its unquoted local part and its domain.
+    #[must_use]
+    pub fn resolve_address(&self, local: &str, domain: &str) -> Option<Account> {
+        let wanted = Account::new(local, domain).ok()?;
         if let Some(account) = self.routes.get(&wanted) {
             return Some(account.clone());
         }
@@ -228,6 +249,7 @@ struct Draft {
     postmaster: Option<(usize, Account)>,
     relay: RelayDraft,
     resolvers: Vec<SocketAddr>,
+    dkim: Vec<(usize, DkimSettings)>,
     reject: Option<bool>,
 }
 
@@ -317,6 +339,28 @@ impl Draft {
                     return Err(Problem::BadValue);
                 };
                 self.aliases.push((number, account(from)?, account(to)?));
+            }
+            "dkim" => {
+                let (domain, rest) = value.split_once([' ', '\t']).ok_or(Problem::BadValue)?;
+                let rest = rest.trim_start();
+                let (selector, file) = rest.split_once([' ', '\t']).ok_or(Problem::BadValue)?;
+                let domain = domain.to_ascii_lowercase();
+                if self.dkim.iter().any(|(_, k)| k.domain == domain) {
+                    return Err(Problem::Repeated);
+                }
+                if self.dkim.len() >= MAX_DKIM_KEYS {
+                    return Err(Problem::BadValue);
+                }
+                let key = path(file.trim_start())?;
+                let selector = selector.to_owned();
+                self.dkim.push((
+                    number,
+                    DkimSettings {
+                        domain,
+                        selector,
+                        key,
+                    },
+                ));
             }
             "resolver" => {
                 address(&mut self.resolvers, value)?;
@@ -422,6 +466,17 @@ impl Draft {
         if relay.is_some() && !submits {
             return Err(missing("listen-submission"));
         }
+        // Only what is submitted is signed.
+        if !self.dkim.is_empty() && !submits {
+            return Err(missing("listen-submission"));
+        }
+        if let Some((line, _)) = self
+            .dkim
+            .iter()
+            .find(|(_, k)| !self.domains.contains(&k.domain))
+        {
+            return Err(at(*line, Problem::UnknownDomain));
+        }
         if self.reject.is_some() && self.resolvers.is_empty() {
             return Err(missing("resolver"));
         }
@@ -479,6 +534,7 @@ impl Draft {
             limits: self.limits,
             relay,
             checks,
+            dkim: self.dkim.into_iter().map(|(_, k)| k).collect(),
         })
     }
 }

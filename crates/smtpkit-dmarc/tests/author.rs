@@ -3,7 +3,8 @@
 mod support;
 
 use smtpkit_dmarc::{
-    Author, AuthorError, DmarcResult, Identifiers, MAX_FROM, Problem, author_domain, evaluate,
+    Author, AuthorError, DmarcResult, Identifiers, MAX_FROM, Problem, author_domain,
+    author_mailboxes, evaluate,
 };
 use support::zone;
 
@@ -194,4 +195,33 @@ fn a_message_without_one_author_domain_is_permerror_and_asks_nothing() {
     ));
     assert_eq!(found.author_domain, None);
     assert_eq!(dns.asked.len(), 0);
+}
+
+#[test]
+fn every_address_is_given_with_its_local_part() {
+    let read = |from: &str| {
+        let header = format!("From: {from}\r\n\r\n");
+        author_mailboxes(header.as_bytes()).map(|all| {
+            all.into_iter()
+                .map(|m| (m.local, m.domain))
+                .collect::<Vec<_>>()
+        })
+    };
+    let one = |local: &str, domain: &str| (local.to_owned(), domain.to_owned());
+    assert_eq!(read("a.b@Example.ORG"), Ok(vec![one("a.b", "example.org")]));
+    // The display name and what a comment or a route says are not the address.
+    assert_eq!(
+        read("\"x@evil.test\" (y@evil.test) <@r.test:\"j \\\"d\".e@example.org>"),
+        Ok(vec![one("j \"d.e", "example.org")])
+    );
+    assert_eq!(
+        read("a@one.test, g: b@two.test;, c@one.test"),
+        Ok(vec![
+            one("a", "one.test"),
+            one("b", "two.test"),
+            one("c", "one.test")
+        ])
+    );
+    assert_eq!(read("undisclosed:;"), Ok(vec![]));
+    assert_eq!(read("a@[192.0.2.1]"), Err(AuthorError::DomainLiteral));
 }

@@ -80,6 +80,25 @@ pub fn author_domain(author: Author<'_>) -> Result<String, AuthorError> {
     }
 }
 
+/// One address of a `From` field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorMailbox {
+    /// The local part, without any quoting.
+    pub local: String,
+    /// The domain, as lower-case A-labels.
+    pub domain: String,
+}
+
+/// Every address of the only `From` field of a header section, in order, members of groups included. Unlike
+/// [`author_domain`], addresses in different domains are not an error.
+///
+/// # Errors
+///
+/// As [`author_domain`], [`AuthorError::MultipleDomains`] apart. An empty group gives no address and no error.
+pub fn author_mailboxes(header: &[u8]) -> Result<Vec<AuthorMailbox>, AuthorError> {
+    Ok(parse(&from_field(header)?)?.mailboxes)
+}
+
 /// The unfolded body of the only `From` field of a header section.
 fn from_field(header: &[u8]) -> Result<Vec<u8>, AuthorError> {
     let mut rest = header;
@@ -162,7 +181,8 @@ fn unfold(value: &[u8]) -> Result<Vec<u8>, AuthorError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token<'a> {
     Atom(&'a str),
-    Quoted,
+    /// A quoted string: what stands between the quotes, escapes and all.
+    Quoted(&'a str),
     Literal,
     Special(char),
 }
@@ -194,16 +214,17 @@ fn tokens(text: &str) -> Result<Vec<Token<'_>>, AuthorError> {
                 }
             }
             '"' => {
-                loop {
-                    match chars.next().ok_or(AuthorError::Syntax)?.1 {
-                        '"' => break,
+                let end = loop {
+                    let (end, c) = chars.next().ok_or(AuthorError::Syntax)?;
+                    match c {
+                        '"' => break end,
                         '\\' => {
                             chars.next().ok_or(AuthorError::Syntax)?;
                         }
                         _ => {}
                     }
-                }
-                out.push(Token::Quoted);
+                };
+                out.push(Token::Quoted(&text[at + 1..end]));
             }
             '[' => {
                 loop {
@@ -236,6 +257,7 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     at: usize,
     domains: Vec<String>,
+    mailboxes: Vec<AuthorMailbox>,
 }
 
 impl<'a> Parser<'a> {
@@ -270,7 +292,7 @@ impl<'a> Parser<'a> {
         let start = self.at;
         while matches!(
             self.peek(),
-            Some(Token::Atom(_) | Token::Quoted | Token::Special('.'))
+            Some(Token::Atom(_) | Token::Quoted(_) | Token::Special('.'))
         ) {
             self.at += 1;
         }
@@ -283,9 +305,10 @@ impl<'a> Parser<'a> {
                 .enumerate()
                 .all(|(i, t)| (*t == Token::Special('.')) == (i % 2 == 1));
         let empty = words.is_empty();
+        let written = if local { unquote(words) } else { String::new() };
         match self.next() {
             Some(Token::Special('<')) if phrase => self.angle(),
-            Some(Token::Special('@')) if local => self.domain(true),
+            Some(Token::Special('@')) if local => self.domain(Some(written)),
             Some(Token::Special(':')) if groups && phrase && !empty => self.group(),
             _ => Err(AuthorError::Syntax),
         }
@@ -296,33 +319,36 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(Token::Special('@' | ','))) {
             while self.eat(',') {}
             self.expect('@')?;
-            self.domain(false)?;
+            self.domain(None)?;
             while self.eat(',') {
                 if self.eat('@') {
-                    self.domain(false)?;
+                    self.domain(None)?;
                 }
             }
             self.expect(':')?;
         }
+        let start = self.at;
         let mut word = false;
         loop {
             match self.next() {
-                Some(Token::Atom(_) | Token::Quoted) if !word => word = true,
+                Some(Token::Atom(_) | Token::Quoted(_)) if !word => word = true,
                 Some(Token::Special('.')) if word => word = false,
                 Some(Token::Special('@')) if word => break,
                 _ => return Err(AuthorError::Syntax),
             }
         }
-        self.domain(true)?;
+        // The `@` that ended the loop is not part of the local part.
+        let written = unquote(&self.tokens[start..self.at - 1]);
+        self.domain(Some(written))?;
         self.expect('>')
     }
 
-    /// A `domain`; `keep` is false for those of a route.
-    fn domain(&mut self, keep: bool) -> Result<(), AuthorError> {
+    /// A `domain`, of the address whose local part is `local`; `None` for those of a route.
+    fn domain(&mut self, local: Option<String>) -> Result<(), AuthorError> {
         let mut text = String::new();
         match self.next() {
             Some(Token::Atom(atom)) => text.push_str(atom),
-            Some(Token::Literal) if keep => return Err(AuthorError::DomainLiteral),
+            Some(Token::Literal) if local.is_some() => return Err(AuthorError::DomainLiteral),
             Some(Token::Literal) => return Ok(()),
             _ => return Err(AuthorError::Syntax),
         }
@@ -333,11 +359,12 @@ impl<'a> Parser<'a> {
             text.push('.');
             text.push_str(atom);
         }
-        if keep {
+        if let Some(local) = local {
             let domain = name::normalize(&text).ok_or(AuthorError::InvalidDomain)?;
             if !self.domains.contains(&domain) {
-                self.domains.push(domain);
+                self.domains.push(domain.clone());
             }
+            self.mailboxes.push(AuthorMailbox { local, domain });
         }
         Ok(())
     }
@@ -375,7 +402,36 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The local part that these words and dots spell.
+fn unquote(words: &[Token<'_>]) -> String {
+    let mut out = String::new();
+    for word in words {
+        match word {
+            Token::Atom(atom) => out.push_str(atom),
+            Token::Quoted(inside) => {
+                let mut chars = inside.chars();
+                while let Some(c) = chars.next() {
+                    out.extend(if c == '\\' { chars.next() } else { Some(c) });
+                }
+            }
+            Token::Special(c) => out.push(*c),
+            Token::Literal => {}
+        }
+    }
+    out
+}
+
 fn from_value(value: &[u8]) -> Result<String, AuthorError> {
+    let mut parser = parse(value)?;
+    match parser.domains.len() {
+        0 => Err(AuthorError::NoDomain),
+        1 => parser.domains.pop().ok_or(AuthorError::NoDomain),
+        _ => Err(AuthorError::MultipleDomains(parser.domains)),
+    }
+}
+
+/// Read a `From` field body as an address list.
+fn parse(value: &[u8]) -> Result<Parsed, AuthorError> {
     if value.len() > MAX_FROM {
         return Err(AuthorError::TooLong);
     }
@@ -387,11 +443,16 @@ fn from_value(value: &[u8]) -> Result<String, AuthorError> {
         tokens: tokens(text)?,
         at: 0,
         domains: Vec::new(),
+        mailboxes: Vec::new(),
     };
     parser.address_list()?;
-    match parser.domains.len() {
-        0 => Err(AuthorError::NoDomain),
-        1 => parser.domains.pop().ok_or(AuthorError::NoDomain),
-        _ => Err(AuthorError::MultipleDomains(parser.domains)),
-    }
+    Ok(Parsed {
+        domains: parser.domains,
+        mailboxes: parser.mailboxes,
+    })
+}
+
+struct Parsed {
+    domains: Vec<String>,
+    mailboxes: Vec<AuthorMailbox>,
 }

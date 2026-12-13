@@ -115,6 +115,7 @@ dependencies = [
  "cryptokit 0.1.0",
  "dnskit",
  "mxkit-message",
+ "pemkit",
  "smtpkit",
  "smtpkit-dkim",
  "smtpkit-dmarc",

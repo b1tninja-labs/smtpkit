@@ -16,6 +16,7 @@ use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
 use crate::queue::{Envelope, Staged};
 use crate::relay::{Relay, Site};
+use crate::signing::Signers;
 use crate::store::Delivery;
 use crate::tls::{Identity, Received, Session, TlsError};
 use crate::trace::{TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields};
@@ -44,6 +45,8 @@ pub enum StartError {
     Users(String),
     /// The settings for sending mail on could not be used. The text names no password material.
     Relay(String),
+    /// A DKIM key could not be used. The text names no key material.
+    Dkim(String),
 }
 
 impl std::fmt::Display for StartError {
@@ -56,6 +59,7 @@ impl std::fmt::Display for StartError {
             Self::Submission(what) => write!(f, "cannot take submissions: {what}"),
             Self::Users(what) => f.write_str(what),
             Self::Relay(what) => write!(f, "cannot send mail on: {what}"),
+            Self::Dkim(what) => write!(f, "cannot sign: {what}"),
         }
     }
 }
@@ -87,6 +91,7 @@ struct Shared {
     identity: Option<Identity>,
     credentials: Option<Arc<dyn Credentials>>,
     relay: Option<Arc<Relay>>,
+    signers: Signers,
 }
 
 /// What a listener is for.
@@ -179,6 +184,7 @@ impl Host {
             .transpose()
             .map_err(StartError::Relay)?
             .map(Arc::new);
+        let signers = Signers::load(&settings.dkim).map_err(StartError::Dkim)?;
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -188,6 +194,7 @@ impl Host {
             identity,
             credentials,
             relay,
+            signers,
         });
         let settings = &shared.settings;
         let kinds = [
@@ -746,7 +753,7 @@ impl Connection<'_> {
             recipient: recipient.as_deref(),
             now,
         };
-        let added = self
+        let mut added = self
             .role
             .submission
             .then(|| missing_message_id(&message.content, &id, shared.settings.hostname.as_str()))
@@ -761,6 +768,19 @@ impl Connection<'_> {
         let results = assessment.map_or_else(Vec::new, |a| a.field);
         // Nobody else may have written results in this host's name (RFC 8601 section 5).
         let content = strip_claimed(&message.content, &self.own_names());
+        // Signed last, over the message as it will be stored and sent (RFC 6376 section 5.3).
+        let signed = self.sign(&added, &content, now);
+        let dkim = match &signed {
+            None => "",
+            Some(Ok(_)) => ", signed",
+            Some(Err(_)) => ", not signed",
+        };
+        if let Some(Err(why)) = &signed {
+            eprintln!("not signing {id} from {peer}: {why}");
+        }
+        if let Some(Ok(field)) = &signed {
+            added.insert_str(0, field);
+        }
         // The results stand above the other trace fields (RFC 8601 section 4).
         let received = received_field(&info);
         let mut trace = trace_fields(&info);
@@ -787,12 +807,34 @@ impl Connection<'_> {
             }
         }
         eprintln!(
-            "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on, dmarc {dmarc}",
+            "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on, dmarc {dmarc}{dkim}",
             message.content.len(),
             accounts.len(),
             self.remote.len()
         );
         Ok(())
+    }
+
+    /// Sign what a submitter sends, when their `From` domain has a key.
+    fn sign(
+        &self,
+        added: &str,
+        content: &[u8],
+        now: SystemTime,
+    ) -> Option<Result<String, &'static str>> {
+        if !self.role.submission {
+            return None;
+        }
+        let user = self.user.as_ref()?;
+        let message = [added.as_bytes(), content].concat();
+        self.shared.signers.sign(&message, now, |local, domain| {
+            self.shared
+                .settings
+                .policy
+                .resolve_address(local, domain)
+                .as_ref()
+                == Some(user)
+        })
     }
 
     /// The names under which only this host may report authentication results.

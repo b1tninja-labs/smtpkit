@@ -82,7 +82,7 @@ with many addresses is not held by this: use long passwords.
 ## Sending on through a smarthost
 
 With these lines an authenticated submitter may also write to other domains. Mail is queued on disk and handed to one
-server, such as a provider's submission service, which delivers it. No `MX` record is looked up and nothing is signed.
+server, such as a provider's submission service, which delivers it. No `MX` record is looked up.
 
 ```text
 relay-host smtp.provider.example
@@ -104,6 +104,30 @@ queue /var/spool/smtpkit
   message.
 - Mail sent from `<>` is never reported on. No notice of delay is sent.
 - The smarthost must accept the submitters' addresses as senders.
+
+## Signing what your users send
+
+```text
+dkim example.org 2026 /etc/smtpkit/dkim-example.org.pem
+```
+
+The file is an unencrypted RSA private key, 1024 to 4096 bits; 2048 is the usual choice. Keep it readable by the server
+alone. It is read at start, where a key or selector that cannot sign stops the server. Publish the public half as a
+`TXT` record at `2026._domainkey.example.org`:
+
+    openssl genrsa -out dkim-example.org.pem 2048
+    openssl rsa -in dkim-example.org.pem -pubout -outform DER | openssl base64 -A
+
+The record's value is `v=DKIM1; k=rsa; p=` followed by what the second command prints. A record longer than 255 octets,
+as a 2048-bit one is, has to be entered as several strings of one record; DNS providers differ in how.
+
+A submitted message is signed with `rsa-sha256` when its one `From` address is in a domain with a key and is an address
+of the submitter, by the same rule as `MAIL FROM`. Otherwise it is taken and sent **unsigned**, and the log says why.
+Mail that arrives on `listen` is never signed, and neither are delivery reports. The domain must be a configured
+`domain`.
+
+The signing operation has no blinding, so a submitter able to time it precisely could learn about the key: give
+accounts to people you would trust with that.
 
 ## Checking senders
 
@@ -158,6 +182,7 @@ as `neutral`) and the peer's reverse name.
 | `queue` | directory of the queue, the rest of the line | once, with `relay-host` | |
 | `relay-retry` | seconds before the second and third attempt, 1 to 2592000; later ones wait four times as long, at most three hours | once | 1800 |
 | `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
+| `dkim` | domain, selector and PEM file of an RSA key, the rest of the line | once a domain, at most 64; needs a submission listener | none: nothing is signed |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |
 | `dmarc` | `record` or `reject` | once; needs `resolver` | `record` |
 | `domain` | a local domain | one or more, required | |

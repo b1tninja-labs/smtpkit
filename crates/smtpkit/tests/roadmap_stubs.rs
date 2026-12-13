@@ -96,11 +96,7 @@ fn mail_iprev() {
 
 // mail.dkim.sign: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.host.sign"]
-fn mail_host_sign() {
-    unimplemented!();
-}
+// mail.host.sign: built, see ROADMAP.md.
 
 // mail.dmarc: built, see ROADMAP.md.
 

@@ -9,6 +9,7 @@ pub mod policy;
 pub mod queue;
 pub mod relay;
 mod report;
+mod signing;
 pub mod store;
 pub mod tls;
 pub mod trace;

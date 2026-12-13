@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{Secured, clear_reply, connect, data, start_tls};
 use smtpkit::sasl::PlainClient;
@@ -21,6 +22,8 @@ use smtpkit::{
     Client, ClientConfig, ClientEvent, Domain, Mailbox, Recipient, TlsPolicy, Transaction,
     base64_encode,
 };
+use smtpkit_dkim::{SignatureResult, Verdict as DkimVerdict, VerifyOptions, verify};
+use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::{Credentials, Users, Verdict, check_plain, users_line};
 use smtpkit_server::driver::{Host, Role, StartError, StopHandle};
@@ -427,4 +430,146 @@ fn what_a_submitter_sends_is_not_checked_as_arriving_mail_is() {
     assert_eq!(send_with_client(&server, "alice test password"), Ok(1));
     let message = &scratch.delivered("bob")[0];
     assert!(!message.contains("Authentication-Results"), "{message}");
+}
+
+fn dkim_line() -> String {
+    format!("dkim example.org sel {}\n", data("throwaway-dkim-key.pem"))
+}
+
+/// Submit, as alice and to bob, a message with this header section.
+fn submit_header(server: &Running, header: &str) {
+    let mut peer = submissions(server);
+    peer.say(&auth_line("alice", "alice test password"), "235");
+    peer.say("MAIL FROM:<alice@example.org>\r\n", "250");
+    peer.say("RCPT TO:<bob@example.org>\r\n", "250");
+    peer.say("DATA\r\n", "354");
+    peer.say(&format!("{header}\r\nbody\r\n.\r\n"), "250");
+}
+
+/// The signatures of a message, checked against the public half of the test key.
+fn signatures(message: &str) -> Vec<SignatureResult> {
+    let mut dns = MemoryLookup::default();
+    let key = include_str!("data/throwaway-dkim-key.pub").trim();
+    dns.add_txt(
+        "sel._domainkey.example.org",
+        format!("v=DKIM1; k=rsa; p={key}"),
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    verify(
+        message.as_bytes(),
+        now.as_secs(),
+        &VerifyOptions::default(),
+        &mut dns,
+    )
+    .unwrap()
+    .signatures
+}
+
+#[test]
+fn what_a_submitter_sends_is_signed_for_their_from_domain() {
+    for from in [
+        "Alice <alice@example.org>",
+        "\"alice\"@EXAMPLE.org",
+        // An alias of hers.
+        "sales@example.org",
+    ] {
+        let scratch = Scratch::new();
+        let server = Running::start(&scratch, &dkim_line());
+        submit_header(&server, &format!("From: {from}\r\nSubject: s\r\n"));
+        let message = &scratch.delivered("bob")[0];
+        let found = signatures(message);
+        assert_eq!(found.len(), 1, "{message}");
+        assert_eq!(found[0].verdict, DkimVerdict::Pass, "{found:?}");
+        assert_eq!(found[0].domain.as_deref(), Some("example.org"));
+        // The Message-ID this server added is under the signature, which stands below the trace fields.
+        let covered = &found[0].signed_fields;
+        assert!(covered.iter().any(|f| f.eq_ignore_ascii_case("Message-ID")));
+        assert!(message.find("Received:") < message.find("DKIM-Signature:"));
+    }
+}
+
+#[test]
+fn a_from_that_is_not_the_submitters_own_is_not_signed() {
+    for header in [
+        "From: bob@example.org\r\n",
+        "From: alice@example.org, bob@example.org\r\n",
+        "From: alice@example.org\r\nFrom: bob@example.org\r\n",
+        "From: <alice@example.org> <bob@example.org>\r\n",
+        // No key for that domain.
+        "From: alice@elsewhere.test\r\n",
+        "Subject: no author\r\n",
+    ] {
+        let scratch = Scratch::new();
+        let server = Running::start(&scratch, &dkim_line());
+        submit_header(&server, header);
+        let message = &scratch.delivered("bob")[0];
+        assert!(!message.contains("DKIM-Signature"), "{header}: {message}");
+    }
+}
+
+#[test]
+fn mail_from_elsewhere_is_never_signed() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, &dkim_line());
+    let mut stream = connect(server.incoming);
+    clear_reply(&mut stream);
+    for command in [
+        "EHLO elsewhere.test\r\n",
+        "MAIL FROM:<alice@example.org>\r\n",
+        "RCPT TO:<bob@example.org>\r\n",
+        "DATA\r\n",
+        "From: alice@example.org\r\n\r\nbody\r\n.\r\n",
+    ] {
+        stream.write_all(command.as_bytes()).unwrap();
+        let reply = clear_reply(&mut stream);
+        assert!(reply.starts_with(['2', '3']), "{reply}");
+    }
+    assert!(!scratch.delivered("bob")[0].contains("DKIM-Signature"));
+}
+
+#[test]
+fn a_key_that_cannot_sign_stops_the_start() {
+    let scratch = Scratch::new();
+    let key = data("throwaway-dkim-key.pem");
+    for line in [
+        format!(
+            "dkim example.org sel {}\n",
+            scratch.0.join("none").display()
+        ),
+        format!("dkim example.org sel {}\n", data("test-only-cert.pem")),
+        format!("dkim example.org sel {}\n", data("test-only-key.pem")),
+        format!("dkim example.org a..b {key}\n"),
+    ] {
+        let settings = Settings::parse(&submission_text(&scratch.0, &line)).unwrap();
+        let store = Arc::new(DirStore::open(scratch.0.clone()).unwrap());
+        let Err(StartError::Dkim(why)) = Host::bind(settings, store) else {
+            panic!("{line}");
+        };
+        assert!(!why.contains("BEGIN"), "{why}");
+    }
+}
+
+#[test]
+fn dkim_settings() {
+    let scratch = Scratch::new();
+    let parse = |extra: &str| Settings::parse(&submission_text(&scratch.0, extra));
+    let problem = |extra: &str| parse(extra).unwrap_err().problem;
+    let keys = parse("dkim Example.ORG s1 a key file.pem\n").unwrap().dkim;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        (keys[0].domain.as_str(), keys[0].selector.as_str()),
+        ("example.org", "s1")
+    );
+    assert_eq!(keys[0].key, PathBuf::from("a key file.pem"));
+    assert_eq!(problem("dkim example.org s1\n"), Problem::BadValue);
+    assert_eq!(problem("dkim other.test s1 k\n"), Problem::UnknownDomain);
+    assert_eq!(
+        problem("dkim example.org s1 k\ndkim example.org s2 k\n"),
+        Problem::Repeated
+    );
+    let incoming_only = format!("{}dkim example.org s1 k\n", base(&scratch.0));
+    assert_eq!(
+        Settings::parse(&incoming_only).unwrap_err().problem,
+        Problem::Missing("listen-submission")
+    );
 }

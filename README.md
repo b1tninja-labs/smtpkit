@@ -53,6 +53,8 @@ only inside TLS.
 
 ## Sender authentication
 
+With a `dkim` key configured, what your users submit from that domain is signed.
+
 With a `resolver` configured, the server checks arriving mail and writes `Authentication-Results`; it rejects on a
 DMARC policy only if told to (`docs/config.md`). The checks are libraries with no I/O:
 

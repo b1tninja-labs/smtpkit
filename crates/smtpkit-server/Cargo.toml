@@ -14,7 +14,10 @@ smtpkit = { path = "../smtpkit", version = "0.1.0" }
 certpath = { path = "../../../certpath", version = "0.1.0" }
 certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
 mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
-# SPF, DKIM and DMARC on what arrives, over the DNS resolver.
+# Reads the DKIM signing keys: tlskit-pki's loader gives a key of another cryptokit build.
+pemkit = { path = "../../../pemkit", version = "0.1.0" }
+cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["rsa", "bignum", "sha2"] }
+# SPF, DKIM and DMARC on what arrives, over the DNS resolver; DKIM also signs what is submitted.
 smtpkit-dkim = { path = "../smtpkit-dkim", version = "0.1.0" }
 smtpkit-dmarc = { path = "../smtpkit-dmarc", version = "0.1.0" }
 smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
@@ -25,8 +28,7 @@ tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
 tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.2.0" }
 
 [dev-dependencies]
-# A loopback DNS server and a signer for the sender checks.
-cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["rsa", "bignum", "sha2"] }
+# A loopback DNS server for the sender checks.
 dnskit = { path = "../../../dnskit/crates/dnskit", version = "0.1.1" }
 tlskit = { path = "../../../tlskit", version = "0.2.0" }
 

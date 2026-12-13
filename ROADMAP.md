@@ -126,8 +126,8 @@ Asked for by the owner on 2026-12-12. SPF (`smtpkit-spf`), DKIM with RSA (`smtpk
 (`smtpkit-dmarc`) are built as libraries with no I/O, asking their DNS questions through `smtpkit-lookup`;
 `smtpkit-resolver` answers them with `dnskit`. The server runs them on arriving mail when a `resolver` is configured
 (`docs/config.md`). Status of each RFC was read with `rfc_info`; for an open row a section number is where to start
-reading, and the text and errata are to be read before it is built. `cryptokit` has no Ed25519 yet, which
-`mail.dkim.ed25519` needs. Order for the rest: signing before any mail is sent to other domains, then ARC and reports.
+reading, and the text and errata are to be read before it is built. `cryptokit` now has Ed25519, which
+`mail.dkim.ed25519` needs, so nothing outside blocks that row. After it: ARC and reports.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
@@ -140,7 +140,7 @@ reading, and the text and errata are to be read before it is built. `cryptokit` 
 | [ok] | `mail.dkim.sign`: a message is signed with a given RSA key, and verifies in every canonicalization. | RFC 6376 §5; RFC 8301 §3 | `crates/smtpkit-dkim/tests/sign.rs::round_trips_in_every_canonicalization` |
 | [ok] | `mail.dmarc`: the policy of the author domain is found by the DNS tree walk, identifier alignment applied to SPF and DKIM, and the published handling returned. | RFC 9989 §4.4, §4.10, §5.3 | `crates/smtpkit-dmarc/tests/tree_walk.rs::appendix_b_4_2_deep_example` |
 | [ok] | `mail.host.checks`: SPF, DKIM and DMARC are checked on arriving mail and recorded; `p=reject` is honoured only where the settings ask for it. | RFC 9989 §5.3, §5.4 | `crates/smtpkit-server/tests/checks.rs::a_dmarc_failure_is_recorded_and_the_mail_kept_unless_the_settings_say_reject` |
-| [open] | `mail.host.sign`: submitted and relayed mail is signed with the sending domain's key. | RFC 6376 §5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_host_sign` |
+| [ok] | `mail.host.sign`: what a submitter sends is signed with the key of its `From` domain, when `From` is their own address; the signature survives the smarthost. | RFC 6376 §5 | `crates/smtpkit-server/tests/relay.rs::mail_for_elsewhere_goes_through_the_smarthost_inside_tls` |
 | [open] | `mail.dmarc.aggregate`: aggregate reports are produced and sent to the addresses a domain publishes. | RFC 9990 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_aggregate` |
 | [open] | `mail.dmarc.failure`: failure reports are produced, if the owner wants them at all: they carry message data. | RFC 9991; RFC 9989 §10.2 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_failure` |
 | [open] | `mail.arc.verify`: an ARC chain on a received message is validated and recorded. | RFC 8617 §5 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_arc_verify` |
@@ -163,8 +163,8 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
   Recommendation: use an ECDSA key, and treat TLS here as opportunistic transport
   encryption, not proof of anything.
 - **D10, outbound mail (smarthost built 2026-12-12, as approved).** Submitted mail for other domains goes through one
-  configured smarthost, which needs no DNS lookups or signing here. Delivering directly to each domain's MX would need
-  `dnskit`, a queue keyed by destination, and DKIM signing (D5). Recommendation: stay with the smarthost.
+  configured smarthost, which needs no DNS lookups here. Delivering directly to each domain's MX would need
+  `dnskit` and a queue keyed by destination; DKIM signing is built. Recommendation: stay with the smarthost.
 - **D11, mechanisms.** `PLAIN` only. `LOGIN`, which some older mail programs insist on, has no RFC; `SCRAM-SHA-256` can
   use the same users file. Recommendation: add `SCRAM-SHA-256` when a client of yours wants it, `LOGIN` only if one
   cannot do `PLAIN`.

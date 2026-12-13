@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Secured, data, start_tls};
 use smtpkit::base64_encode;
+use smtpkit_dkim::{VerifyOptions, verify};
+use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::users_line;
 use smtpkit_server::driver::{Host, StartError, StopHandle};
@@ -170,7 +172,11 @@ fn mail_for_elsewhere_goes_through_the_smarthost_inside_tls() {
     let (far, near) = (Scratch::new(), Scratch::new());
     let other = smarthost(&far.0, "listen-tls");
     let port = other.addresses[1].port();
-    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    let extra = format!(
+        "relay-tls implicit\ndkim example.org sel {}\n",
+        data("throwaway-dkim-key.pem")
+    );
+    let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
 
     submit(
         &sender,
@@ -188,6 +194,22 @@ fn mail_for_elsewhere_goes_through_the_smarthost_inside_tls() {
     assert_eq!(arrived.matches("Received:").count(), 2, "{arrived}");
     assert!(arrived.contains("ESMTPSA"), "{arrived}");
     assert!(arrived.ends_with("the body, kept private\r\n"));
+    // What was sent on carries a signature that still verifies after the smarthost.
+    let mut dns = MemoryLookup::default();
+    let key = include_str!("data/throwaway-dkim-key.pub").trim();
+    dns.add_txt(
+        "sel._domainkey.example.org",
+        format!("v=DKIM1; k=rsa; p={key}"),
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let report = verify(arrived.as_bytes(), now, &VerifyOptions::default(), &mut dns).unwrap();
+    assert_eq!(
+        report.passing_domains().collect::<Vec<_>>(),
+        ["example.org"]
+    );
     // The local recipient was delivered here, once, and nothing was reported.
     assert_eq!(near.delivered("example.org", "alice").len(), 1);
 }
