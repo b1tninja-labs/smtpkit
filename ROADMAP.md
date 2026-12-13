@@ -104,11 +104,11 @@ The first use is hosting a server that receives mail, so the order is server fir
 ## Open owner decisions
 
 - **D1, TLS for a server on the internet.** `STARTTLS` and implicit TLS are built. `tlskit`'s server engines had one
-  hostile-input review on 2026-12-12; its fixes (denial of service before the handshake among them) are on the local
-  `tlskit` branch `server-hardening` (`ebd8cc9`) and **not yet on `main`, which this workspace builds against**. No
-  external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
-  Recommendation: merge the branch before exposing the server, use an ECDSA key, and treat TLS here as opportunistic
-  transport encryption, not proof of anything.
+  hostile-input review on 2026-12-12; its fixes (denial of service before the handshake among them) are `ebd8cc9` on
+  `tlskit`'s local `main`, merged that day at the owner's approval and **not pushed**, so a fresh clone does not have
+  them. No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
+  Recommendation: push `tlskit` when ready, use an ECDSA key, and treat TLS here as opportunistic transport
+  encryption, not proof of anything.
 - **D2, the hosting crate (built 2026-12-12).** As recommended: a second crate here, `smtpkit-server` (std, library plus binary), so the
   protocol crate stays `no_std` without I/O.
 - **D3, bare CR or LF.** Built: 421 and close. The alternative, reading to the end of data and answering 554, keeps
