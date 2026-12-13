@@ -16,6 +16,7 @@ use crate::command::{
     Command, CommandError, MAX_AUTH_LINE, MAX_EXTENDED_COMMAND_LINE, Secret, is_mechanism,
 };
 use crate::data::{DataError, DataReader, MAX_TEXT_LINE};
+use crate::dsn::{EnvelopeId, MailDsn, Notify, OriginalRecipient, RcptDsn, Return};
 use crate::ehlo::Extensions;
 use crate::param::{Param, xtext_decode};
 use crate::reply::Reply;
@@ -61,6 +62,10 @@ pub struct Config {
     pub require_qualified_domains: bool,
     /// Offer `SMTPUTF8`. The caller must then handle UTF-8 addresses and headers.
     pub smtputf8: bool,
+    /// Offer `DSN` (RFC 3461). The caller then owes the reports that were asked for, or has to pass the requests
+    /// on with the message. A report goes to the return path, which a stranger can forge: offer this only where
+    /// the sender is known.
+    pub dsn: bool,
 }
 
 impl Config {
@@ -82,6 +87,7 @@ impl Config {
             max_auth_failures: MIN_AUTH_FAILURES,
             require_qualified_domains: false,
             smtputf8: false,
+            dsn: false,
         }
     }
 
@@ -155,6 +161,8 @@ pub struct MailFrom {
     pub eight_bit: bool,
     /// The `SMTPUTF8` parameter was given (RFC 6531).
     pub smtputf8: bool,
+    /// `RET` and `ENVID`, when `DSN` is offered.
+    pub dsn: MailDsn,
 }
 
 /// A received message with its envelope. `Debug` shows the length of the content only.
@@ -164,6 +172,8 @@ pub struct Message {
     pub mail: MailFrom,
     /// The accepted recipients, in order.
     pub recipients: Vec<Recipient>,
+    /// What each of the recipients, in the same order, asked of reports.
+    pub recipient_dsn: Vec<RcptDsn>,
     /// The message, dot-stuffing removed, every line ending in CRLF. No trace header has been added.
     pub content: Vec<u8>,
 }
@@ -173,6 +183,7 @@ impl fmt::Debug for Message {
         f.debug_struct("Message")
             .field("mail", &self.mail)
             .field("recipients", &self.recipients)
+            .field("recipient_dsn", &self.recipient_dsn)
             .field("content_length", &self.content.len())
             .finish()
     }
@@ -206,7 +217,7 @@ pub enum Event {
 enum State {
     Command,
     Mail(MailFrom),
-    Recipient(Recipient),
+    Recipient(Recipient, RcptDsn),
     Data(DataReader),
     Message,
     AwaitingTls,
@@ -220,6 +231,7 @@ enum State {
 struct Transaction {
     mail: MailFrom,
     recipients: Vec<Recipient>,
+    dsn: Vec<RcptDsn>,
 }
 
 /// One connection, as the server sees it.
@@ -415,12 +427,14 @@ impl Server {
                 self.transaction = Some(Transaction {
                     mail,
                     recipients: Vec::new(),
+                    dsn: Vec::new(),
                 });
                 self.reply(250, Some((1, 0)), "OK");
             }
-            State::Recipient(recipient) => {
+            State::Recipient(recipient, dsn) => {
                 if let Some(t) = &mut self.transaction {
                     t.recipients.push(recipient);
+                    t.dsn.push(dsn);
                 }
                 self.reply(250, Some((1, 5)), "OK");
             }
@@ -445,7 +459,7 @@ impl Server {
     pub fn reject(&mut self, reply: &Reply) -> Result<(), StateError> {
         let pending = matches!(
             self.state,
-            State::Mail(_) | State::Recipient(_) | State::Message | State::Auth
+            State::Mail(_) | State::Recipient(..) | State::Message | State::Auth
         );
         if !pending || !(reply.is_transient() || reply.is_permanent()) {
             return Err(StateError);
@@ -542,7 +556,7 @@ impl Server {
     fn refuse_undecided(&mut self) {
         let reply = match self.state {
             State::Mail(_) => Reply::fixed(550, Some((7, 1)), "Sender refused"),
-            State::Recipient(_) => Reply::fixed(550, Some((7, 1)), "Relaying denied"),
+            State::Recipient(..) => Reply::fixed(550, Some((7, 1)), "Relaying denied"),
             State::Message => Reply::fixed(451, Some((3, 0)), "Message not stored"),
             State::Auth => Reply::fixed(454, Some((7, 0)), "Authentication unavailable"),
             _ => return,
@@ -571,6 +585,7 @@ impl Server {
                 Some(Event::Message(Message {
                     mail: transaction.mail,
                     recipients: transaction.recipients,
+                    recipient_dsn: transaction.dsn,
                     content,
                 }))
             }
@@ -700,6 +715,7 @@ impl Server {
                 eight_bit_mime: true,
                 enhanced_status_codes: true,
                 smtputf8: self.config.smtputf8,
+                dsn: self.config.dsn,
                 starttls: self.config.starttls && !self.tls,
                 size: Some(self.config.max_message_size as u64),
                 auth: if auth_allowed {
@@ -755,6 +771,7 @@ impl Server {
             size: None,
             eight_bit: false,
             smtputf8: false,
+            dsn: MailDsn::default(),
         };
         for (i, p) in params.iter().enumerate() {
             let is = |k: &str| p.keyword.eq_ignore_ascii_case(k);
@@ -783,6 +800,12 @@ impl Server {
                     return Err(bad_value());
                 }
                 mail.smtputf8 = true;
+            } else if is("RET") && self.config.dsn {
+                let value = p.value.as_deref().ok_or_else(bad_value)?;
+                mail.dsn.ret = Some(Return::parse(value).ok_or_else(bad_value)?);
+            } else if is("ENVID") && self.config.dsn {
+                let value = p.value.as_deref().ok_or_else(bad_value)?;
+                mail.dsn.envid = Some(EnvelopeId::parse(value).ok_or_else(bad_value)?);
             } else if is("AUTH") && !self.config.auth_mechanisms.is_empty() {
                 // Checked and discarded, which is AUTH=<> (RFC 4954 section 5): no client is trusted.
                 let value = p.value.as_deref().ok_or_else(bad_value)?;
@@ -815,16 +838,43 @@ impl Server {
             self.error(553, (6, 7), "Address needs SMTPUTF8");
         } else if to.mailbox().is_some_and(|m| self.unqualified(m)) {
             self.error(554, (1, 2), "Recipient domain is not fully qualified");
-        } else if !params.is_empty() {
-            self.error(555, (5, 4), "Parameter not recognized");
+        } else if let Err(reply) = self.rcpt_params(params) {
+            reply.write(&mut self.output);
+            self.count_error();
         } else if t.recipients.len() >= self.config.max_recipients {
             // Not counted as an error: the client is told to send the rest later.
             self.reply(452, Some((5, 3)), "Too many recipients");
         } else {
-            self.state = State::Recipient(to.clone());
+            let dsn = self.rcpt_params(params).unwrap_or_default();
+            self.state = State::Recipient(to.clone(), dsn);
             return Some(Event::Recipient(to));
         }
         None
+    }
+
+    /// `NOTIFY` and `ORCPT`, where `DSN` is offered; nothing else is known on `RCPT`.
+    fn rcpt_params(&self, params: &[Param]) -> Result<RcptDsn, Reply> {
+        let bad_value = || Reply::fixed(501, Some((5, 4)), "Bad parameter value");
+        let mut dsn = RcptDsn::default();
+        for p in params {
+            let value = p.value.as_deref();
+            let repeated = || Reply::fixed(501, Some((5, 4)), "Parameter repeated");
+            if self.extended && self.config.dsn && p.keyword.eq_ignore_ascii_case("NOTIFY") {
+                if dsn.notify.is_some() {
+                    return Err(repeated());
+                }
+                dsn.notify = Some(value.and_then(Notify::parse).ok_or_else(bad_value)?);
+            } else if self.extended && self.config.dsn && p.keyword.eq_ignore_ascii_case("ORCPT") {
+                if dsn.orcpt.is_some() {
+                    return Err(repeated());
+                }
+                let orcpt = value.and_then(OriginalRecipient::parse);
+                dsn.orcpt = Some(orcpt.ok_or_else(bad_value)?);
+            } else {
+                return Err(Reply::fixed(555, Some((5, 4)), "Parameter not recognized"));
+            }
+        }
+        Ok(dsn)
     }
 
     fn data(&mut self) {

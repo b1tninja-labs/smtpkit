@@ -2,8 +2,9 @@
 
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
-    Client, ClientConfig, ClientError, ClientEvent, Config, DataError, Domain, Event, Mailbox,
-    Outcome, Recipient, Server, Stage, TlsPolicy, Transaction,
+    Client, ClientConfig, ClientError, ClientEvent, Config, DataError, Domain, EnvelopeId, Event,
+    MailDsn, Mailbox, Notify, OriginalRecipient, Outcome, RcptDsn, Recipient, Return, Server,
+    Stage, TlsPolicy, Transaction,
 };
 
 fn transaction(recipients: &[&str], content: &[u8]) -> Transaction {
@@ -381,4 +382,40 @@ fn authenticates_before_mail_inside_tls_only() {
     );
     let response = step(&mut c, "334 \r\n");
     assert!(response.starts_with("AHRpbQBwcHBw"), "{response}");
+}
+
+#[test]
+fn delivery_status_requests_are_sent_only_where_offered() {
+    let requests = || {
+        let mail = MailDsn {
+            ret: Some(Return::Full),
+            envid: EnvelopeId::encode("id 1=2"),
+        };
+        let first = RcptDsn {
+            notify: Notify::parse("SUCCESS,DELAY"),
+            orcpt: OriginalRecipient::rfc822("Bob@Example.ORG"),
+        };
+        (mail, vec![first])
+    };
+    for (offer, mail, first) in [
+        (
+            "250-foo.com\r\n250 DSN\r\n",
+            "MAIL FROM:<Smith@bar.com> RET=FULL ENVID=id+201+3D2\r\n",
+            "RCPT TO:<a@foo.com> NOTIFY=SUCCESS,DELAY ORCPT=rfc822;Bob@Example.ORG\r\n",
+        ),
+        (
+            "250 foo.com\r\n",
+            "MAIL FROM:<Smith@bar.com>\r\n",
+            "RCPT TO:<a@foo.com>\r\n",
+        ),
+    ] {
+        let mut c = plain(transaction(&["a@foo.com", "b@foo.com"], b"hi\r\n"));
+        let (envelope, recipients) = requests();
+        c.request_notifications(envelope, recipients);
+        step(&mut c, "220 ready\r\n");
+        assert_eq!(step(&mut c, offer), mail);
+        assert_eq!(step(&mut c, "250 OK\r\n"), first);
+        // Nothing was asked for the second.
+        assert_eq!(step(&mut c, "250 OK\r\n"), "RCPT TO:<b@foo.com>\r\n");
+    }
 }

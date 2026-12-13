@@ -14,8 +14,11 @@ use crate::param::Param;
 /// Longest command line without extensions, CRLF included (RFC 5321 section 4.5.3.1.4).
 pub const MAX_COMMAND_LINE: usize = 512;
 /// Longest line accepted for any command: `MAIL` grows by 26 for `SIZE` (RFC 1870), 500 for `AUTH=`
-/// (RFC 4954), 10 for `SMTPUTF8` (RFC 6531) and 11 for `REQUIRETLS` (RFC 8689).
-pub const MAX_EXTENDED_COMMAND_LINE: usize = MAX_COMMAND_LINE + 26 + 500 + 10 + 11;
+/// (RFC 4954), 10 for `SMTPUTF8` (RFC 6531), 11 for `REQUIRETLS` (RFC 8689), and 9 and 107 for `RET` and `ENVID`
+/// (RFC 3461).
+pub const MAX_EXTENDED_COMMAND_LINE: usize = MAX_COMMAND_LINE + 26 + 500 + 10 + 11 + 9 + 107;
+/// Longest `RCPT` line: 530 more for `ORCPT` and `NOTIFY` (RFC 3461 section 5.4).
+const MAX_RCPT_LINE: usize = MAX_COMMAND_LINE + 530;
 /// Longest line of an authentication exchange, CRLF included (RFC 4954 section 4).
 pub const MAX_AUTH_LINE: usize = 12288;
 /// Most parameters accepted on one `MAIL` or `RCPT`.
@@ -268,6 +271,7 @@ impl Command {
         let verb = verb.to_ascii_uppercase();
         let limit = match verb.as_str() {
             "MAIL" => MAX_EXTENDED_COMMAND_LINE,
+            "RCPT" => MAX_RCPT_LINE,
             // RFC 6531 extends VRFY and EXPN with a parameter.
             "VRFY" | "EXPN" if utf8 => MAX_COMMAND_LINE + 10,
             _ => MAX_COMMAND_LINE,

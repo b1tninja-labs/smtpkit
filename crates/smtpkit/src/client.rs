@@ -15,6 +15,7 @@ use mxkit_sasl::{ClientMechanism, Secret as SaslSecret};
 use crate::address::{Domain, Mailbox, Recipient};
 use crate::command::{Command, CommandError, MAX_COMMAND_LINE, Secret};
 use crate::data::{DataError, MAX_TEXT_LINE, write_data};
+use crate::dsn::{MailDsn, RcptDsn};
 use crate::ehlo::Extensions;
 use crate::param::Param;
 use crate::reply::{Reply, ReplyError, ReplyParser};
@@ -203,6 +204,8 @@ pub struct Client {
     accepted: Vec<Recipient>,
     refused: Vec<(Recipient, Reply)>,
     auth: Option<Authentication>,
+    mail_dsn: MailDsn,
+    recipient_dsn: Vec<RcptDsn>,
 }
 
 impl fmt::Debug for Client {
@@ -248,7 +251,18 @@ impl Client {
             accepted: Vec::new(),
             refused: Vec::new(),
             auth: None,
+            mail_dsn: MailDsn::default(),
+            recipient_dsn: Vec::new(),
         })
+    }
+
+    /// Ask for delivery status notifications (RFC 3461): `mail` on `MAIL`, and `recipients` on the `RCPT` of each
+    /// recipient of the transaction, in the same order; a shorter list asks nothing for the rest. None of it is
+    /// sent to a server that does not offer `DSN`, which [`extensions`](Self::extensions) tells; what RFC 3461
+    /// section 5.2.2 then asks of a relay is the caller's to do. Call this before the greeting is polled.
+    pub fn request_notifications(&mut self, mail: MailDsn, recipients: Vec<RcptDsn>) {
+        self.mail_dsn = mail;
+        self.recipient_dsn = recipients;
     }
 
     /// Authenticate with `mechanism` before sending (RFC 4954), and send nothing if that cannot be done. It is
@@ -526,6 +540,14 @@ impl Client {
         if self.utf8 {
             params.push(Param::flag("SMTPUTF8"));
         }
+        if ext.dsn {
+            if let Some(ret) = self.mail_dsn.ret {
+                params.push(Param::new("RET", ret.as_str()));
+            }
+            if let Some(envid) = &self.mail_dsn.envid {
+                params.push(Param::new("ENVID", envid.as_str()));
+            }
+        }
         let from = self.transaction.from.clone();
         self.send(&Command::Mail { from, params }, State::Mail)
     }
@@ -534,9 +556,22 @@ impl Client {
     fn recipient(&mut self) -> Result<(), ClientError> {
         match self.transaction.recipients.get(self.next) {
             Some(to) => {
+                let mut params = Vec::new();
+                if let Some(dsn) = self
+                    .recipient_dsn
+                    .get(self.next)
+                    .filter(|_| self.extensions.dsn)
+                {
+                    if let Some(notify) = dsn.notify {
+                        params.push(Param::new("NOTIFY", &notify.to_string()));
+                    }
+                    if let Some(orcpt) = &dsn.orcpt {
+                        params.push(Param::new("ORCPT", orcpt.as_str()));
+                    }
+                }
                 let command = Command::Rcpt {
                     to: to.clone(),
-                    params: Vec::new(),
+                    params,
                 };
                 self.send(&command, State::Recipient)
             }

@@ -113,6 +113,22 @@ queue /var/spool/smtpkit
   mistaken sender address reflects nothing. Mail sent from `<>` is never reported on.
 - The smarthost must accept the submitters' addresses as senders.
 
+## Delivery status notifications
+
+The submission ports offer `DSN` (RFC 3461); `listen` and `listen-tls` do not. A report goes to the return path,
+which a stranger can forge, so this host takes the requests only from its own users and puts every report in the
+submitter's own mailbox, sending none over SMTP. A sender outside treats this host as one without `DSN`.
+
+- `NOTIFY=SUCCESS`: a local recipient is reported as delivered once the message is stored. A recipient sent on to a
+  smarthost that offers `DSN` is that server's to report; through one that does not, it is reported as relayed.
+- `NOTIFY` without `FAILURE`, `NEVER` included: no failure report. Without `DELAY`: no delay notice. A recipient with
+  no `NOTIFY` has failures and delay reported.
+- `RET=FULL` brings the whole message back in a failure report, up to 10 MiB; otherwise the header section is.
+- `ENVID` and `ORCPT` are returned in the reports and, with `NOTIFY` and `RET`, passed to a smarthost that offers `DSN`.
+  Such a smarthost sends its own reports to the return path, over ordinary mail.
+- To a smarthost without `DSN`, `NOTIFY=NEVER` cannot be passed on, so it may still report a failure of its own.
+- Nothing is reported for mail sent from `<>`, and the postmaster is not told of what is dropped; the log says it.
+
 ## Signing what your users send
 
 ```text

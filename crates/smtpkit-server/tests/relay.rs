@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Secured, data, start_tls};
-use smtpkit::base64_encode;
+use smtpkit::{Notify, Return, base64_encode};
 use smtpkit_dkim::{VerifyOptions, verify};
 use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
@@ -147,10 +147,16 @@ fn authenticated(sender: &Running) -> Secured {
 
 /// Submit one message from `from` (empty for `<>`) to `recipients`.
 fn submit(sender: &Running, from: &str, recipients: &[&str]) {
+    let recipients: Vec<_> = recipients.iter().map(|&to| (to, "")).collect();
+    submit_asking(sender, from, "", &recipients);
+}
+
+/// As [`submit`], with parameters on `MAIL` and on each `RCPT`.
+fn submit_asking(sender: &Running, from: &str, mail: &str, recipients: &[(&str, &str)]) {
     let mut session = authenticated(sender);
-    session.say(&format!("MAIL FROM:<{from}>\r\n"), "250");
-    for to in recipients {
-        session.say(&format!("RCPT TO:<{to}>\r\n"), "250");
+    session.say(&format!("MAIL FROM:<{from}>{mail}\r\n"), "250");
+    for (to, parameters) in recipients {
+        session.say(&format!("RCPT TO:<{to}>{parameters}\r\n"), "250");
     }
     session.say("DATA\r\n", "354");
     session.say(
@@ -520,4 +526,207 @@ fn a_queue_entry_exists_only_once_committed() {
     }
     queue.sweep().unwrap();
     assert_eq!(std::fs::read_dir(near.0.join("queue")).unwrap().count(), 0);
+}
+
+/// What the one report in alice's mailbox says, once it is there.
+fn report_in(scratch: &Scratch) -> String {
+    until("report", || {
+        !scratch.delivered("example.org", "alice").is_empty()
+    });
+    let mut all = scratch.delivered("example.org", "alice");
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+fn holds_all(report: &str, wanted: &[&str]) {
+    for wanted in wanted {
+        assert!(report.contains(wanted), "{wanted:?} not in {report}");
+    }
+}
+
+#[test]
+fn delivery_status_requests_are_stored_and_sent_on() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let extra = format!("relay-credentials {}\n", near.0.join("login").display());
+    let sender = Running::start(&sender_text(&near.0, closed_port(), &extra), &near.0);
+    submit_asking(
+        &sender,
+        "alice@example.org",
+        " RET=FULL ENVID=id+3D1",
+        &[(
+            "carol@remote.example",
+            " NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;Carol@Remote.Example",
+        )],
+    );
+    drop(sender);
+
+    // Stored with the message, as written.
+    let queue = Queue::open(near.0.join("queue")).unwrap();
+    let envelope = queue.envelope(&near.queued()[0]).unwrap();
+    assert_eq!(envelope.dsn.ret, Some(Return::Full));
+    assert_eq!(envelope.dsn.envid.unwrap().as_str(), "id+3D1");
+    let asked = &envelope.recipients[0].dsn;
+    assert_eq!(asked.notify, Notify::parse("SUCCESS,FAILURE"));
+    assert_eq!(
+        asked.orcpt.as_ref().unwrap().as_str(),
+        "rfc822;Carol@Remote.Example"
+    );
+
+    // Sent on to a smarthost that offers DSN: it is the one that reports the delivery, to the sender it knows.
+    let other = smarthost(&far.0, "listen-submission");
+    let port = other.addresses[1].port();
+    let _sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
+    let report = report_in(&far);
+    holds_all(
+        &report,
+        &[
+            "Original-Envelope-Id: id=1\r\n",
+            "Original-Recipient: rfc822; Carol@Remote.Example\r\n",
+            "Final-Recipient: rfc822; carol@remote.example\r\n",
+            "Action: delivered\r\n",
+            "Status: 2.0.0\r\n",
+        ],
+    );
+    // RET applies to failures only, and nothing is reported twice.
+    assert!(!report.contains("kept private"), "{report}");
+    until("empty queue", || near.queued().is_empty());
+    assert_eq!(near.delivered("example.org", "alice").len(), 0);
+}
+
+#[test]
+fn success_through_a_smarthost_without_dsn_is_reported_as_relayed() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit_asking(
+        &sender,
+        "alice@example.org",
+        " ENVID=seven",
+        &[
+            ("carol@remote.example", " NOTIFY=SUCCESS"),
+            ("dave@remote.example", " NOTIFY=NEVER"),
+        ],
+    );
+    let report = report_in(&near);
+    holds_all(
+        &report,
+        &[
+            "Original-Envelope-Id: seven\r\n",
+            "Final-Recipient: rfc822; carol@remote.example\r\n",
+            "Action: relayed\r\n",
+            "Remote-MTA: dns; 127.0.0.1\r\n",
+            "Diagnostic-Code: smtp; 250",
+        ],
+    );
+    // Dave is refused there, and asked to hear nothing.
+    assert!(!report.contains("dave@"), "{report}");
+    until("empty queue", || near.queued().is_empty());
+    assert_eq!(near.delivered("example.org", "alice").len(), 1);
+}
+
+#[test]
+fn notify_decides_which_failures_are_reported() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit_asking(
+        &sender,
+        "alice@example.org",
+        " RET=FULL",
+        &[
+            ("never@remote.example", " NOTIFY=NEVER"),
+            ("success@remote.example", " NOTIFY=SUCCESS"),
+            ("plain@remote.example", ""),
+        ],
+    );
+    let report = report_in(&near);
+    holds_all(
+        &report,
+        &[
+            "Final-Recipient: rfc822; plain@remote.example\r\n",
+            "Action: failed\r\n",
+            "Content-Type: message/rfc822\r\n",
+            "the body, kept private\r\n",
+        ],
+    );
+    assert!(!report.contains("never@"), "{report}");
+    assert!(!report.contains("success@"), "{report}");
+    until("empty queue", || near.queued().is_empty());
+}
+
+#[test]
+fn local_delivery_is_reported_only_to_a_submitter() {
+    let near = Scratch::new();
+    let sender = Running::start(&sender_text(&near.0, closed_port(), ""), &near.0);
+
+    // The port for arriving mail offers no DSN, so a forged return path cannot ask for a report.
+    let mut stream = common::connect(sender.addresses[0]);
+    let mut say = |text: &str| {
+        use std::io::Write;
+        stream.write_all(text.as_bytes()).unwrap();
+        common::clear_reply(&mut stream)
+    };
+    say("");
+    assert!(!say("EHLO client.example.com\r\n").contains("DSN"));
+    assert!(say("MAIL FROM:<victim@remote.example> ENVID=x\r\n").starts_with("555 "));
+    assert!(say("MAIL FROM:<victim@remote.example>\r\n").starts_with("250"));
+    assert!(say("RCPT TO:<alice@example.org> NOTIFY=SUCCESS\r\n").starts_with("555 "));
+
+    // From the null path nothing is reported, whatever is asked.
+    let asked = [("alice@example.org", " NOTIFY=SUCCESS")];
+    submit_asking(&sender, "", "", &asked);
+    assert_eq!(near.delivered("example.org", "alice").len(), 1);
+
+    submit_asking(&sender, "alice@example.org", "", &asked);
+    let all = near.delivered("example.org", "alice");
+    assert_eq!(all.len(), 3, "{all:?}");
+    let report = all
+        .iter()
+        .find(|m| m.contains("report-type=delivery-status"))
+        .unwrap();
+    holds_all(
+        report,
+        &[
+            "Return-Path: <>\r\n",
+            "To: <alice@example.org>\r\n",
+            "Action: delivered\r\n",
+        ],
+    );
+    assert!(!report.contains("kept private"), "{report}");
+    assert!(!report.contains("Remote-MTA"), "{report}");
+}
+
+#[test]
+fn no_delay_is_reported_to_one_who_did_not_ask_for_it() {
+    let near = Scratch::new();
+    let extra = "relay-tls implicit\nrelay-delay-notice 1\nrelay-expire 600\n";
+    let sender = Running::start(&sender_text(&near.0, closed_port(), extra), &near.0);
+    let asked = [("carol@remote.example", " NOTIFY=FAILURE")];
+    submit_asking(&sender, "alice@example.org", "", &asked);
+    tried(&near, 3);
+    assert_eq!(near.delivered("example.org", "alice").len(), 0);
+}
+
+#[test]
+fn a_queue_entry_with_a_bad_request_is_not_read() {
+    let near = Scratch::new();
+    let queue = Queue::open(near.0.join("queue")).unwrap();
+    let head =
+        "smtpkit-queue 1\nfrom a@example.org\nowner a@example.org\nqueued 1\nattempts 0\nnext 1\n";
+    let file = near.0.join("queue").join("x.env");
+    std::fs::write(&file, format!("{head}rcpt b@example.net\n")).unwrap();
+    assert_eq!(queue.envelope("x").unwrap().recipients.len(), 1);
+    for tail in [
+        "ret ALL\nrcpt b@example.net\n",
+        "envid a b\nrcpt b@example.net\n",
+        "rcpt b@example.net\nnotify SOMETIMES\n",
+        "rcpt b@example.net\norcpt rfc822;+0D+0A\n",
+        "rcpt b@example.net\nnotify NEVER\nnotify NEVER\n",
+    ] {
+        std::fs::write(&file, format!("{head}{tail}")).unwrap();
+        let error = queue.envelope("x").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{tail}");
+    }
 }

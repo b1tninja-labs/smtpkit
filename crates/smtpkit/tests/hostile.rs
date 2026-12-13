@@ -46,6 +46,11 @@ impl Rng {
             "foo.com",
             "postmaster",
             "SIZE=",
+            " NOTIFY=",
+            " ORCPT=rfc822;",
+            " ENVID=",
+            " RET=",
+            "NEVER",
             "9999999999",
             "\r\n",
             "\r\n",
@@ -81,6 +86,7 @@ fn garbage_never_panics() {
     config.require_tls = false;
     config.allow_plaintext_auth = true;
     config.smtputf8 = true;
+    config.dsn = true;
     config.max_message_size = 64;
     for _ in 0..20_000 {
         let junk = rng.junk();

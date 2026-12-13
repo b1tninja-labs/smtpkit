@@ -14,10 +14,11 @@ use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
 use crate::checks::{self, Assessment, Subject, assess, strip_claimed};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
-use crate::queue::{Envelope, Staged};
+use crate::queue::{Envelope, Queued, Staged};
 use crate::relay::{Relay, Site};
+use crate::report::{Action, Failed, Report};
 use crate::signing::Signers;
-use crate::store::Delivery;
+use crate::store::{Delivery, StoreError};
 use crate::tls::{Identity, Received, Session, TlsError};
 use crate::trace::{
     TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields, unqualified_address,
@@ -122,6 +123,8 @@ impl Shared {
         config.max_message_size = self.settings.max_message_size;
         config.implicit_tls = role.implicit_tls;
         config.starttls = self.identity.is_some() && !role.implicit_tls;
+        // Only to a submitter: a report goes to the return path, which anybody else may forge.
+        config.dsn = role.submission;
         config
     }
 
@@ -812,7 +815,7 @@ impl Connection<'_> {
         };
         // The queued copy is written first and committed last, so that a failure leaves nothing to be sent.
         let queued = self
-            .stage(&id, &info, added.as_bytes(), &content)
+            .stage(message, &id, &info, added.as_bytes(), &content)
             .map_err(|e| failed(&e))?;
         if !accounts.is_empty() {
             shared
@@ -826,12 +829,64 @@ impl Connection<'_> {
                 relay.wake();
             }
         }
+        // The message is taken: a report that cannot be made does not undo that.
+        if let Err(e) = self.report_delivered(message, &[&trace, added.as_bytes(), &content], &id) {
+            eprintln!("cannot report the delivery of {id}: {e}");
+        }
         eprintln!(
             "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on, dmarc {dmarc}{dkim}",
             message.content.len(),
             accounts.len(),
             self.remote.len()
         );
+        Ok(())
+    }
+
+    /// Put a report of delivery in the submitter's mailbox, for the local recipients that asked for one (RFC 3461
+    /// section 5.2.3). Only a submitter is offered `DSN`, so no report goes anywhere else.
+    fn report_delivered(
+        &self,
+        message: &Message,
+        stored: &[&[u8]],
+        id: &str,
+    ) -> Result<(), StoreError> {
+        let (Some(user), Some(from)) = (&self.user, &message.mail.from) else {
+            return Ok(());
+        };
+        let policy = &self.shared.settings.policy;
+        let delivered: Vec<Failed> = message
+            .recipients
+            .iter()
+            .zip(&message.recipient_dsn)
+            .filter(|(to, dsn)| dsn.on_success() && policy.resolve(to).is_some())
+            .map(|(to, dsn)| Failed {
+                recipient: to.to_string(),
+                status: "2.0.0".into(),
+                diagnostic: None,
+                orcpt: dsn.orcpt.clone(),
+            })
+            .collect();
+        if delivered.is_empty() {
+            return Ok(());
+        }
+        let now = SystemTime::now();
+        let original = stored.concat();
+        let report = Report {
+            hostname: self.shared.settings.hostname.as_str(),
+            postmaster: &policy.postmaster().to_string(),
+            dsn: &message.mail.dsn,
+            to: &from.to_string(),
+            smarthost: "",
+            id: &format!("dsn-{id}"),
+            original: &original,
+            now,
+        }
+        .write(Action::Delivered, &delivered);
+        self.shared.delivery.deliver(
+            std::slice::from_ref(user),
+            &[b"Return-Path: <>\r\n", &report],
+            now,
+        )?;
         Ok(())
     }
 
@@ -898,6 +953,7 @@ impl Connection<'_> {
     /// Write the copy of a message that is to be sent on, if it has recipients elsewhere.
     fn stage(
         &self,
+        message: &Message,
         id: &str,
         info: &TraceInfo,
         added: &[u8],
@@ -912,13 +968,29 @@ impl Connection<'_> {
         let staged = relay
             .queue()
             .stage(id, &[&received_field(info), added, content])?;
+        // What each was asked of; of an address named twice, the first request counts.
+        let recipients = self
+            .remote
+            .iter()
+            .map(|address| Queued {
+                address: address.clone(),
+                dsn: message
+                    .recipients
+                    .iter()
+                    .zip(&message.recipient_dsn)
+                    .find(|(to, _)| to.to_string() == *address)
+                    .map(|(_, dsn)| dsn.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
         let envelope = Envelope {
             from: info.return_path.map(str::to_owned),
             owner: user.to_string(),
             queued: info.now,
             attempts: 0,
             next: info.now,
-            recipients: self.remote.clone(),
+            dsn: message.mail.dsn.clone(),
+            recipients,
             delayed: false,
         };
         Ok(Some((staged, envelope)))

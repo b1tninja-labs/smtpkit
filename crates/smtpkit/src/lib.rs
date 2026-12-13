@@ -27,6 +27,7 @@ mod address;
 mod client;
 mod command;
 mod data;
+mod dsn;
 mod ehlo;
 mod param;
 mod reply;
@@ -47,6 +48,9 @@ pub use command::{
     Secret,
 };
 pub use data::{DataError, DataReader, MAX_TEXT_LINE, write_data};
+pub use dsn::{
+    EnvelopeId, MAX_ENVID, MAX_ORCPT, MailDsn, Notify, OriginalRecipient, RcptDsn, Return,
+};
 pub use ehlo::Extensions;
 pub use param::{Param, XtextError, xtext_decode, xtext_encode};
 pub use reply::{EnhancedCode, MAX_REPLY_LINE, Reply, ReplyError, ReplyParser};

@@ -7,16 +7,28 @@
 //! An envelope is lines of `key value`; no value holds CR or LF. It names accounts and addresses, so the directory
 //! must be readable by the server alone.
 
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use smtpkit::{EnvelopeId, MailDsn, Notify, OriginalRecipient, RcptDsn, Return};
 
 /// Most messages waiting at once. One more is refused with a temporary failure.
 pub const MAX_QUEUED: usize = 10_000;
 /// Largest envelope file read.
 const MAX_ENVELOPE: u64 = 1 << 20;
 const VERSION: &str = "smtpkit-queue 1";
+
+/// One recipient still to be delivered.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Queued {
+    /// The address, without angle brackets.
+    pub address: String,
+    /// What was asked of reports about it.
+    pub dsn: RcptDsn,
+}
 
 /// The envelope of one queued message and where its delivery stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +43,10 @@ pub struct Envelope {
     pub attempts: u32,
     /// Not before this is the next attempt made.
     pub next: SystemTime,
-    /// The recipients still to be delivered, without angle brackets.
-    pub recipients: Vec<String>,
+    /// What the submitter asked of reports for the whole message (RFC 3461).
+    pub dsn: MailDsn,
+    /// The recipients still to be delivered.
+    pub recipients: Vec<Queued>,
     /// The submitter has been told that the message is waiting.
     pub delayed: bool,
 }
@@ -51,7 +65,7 @@ impl Envelope {
             .from
             .iter()
             .chain([&self.owner])
-            .chain(&self.recipients);
+            .chain(self.recipients.iter().map(|r| &r.address));
         if values.into_iter().any(|v| v.contains(['\r', '\n'])) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -66,10 +80,21 @@ impl Envelope {
         if self.delayed {
             out.push_str("delayed\n");
         }
+        // The values of RFC 3461 hold no CR or LF: their types see to that.
+        if let Some(ret) = self.dsn.ret {
+            let _ = writeln!(out, "ret {}", ret.as_str());
+        }
+        if let Some(envid) = &self.dsn.envid {
+            let _ = writeln!(out, "envid {}", envid.as_str());
+        }
         for recipient in &self.recipients {
-            out.push_str("rcpt ");
-            out.push_str(recipient);
-            out.push('\n');
+            let _ = writeln!(out, "rcpt {}", recipient.address);
+            if let Some(notify) = recipient.dsn.notify {
+                let _ = writeln!(out, "notify {notify}");
+            }
+            if let Some(orcpt) = &recipient.dsn.orcpt {
+                let _ = writeln!(out, "orcpt {}", orcpt.as_str());
+            }
         }
         Ok(out)
     }
@@ -87,15 +112,38 @@ impl Envelope {
         let next = time(value("next")?)?;
         let mut lines = lines.peekable();
         let delayed = lines.next_if_eq(&"delayed").is_some();
-        let recipients = lines
-            .map(|l| l.strip_prefix("rcpt ").map(str::to_owned))
-            .collect::<Option<Vec<_>>>()?;
+        let mut dsn = MailDsn::default();
+        if let Some(value) = lines.peek().and_then(|l| l.strip_prefix("ret ")) {
+            dsn.ret = Some(Return::parse(value)?);
+            lines.next();
+        }
+        if let Some(value) = lines.peek().and_then(|l| l.strip_prefix("envid ")) {
+            dsn.envid = Some(EnvelopeId::parse(value)?);
+            lines.next();
+        }
+        let mut recipients = Vec::new();
+        while let Some(line) = lines.next() {
+            let mut recipient = Queued {
+                address: line.strip_prefix("rcpt ")?.to_owned(),
+                dsn: RcptDsn::default(),
+            };
+            if let Some(value) = lines.peek().and_then(|l| l.strip_prefix("notify ")) {
+                recipient.dsn.notify = Some(Notify::parse(value)?);
+                lines.next();
+            }
+            if let Some(value) = lines.peek().and_then(|l| l.strip_prefix("orcpt ")) {
+                recipient.dsn.orcpt = Some(OriginalRecipient::parse(value)?);
+                lines.next();
+            }
+            recipients.push(recipient);
+        }
         Some(Self {
             from: (!from.is_empty()).then(|| from.to_owned()),
             owner,
             queued,
             attempts,
             next,
+            dsn,
             recipients,
             delayed,
         })

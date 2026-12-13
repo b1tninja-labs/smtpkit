@@ -48,11 +48,7 @@ fn client_pipelining() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "smtp.ext.dsn"]
-fn ext_dsn() {
-    unimplemented!();
-}
+// smtp.ext.dsn: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.ext.chunking"]

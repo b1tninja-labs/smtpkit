@@ -1,6 +1,9 @@
 //! The receiving side, driven through the public API with in-memory transcripts.
 
-use smtpkit::{Config, ConfigError, Domain, Event, Message, Recipient, Reply, Server, StateError};
+use smtpkit::{
+    Config, ConfigError, Domain, Event, Message, Notify, RcptDsn, Recipient, Reply, Return, Server,
+    StateError,
+};
 
 fn domain(name: &str) -> Domain {
     Domain::parse(name).unwrap()
@@ -725,4 +728,108 @@ fn an_over_long_authentication_line_fails_with_500() {
         "500 5.5.6 Authentication exchange line too long\r\n"
     );
     assert!(s.is_closed());
+}
+
+fn dsn_config() -> Config {
+    let mut config = config();
+    config.dsn = true;
+    config.max_errors = 100;
+    config
+}
+
+#[test]
+fn delivery_status_requests_are_read_and_bounded() {
+    let mut s = server(dsn_config());
+    assert!(send(&mut s, "EHLO bar.com\r\n").contains("250-DSN\r\n"));
+    s.receive(
+        b"MAIL FROM:<a@bar.com> RET=hdrs ENVID=QQ+3D314159\r\n\
+          RCPT TO:<b@foo.com> notify=success,FAILURE ORCPT=rfc822;Bob@Example.ORG\r\n\
+          RCPT TO:<c@foo.com>\r\n\
+          RCPT TO:<d@foo.com> NOTIFY=NEVER\r\n\
+          DATA\r\nhello\r\n.\r\n",
+    );
+    let events = drive(&mut s);
+    let message = messages(&events)[0];
+    assert_eq!(message.mail.dsn.ret, Some(Return::Headers));
+    let envid = message.mail.dsn.envid.as_ref().unwrap();
+    assert_eq!(
+        (envid.as_str(), envid.decoded().as_str()),
+        ("QQ+3D314159", "QQ=314159")
+    );
+    assert_eq!(message.recipient_dsn.len(), 3);
+    let first = &message.recipient_dsn[0];
+    let notify = Notify {
+        success: true,
+        failure: true,
+        delay: false,
+    };
+    assert_eq!(first.notify, Some(notify));
+    assert_eq!(
+        first.orcpt.as_ref().unwrap().as_str(),
+        "rfc822;Bob@Example.ORG"
+    );
+    assert_eq!(message.recipient_dsn[1], RcptDsn::default());
+    assert_eq!(message.recipient_dsn[2].notify, Some(Notify::default()));
+    let _ = text(&mut s);
+
+    let long = "e".repeat(101);
+    for mail in [
+        "RET=ALL",
+        "RET",
+        "ENVID",
+        "ENVID=a+0D+0AInjected",
+        "ENVID=a+00",
+        "ENVID=a+zz",
+        "ENVID=a+4",
+        &format!("ENVID={long}"),
+        "RET=FULL RET=FULL",
+        "ENVID=a ENVID=a",
+    ] {
+        let reply = send(&mut s, &format!("MAIL FROM:<a@bar.com> {mail}\r\n"));
+        assert!(reply.starts_with("501 "), "{mail}: {reply}");
+    }
+    let longest = format!("ENVID={}", "e".repeat(100));
+    let mail = format!("MAIL FROM:<a@bar.com> {longest} RET=FULL\r\n");
+    assert!(send(&mut s, &mail).starts_with("250 "));
+    for rcpt in [
+        "NOTIFY",
+        "NOTIFY=NEVER,SUCCESS",
+        "NOTIFY=SUCCESS,SUCCESS",
+        "NOTIFY=SUCCESS,",
+        "NOTIFY=ALWAYS",
+        "NOTIFY=NEVER NOTIFY=NEVER",
+        "ORCPT",
+        "ORCPT=bob@example.org",
+        "ORCPT=rfc822;",
+        "ORCPT=rfc822;a+0Ab",
+        "ORCPT=rf(c;bob",
+        "ORCPT=rfc822;a ORCPT=rfc822;a",
+        &format!("ORCPT=rfc822;{}", "o".repeat(494)),
+    ] {
+        let reply = send(&mut s, &format!("RCPT TO:<b@foo.com> {rcpt}\r\n"));
+        assert!(reply.starts_with("501 "), "{rcpt}: {reply}");
+    }
+    let reply = send(&mut s, "RCPT TO:<b@foo.com> FOO=1\r\n");
+    assert!(reply.starts_with("555 "), "{reply}");
+    // RFC 3461 section 5.4: an ORCPT of 500 and a NOTIFY of 28 fit on one line.
+    let widest = format!(
+        "RCPT TO:<b@foo.com> NOTIFY=SUCCESS,FAILURE,DELAY ORCPT=rfc822;{}\r\n",
+        "o".repeat(493)
+    );
+    assert!(send(&mut s, &widest).starts_with("250 "));
+    let over = format!("RCPT TO:<b@foo.com>{}x\r\n", " ".repeat(1042));
+    assert!(send(&mut s, &over).starts_with("500 "));
+}
+
+#[test]
+fn delivery_status_requests_need_the_offer_and_ehlo() {
+    // Not offered by default.
+    let mut s = server(config());
+    assert!(!send(&mut s, "EHLO bar.com\r\n").contains("DSN"));
+    assert!(send(&mut s, "MAIL FROM:<a@bar.com> ENVID=x\r\n").starts_with("555 "));
+    // Offered, but not after HELO.
+    let mut s = server(dsn_config());
+    send(&mut s, "HELO bar.com\r\n");
+    send(&mut s, "MAIL FROM:<a@bar.com>\r\n");
+    assert!(send(&mut s, "RCPT TO:<b@foo.com> NOTIFY=NEVER\r\n").starts_with("555 "));
 }

@@ -23,7 +23,7 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 7817 | TLS server identity for email | Proposed Standard, current | updates 3207 and others | none; §3 read | the smarthost's certificate check | M2 |
 | 3848 | ESMTP and LMTP transmission types | Draft Standard, current | | none | §1: `with ESMTPS`, `ESMTPSA` and the rest | M2 |
 | 7504 | 521 and 556 reply codes | Proposed Standard, current | updates 1846, 5321 | none | §3: refusing at the greeting | M2 |
-| 3461 | Delivery Status Notifications (SMTP) | Draft Standard, current | obsoletes 1891; updated by 3798, 3885, 5337, 6533, 8098 | 5 verified: 686 (xtext is in §4), others editorial | §4 xtext and parameters | M1 (xtext), M4 |
+| 3461 | Delivery Status Notifications (SMTP) | Draft Standard, current | obsoletes 1891; updated by 3798, 3885, 5337, 6533, 8098 | 5 verified: 686 (xtext is in §4), others editorial | §4 xtext and parameters, §5, §6 | M1, M4 |
 | 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, both editorial; §2 read | the bounce message | M2 |
 | 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT`; refused until built | M1, M4 |
 | 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
@@ -122,3 +122,18 @@ Choices where the text leaves room: `ed25519-sha256` is accepted as in DKIM, tho
 message signature with unsigned body under `l=` does not verify; one naming an ARC field in `h=` does not either; the
 instance tag must come first, as the ABNF has it. No ARC chain from another implementation has been tested, and the
 example of appendix B cannot be, having no keys.
+
+## Read for delivery status notifications (2026-12-13)
+
+| Section | What it governs |
+|---|---|
+| RFC 3461 §3, §4, §5.1, §5.4 (verified errata 269, 686, 5575, 8224, 9301) | the four parameters, their syntax, sizes and errors |
+| RFC 3461 §5.2 | what is passed on, what is reported for local delivery, relaying to a server without `DSN`, delay, failure |
+| RFC 3461 §6, §8 | `RET`, the fields of the report, the null return path |
+
+Choices where the text leaves room: `DSN` is offered on submission only, so that no report can be aimed at a forged
+address; a recipient without `NOTIFY` may get a delay notice; `ORCPT` is not added when relaying; `NOTIFY=NEVER`
+recipients are not sent apart with a null return path to a smarthost without `DSN` (§5.2.2, a MAY); the postmaster is
+not told of failures that are not reported (§5.2, a SHOULD for the null path: the log records those). Held erratum
+4222 (local policy may look at the parameters) changes nothing here.
+

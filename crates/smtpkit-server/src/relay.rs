@@ -7,6 +7,10 @@
 //! When the smarthost cannot be reached or does not let the server in, no other message connects until
 //! `relay-retry` has passed (RFC 5321 section 4.5.4.1: a sender MUST delay retrying a destination that failed).
 //!
+//! Requests for delivery status notifications (RFC 3461) are passed on to a smarthost that offers `DSN`. To one
+//! that does not, section 5.2.2 applies: a recipient whose success was to be reported is reported as relayed, and
+//! the others are reported on as their `NOTIFY` says.
+//!
 //! A message that has waited `relay-delay-notice` is reported as delayed, once. A recipient is given up on, and the
 //! sender told, when the smarthost refuses it, the sender, or the message with a
 //! 5yz reply. Everything else, a refused login included, is tried again until the message expires, so that a mistake
@@ -24,15 +28,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
-    Client, ClientConfig, ClientError, ClientEvent, Domain, Mailbox, Recipient, Reply, Stage,
-    TlsPolicy, Transaction,
+    Client, ClientConfig, ClientError, ClientEvent, Domain, Mailbox, RcptDsn, Recipient, Reply,
+    Stage, TlsPolicy, Transaction,
 };
 use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
 
 use crate::Account;
 use crate::policy::RelaySettings;
-use crate::queue::{Envelope, Queue};
+use crate::queue::{Envelope, Queue, Queued};
 use crate::report::{Action, Failed, Report};
 use crate::store::Delivery;
 use crate::verify::{Anchors, Verifier};
@@ -84,11 +88,38 @@ pub(crate) struct Site {
     pub stop: Arc<AtomicBool>,
 }
 
-/// What one attempt did with each recipient. One that is in neither list was accepted.
+/// What an attempt ended with, for the reports.
+struct Outcome {
+    failed: Vec<Failed>,
+    deferred: Vec<String>,
+    relayed: Vec<String>,
+    taken: Option<String>,
+    dsn: bool,
+}
+
+impl Attempt {
+    /// The parts that reports are made from; the note stays.
+    fn outcome(&mut self) -> Outcome {
+        Outcome {
+            failed: std::mem::take(&mut self.failed),
+            deferred: std::mem::take(&mut self.deferred),
+            relayed: std::mem::take(&mut self.relayed),
+            taken: self.taken.take(),
+            dsn: self.dsn,
+        }
+    }
+}
+
+/// What one attempt did with each recipient.
 #[derive(Default)]
 struct Attempt {
     failed: Vec<Failed>,
     deferred: Vec<String>,
+    /// The ones taken, with the reply that took the message.
+    relayed: Vec<String>,
+    taken: Option<String>,
+    /// The smarthost offers `DSN`, so its requests went with the message.
+    dsn: bool,
     /// Why the deferred ones were, for the log and a report on expiry.
     note: Option<String>,
     /// The connection got inside TLS, so the smarthost is there and is who it should be.
@@ -189,7 +220,7 @@ impl Relay {
         let mut attempt = match down {
             // No connection: the entry waits, and expires, as if this one had failed.
             Some((until, note)) if Instant::now() < *until => Attempt {
-                deferred: envelope.recipients.clone(),
+                deferred: addresses(&envelope),
                 note: note.clone(),
                 ..Attempt::default()
             },
@@ -212,42 +243,29 @@ impl Relay {
                     recipient,
                     status: "4.4.7".into(),
                     diagnostic: attempt.note.clone(),
+                    orcpt: None,
                 });
             }
         }
-        let mut remaining = attempt.deferred;
-        if !attempt.failed.is_empty() {
-            // Recipients stay queued until the sender has been told.
-            if let Err(e) = self.tell(site, &envelope, &content, Action::Failed, &attempt.failed) {
-                eprintln!("queue entry {id}: cannot report the failure: {e}");
-                remaining.extend(attempt.failed.into_iter().map(|f| f.recipient));
-            }
-        }
-        if remaining.is_empty() {
+        let remaining = self.report(site, id, &envelope, &content, attempt.outcome());
+        let recipients: Vec<Queued> = envelope
+            .recipients
+            .iter()
+            .filter(|r| remaining.contains(&r.address))
+            .cloned()
+            .collect();
+        if recipients.is_empty() {
             return self.queue.remove(id);
         }
-        let notice = self.settings.delay_notice;
-        if !envelope.delayed && !notice.is_zero() && age >= notice && age < self.settings.expire {
-            let waiting: Vec<Failed> = remaining
-                .iter()
-                .map(|recipient| Failed {
-                    recipient: recipient.clone(),
-                    status: "4.0.0".into(),
-                    diagnostic: attempt.note.clone(),
-                })
-                .collect();
-            let until = envelope.queued + self.settings.expire;
-            match self.tell(
-                site,
-                &envelope,
-                &content,
-                Action::Delayed { until },
-                &waiting,
-            ) {
-                Ok(()) => envelope.delayed = true,
-                Err(e) => eprintln!("queue entry {id}: cannot report the delay: {e}"),
-            }
-        }
+        envelope.recipients = recipients;
+        self.report_delay(
+            site,
+            id,
+            &mut envelope,
+            &content,
+            age,
+            attempt.note.as_deref(),
+        );
         envelope.attempts = envelope.attempts.saturating_add(1);
         let wait = if envelope.attempts <= 2 {
             self.settings.retry
@@ -255,22 +273,103 @@ impl Relay {
             (self.settings.retry * 4).min(MAX_RETRY.max(self.settings.retry))
         };
         envelope.next = now + wait;
-        envelope.recipients = remaining;
         if let Some(note) = &attempt.note {
             eprintln!("queue entry {id}: not sent yet: {note}");
         }
         self.queue.update(id, &envelope)
     }
 
-    /// Put a delivery report in the submitter's mailbox. None is made for mail sent from `<>`.
+    /// Report what an attempt ended for good, and give the addresses that are still to be delivered.
+    fn report(
+        &self,
+        site: &Site,
+        id: &str,
+        envelope: &Envelope,
+        content: &[u8],
+        outcome: Outcome,
+    ) -> Vec<String> {
+        // Success that was to be reported, and will not be by the server it went to. The message is that server's
+        // now, so a report that cannot be made is not a reason to keep it.
+        if !outcome.dsn {
+            let relayed: Vec<Failed> = wanted(envelope, &outcome.relayed, RcptDsn::on_success)
+                .map(|recipient| Failed {
+                    recipient: recipient.address.clone(),
+                    status: "2.0.0".into(),
+                    diagnostic: outcome.taken.clone(),
+                    orcpt: recipient.dsn.orcpt.clone(),
+                })
+                .collect();
+            if let Err(e) = self.tell(site, envelope, content, Action::Relayed, &relayed) {
+                eprintln!("queue entry {id}: cannot report the relaying: {e}");
+            }
+        }
+        let mut remaining = outcome.deferred;
+        // Those who asked not to hear of failure are dropped without a report.
+        let failed: Vec<Failed> = outcome
+            .failed
+            .into_iter()
+            .filter_map(|mut f| {
+                let queued = envelope
+                    .recipients
+                    .iter()
+                    .find(|r| r.address == f.recipient);
+                f.orcpt = queued.and_then(|r| r.dsn.orcpt.clone());
+                queued.is_none_or(|r| r.dsn.on_failure()).then_some(f)
+            })
+            .collect();
+        // Recipients stay queued until the sender has been told.
+        if let Err(e) = self.tell(site, envelope, content, Action::Failed, &failed) {
+            eprintln!("queue entry {id}: cannot report the failure: {e}");
+            remaining.extend(failed.into_iter().map(|f| f.recipient));
+        }
+        remaining
+    }
+
+    /// Say once, to the submitter, that a message which has waited `age` is still waiting.
+    fn report_delay(
+        &self,
+        site: &Site,
+        id: &str,
+        envelope: &mut Envelope,
+        content: &[u8],
+        age: Duration,
+        note: Option<&str>,
+    ) {
+        let notice = self.settings.delay_notice;
+        if envelope.delayed || notice.is_zero() || age < notice || age >= self.settings.expire {
+            return;
+        }
+        let waiting: Vec<Failed> = envelope
+            .recipients
+            .iter()
+            .filter(|r| r.dsn.on_delay())
+            .map(|recipient| Failed {
+                recipient: recipient.address.clone(),
+                status: "4.0.0".into(),
+                diagnostic: note.map(str::to_owned),
+                orcpt: recipient.dsn.orcpt.clone(),
+            })
+            .collect();
+        let until = envelope.queued + self.settings.expire;
+        match self.tell(site, envelope, content, Action::Delayed { until }, &waiting) {
+            Ok(()) => envelope.delayed = true,
+            Err(e) => eprintln!("queue entry {id}: cannot report the delay: {e}"),
+        }
+    }
+
+    /// Put a delivery report in the submitter's mailbox, when there is anyone to report on. None is made for mail
+    /// sent from `<>` (RFC 3461 section 5.2).
     fn tell(
         &self,
         site: &Site,
         envelope: &Envelope,
         content: &[u8],
         action: Action,
-        failed: &[Failed],
+        recipients: &[Failed],
     ) -> Result<(), String> {
+        if recipients.is_empty() {
+            return Ok(());
+        }
         let Some(from) = &envelope.from else {
             if action == Action::Failed {
                 eprintln!("undeliverable mail from <> dropped");
@@ -293,17 +392,18 @@ impl Relay {
         let report = Report {
             hostname: site.hostname.as_str(),
             postmaster: &site.postmaster,
+            dsn: &envelope.dsn,
             to: from,
             smarthost: &self.settings.host,
             id: &id,
             original: content,
             now,
         }
-        .write(action, failed);
+        .write(action, recipients);
         site.delivery
             .deliver(&[owner], &[b"Return-Path: <>\r\n", &report], now)
             .map_err(|e| e.to_string())?;
-        eprintln!("reported {} recipient(s): {action:?}", failed.len());
+        eprintln!("reported {} recipient(s): {action:?}", recipients.len());
         Ok(())
     }
 
@@ -314,7 +414,7 @@ impl Relay {
             Ok(()) => Some(attempt),
             Err(Trouble::Stopped) => None,
             Err(Trouble::Network(note)) => {
-                attempt.deferred.clone_from(&envelope.recipients);
+                attempt.deferred = addresses(envelope);
                 attempt.note = Some(note);
                 attempt.unreachable = !attempt.secured;
                 Some(attempt)
@@ -328,14 +428,15 @@ impl Relay {
                     ) | ClientError::TlsUnavailable
                         | ClientError::AuthUnavailable
                 );
-                for recipient in &envelope.recipients {
+                for recipient in addresses(envelope) {
                     match permanent(&error) {
                         Some((status, diagnostic)) => attempt.failed.push(Failed {
-                            recipient: recipient.clone(),
+                            recipient,
                             status,
                             diagnostic,
+                            orcpt: None,
                         }),
-                        None => attempt.deferred.push(recipient.clone()),
+                        None => attempt.deferred.push(recipient),
                     }
                 }
                 attempt.note = Some(match &error {
@@ -360,7 +461,7 @@ impl Relay {
             recipients: envelope
                 .recipients
                 .iter()
-                .map(|r| mailbox(r).map(Recipient::Mailbox))
+                .map(|r| mailbox(&r.address).map(Recipient::Mailbox))
                 .collect::<Result<_, _>>()?,
             content: content.to_vec(),
         };
@@ -373,6 +474,8 @@ impl Relay {
             },
         };
         let mut client = Client::new(config, transaction).map_err(Trouble::Smtp)?;
+        let requests = envelope.recipients.iter().map(|r| r.dsn.clone()).collect();
+        client.request_notifications(envelope.dsn.clone(), requests);
         if let Some(login) = &self.login {
             let plain = PlainClient::new("", &login.name, &login.password)
                 .map_err(|e| Trouble::Smtp(ClientError::Auth(e)))?;
@@ -495,6 +598,9 @@ impl Relay {
                     false
                 }
                 Ok(Some(ClientEvent::Delivered(outcome))) => {
+                    attempt.relayed = outcome.accepted.iter().map(ToString::to_string).collect();
+                    attempt.taken = Some(reply_text(&outcome.reply));
+                    attempt.dsn = smtp.extensions().dsn;
                     refused(attempt, outcome.refused);
                     true
                 }
@@ -550,6 +656,26 @@ enum Trouble {
     Smtp(ClientError),
 }
 
+fn addresses(envelope: &Envelope) -> Vec<String> {
+    envelope
+        .recipients
+        .iter()
+        .map(|r| r.address.clone())
+        .collect()
+}
+
+/// The recipients of `envelope` among `addresses` whose requests `ask` for something.
+fn wanted<'a>(
+    envelope: &'a Envelope,
+    addresses: &'a [String],
+    ask: fn(&RcptDsn) -> bool,
+) -> impl Iterator<Item = &'a Queued> {
+    envelope
+        .recipients
+        .iter()
+        .filter(move |r| ask(&r.dsn) && addresses.contains(&r.address))
+}
+
 fn reply_text(reply: &Reply) -> String {
     format!("{} {}", reply.code(), reply.lines().join(" "))
 }
@@ -573,6 +699,7 @@ fn refused(attempt: &mut Attempt, all: Vec<(Recipient, Reply)>) {
                 recipient,
                 status: status(&reply),
                 diagnostic: Some(reply_text(&reply)),
+                orcpt: None,
             });
         } else {
             attempt.note = Some(reply_text(&reply));

@@ -4,16 +4,21 @@
 //! **No report leaves this host.** A report is put in the mailbox of the account that submitted the message, so a
 //! forged return path reflects nothing, and nothing answers a report automatically from there.
 //!
-//! The report returns the header section of the message, not its body. Text from the other server is reduced to
-//! printable ASCII before it is quoted.
+//! The report returns the header section of the message, or the whole message when a report of failure answers
+//! `RET=FULL` (RFC 3461 section 4.3). Text from the other server is reduced to printable ASCII before it is
+//! quoted.
 
 use std::fmt::Write;
 use std::time::SystemTime;
+
+use smtpkit::{MailDsn, OriginalRecipient, Return};
 
 use crate::trace::date_time;
 
 /// Most octets of the original header section returned.
 const MAX_HEADERS: usize = 64 * 1024;
+/// Largest message returned whole; of a larger one the header section is (RFC 3461 section 6.2).
+const MAX_FULL: usize = 10 << 20;
 /// Most characters quoted from the other server.
 const MAX_DIAGNOSTIC: usize = 500;
 
@@ -24,6 +29,10 @@ pub enum Action {
     Failed,
     /// Still being tried, and given up on at `until`.
     Delayed { until: SystemTime },
+    /// Put in the mailbox here, as asked to be told.
+    Delivered,
+    /// Taken by a server that will not tell of its delivery, though that was asked for.
+    Relayed,
 }
 
 /// What became of one recipient, and why.
@@ -35,6 +44,8 @@ pub struct Failed {
     pub status: String,
     /// The reply of the other server, or why there is none.
     pub diagnostic: Option<String>,
+    /// `ORCPT`, when it was given.
+    pub orcpt: Option<OriginalRecipient>,
 }
 
 /// Whether `text` starts as an SMTP reply does, which is what a `smtp` diagnostic code is (RFC 3461 section 9.2).
@@ -53,6 +64,8 @@ pub struct Report<'a> {
     pub hostname: &'a str,
     /// Who a reply to the report reaches: the postmaster.
     pub postmaster: &'a str,
+    /// What `MAIL` asked for.
+    pub dsn: &'a MailDsn,
     /// The return path of the original message, which the report is addressed to.
     pub to: &'a str,
     /// The server the mail was to go through.
@@ -88,7 +101,68 @@ fn headers(content: &[u8]) -> &[u8] {
         .map_or(&[], |at| &cut[..=at])
 }
 
-impl Report<'_> {
+fn holds(content: &[u8], wanted: &[u8]) -> bool {
+    content.windows(wanted.len()).any(|w| w == wanted)
+}
+
+/// The subject, the opening sentence, the `Action` value and the reason given where there is none.
+fn wording(action: Action, hostname: &str) -> (&'static str, String, &'static str, &'static str) {
+    match action {
+        Action::Failed => (
+            "Your message could not be delivered",
+            format!(
+                "The mail server {hostname} could not deliver your message.\r\n\
+                 It has given up on these recipients:"
+            ),
+            "failed",
+            "it could not be sent in time",
+        ),
+        Action::Delivered => (
+            "Your message was delivered",
+            format!("The mail server {hostname} delivered your message to these recipients:"),
+            "delivered",
+            "delivered",
+        ),
+        Action::Relayed => (
+            "Your message was passed on",
+            format!(
+                "The mail server {hostname} passed your message on. You asked to be told when it is delivered,\r\n\
+                 and the next server does not tell, for these recipients:"
+            ),
+            "relayed",
+            "passed on",
+        ),
+        Action::Delayed { until } => (
+            "Your message is still waiting to be delivered",
+            format!(
+                "The mail server {hostname} has not yet delivered your message. You need not send it again:\r\n\
+                 it is tried until {}, for these recipients:",
+                date_time(until)
+            ),
+            "delayed",
+            "no answer yet",
+        ),
+    }
+}
+
+impl<'a> Report<'a> {
+    /// What of the original goes back, and its content type. Only a failure may bring the whole message back, and
+    /// only when the boundary is not in it.
+    fn returned(&self, action: Action, boundary: &str) -> (&'static str, &'a [u8]) {
+        let full = action == Action::Failed
+            && self.dsn.ret == Some(Return::Full)
+            && self.original.len() <= MAX_FULL
+            && !holds(self.original, boundary.as_bytes());
+        match (full, self.original.is_ascii()) {
+            (false, _) => ("text/rfc822-headers", headers(self.original)),
+            (true, true) => ("message/rfc822", self.original),
+            (true, false) => (
+                "message/rfc822\r\nContent-Transfer-Encoding: 8bit",
+                self.original,
+            ),
+        }
+    }
+
     /// The report, a whole message with CRLF line ends, saying that `action` befell each of `failed`.
     #[must_use]
     pub fn write(&self, action: Action, failed: &[Failed]) -> Vec<u8> {
@@ -102,27 +176,7 @@ impl Report<'_> {
         } = *self;
         let boundary = format!("report-{id}");
         let date = date_time(self.now);
-        let (subject, said, word, none) = match action {
-            Action::Failed => (
-                "Your message could not be delivered",
-                format!(
-                    "The mail server {hostname} could not deliver your message.\r\n\
-                     It has given up on these recipients:"
-                ),
-                "failed",
-                "it could not be sent in time",
-            ),
-            Action::Delayed { until } => (
-                "Your message is still waiting to be delivered",
-                format!(
-                    "The mail server {hostname} has not yet delivered your message. You need not send it again:\r\n\
-                     it is tried until {}, for these recipients:",
-                    date_time(until)
-                ),
-                "delayed",
-                "no answer yet",
-            ),
-        };
+        let (subject, said, word, none) = wording(action, hostname);
         let mut text = format!(
             "From: Mail Delivery <{postmaster}>\r\n\
              To: <{to}>\r\n\
@@ -151,10 +205,22 @@ impl Report<'_> {
              \r\n\
              Reporting-MTA: dns; {hostname}\r\n"
         );
+        if let Some(envid) = &self.dsn.envid {
+            let _ = write!(text, "Original-Envelope-Id: {}\r\n", envid.decoded());
+        }
         for f in failed {
+            text.push_str("\r\n");
+            if let Some(orcpt) = &f.orcpt {
+                let _ = write!(
+                    text,
+                    "Original-Recipient: {}; {}\r\n",
+                    orcpt.address_type(),
+                    orcpt.address()
+                );
+            }
             let _ = write!(
                 text,
-                "\r\nFinal-Recipient: rfc822; {}\r\nAction: {word}\r\nStatus: {}\r\n",
+                "Final-Recipient: rfc822; {}\r\nAction: {word}\r\nStatus: {}\r\n",
                 printable(&f.recipient),
                 f.status,
             );
@@ -169,12 +235,10 @@ impl Report<'_> {
                 let _ = write!(text, "Will-Retry-Until: {}\r\n", date_time(until));
             }
         }
-        let _ = write!(
-            text,
-            "\r\n--{boundary}\r\nContent-Type: text/rfc822-headers\r\n\r\n"
-        );
+        let (kind, returned) = self.returned(action, &boundary);
+        let _ = write!(text, "\r\n--{boundary}\r\nContent-Type: {kind}\r\n\r\n");
         let mut out = text.into_bytes();
-        out.extend_from_slice(headers(self.original));
+        out.extend_from_slice(returned);
         out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         out
     }
