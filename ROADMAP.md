@@ -88,7 +88,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.host.relay.down`: a smarthost that cannot be reached is not tried again for every waiting message. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/relay.rs::an_unreachable_smarthost_is_not_tried_for_every_message` |
 | [ok] | `smtp.host.relay.schedule`: retry and give-up times are settings, by default 30 minutes and five days. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/relay.rs::relay_settings_must_be_whole` |
 | [open] | `smtp.host.relay.revocation`: a revoked smarthost certificate is refused; no CRL or OCSP answer is fetched today. | RFC 5280 §6.3 (not read) | `crates/smtpkit/tests/roadmap_stubs.rs::relay_revocation` |
-| [open] | `smtp.host.relay.delayed`: a submitter is told that a message is waiting, before it is given up on. | RFC 3464 §2.3.3 | `crates/smtpkit/tests/roadmap_stubs.rs::relay_delayed` |
+| [ok] | `smtp.host.relay.delayed`: a submitter is told once that a message is waiting, before it is given up on, by a report put in their own mailbox. | RFC 3464 §2.3.3, §2.3.9 | `crates/smtpkit-server/tests/relay.rs::a_waiting_message_is_reported_to_the_submitter_once` |
 | [open] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_stream` |
 
 ## M3 sending client

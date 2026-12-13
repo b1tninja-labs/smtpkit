@@ -44,6 +44,8 @@ const MAX_STORE_PATH: usize = 4096;
 /// RFC 5321 section 4.5.4.1: a retry interval of at least 30 minutes, and give up after 4 to 5 days or more.
 const DEFAULT_RETRY: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_EXPIRE: Duration = Duration::from_secs(5 * 86_400);
+/// A few attempts have been made by then, with the default `relay-retry`.
+const DEFAULT_DELAY_NOTICE: Duration = Duration::from_secs(4 * 3600);
 
 /// Everything the server is configured with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +121,8 @@ pub struct RelaySettings {
     pub retry: Duration,
     /// How long a message is tried before it is given up on.
     pub expire: Duration,
+    /// How long a message waits before its submitter is told so, once; zero tells nothing.
+    pub delay_notice: Duration,
 }
 
 /// The local addresses, and the account each delivers to.
@@ -264,6 +268,7 @@ struct RelayDraft {
     queue: Option<PathBuf>,
     retry: Option<Duration>,
     expire: Option<Duration>,
+    delay_notice: Option<Duration>,
 }
 
 impl RelayDraft {
@@ -288,6 +293,7 @@ impl RelayDraft {
             "queue" => self.queue = Some(path(value)?),
             "relay-retry" => self.retry = Some(seconds(value, 1)?),
             "relay-expire" => self.expire = Some(seconds(value, 1)?),
+            "relay-delay-notice" => self.delay_notice = Some(seconds(value, 0)?),
             _ => return Err(Problem::UnknownKey),
         }
         Ok(())
@@ -301,7 +307,8 @@ impl RelayDraft {
             && self.credentials.is_none()
             && self.queue.is_none()
             && self.retry.is_none()
-            && self.expire.is_none();
+            && self.expire.is_none()
+            && self.delay_notice.is_none();
         let Some(host) = self.host else {
             return if unused { Ok(None) } else { Err("relay-host") };
         };
@@ -315,6 +322,7 @@ impl RelayDraft {
             queue: self.queue.ok_or("queue")?,
             retry: self.retry.unwrap_or(DEFAULT_RETRY),
             expire: self.expire.unwrap_or(DEFAULT_EXPIRE),
+            delay_notice: self.delay_notice.unwrap_or(DEFAULT_DELAY_NOTICE),
         }))
     }
 }

@@ -32,11 +32,7 @@ fn relay_revocation() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "smtp.host.relay.delayed"]
-fn relay_delayed() {
-    unimplemented!();
-}
+// smtp.host.relay.delayed: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.host.stream"]

@@ -107,7 +107,10 @@ queue /var/spool/smtpkit
   again and reported when `relay-expire` has passed. The report returns the message's header section, not its body.
 - While the smarthost cannot be reached or refuses the login, it is tried once per `relay-retry`, not once per
   message.
-- Mail sent from `<>` is never reported on. No notice of delay is sent.
+- A message that has waited `relay-delay-notice` is reported once as delayed, at the first attempt after that time,
+  with the time it is given up on. `0` sends no such notice.
+- Every report, of failure or delay, is put in the submitter's own mailbox and never sent over SMTP, so a forged or
+  mistaken sender address reflects nothing. Mail sent from `<>` is never reported on.
 - The smarthost must accept the submitters' addresses as senders.
 
 ## Signing what your users send
@@ -195,6 +198,7 @@ verified. The peer's reverse name is not checked.
 | `relay-credentials` | file with the user name and password, the rest of the line | once | none: no `AUTH` |
 | `queue` | directory of the queue, the rest of the line | once, with `relay-host` | |
 | `relay-retry` | seconds before the second and third attempt, 1 to 2592000; later ones wait four times as long, at most three hours | once | 1800 |
+| `relay-delay-notice` | seconds a message waits before its submitter is told, 0 to 2592000; 0 tells nothing | once | 14400 |
 | `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
 | `dkim` | domain, selector and PEM file of an RSA key, the rest of the line | once a domain, at most 64; needs a submission listener | none: nothing is signed |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |

@@ -919,6 +919,7 @@ impl Connection<'_> {
             attempts: 0,
             next: info.now,
             recipients: self.remote.clone(),
+            delayed: false,
         };
         Ok(Some((staged, envelope)))
     }

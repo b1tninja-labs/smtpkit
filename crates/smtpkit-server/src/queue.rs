@@ -33,6 +33,8 @@ pub struct Envelope {
     pub next: SystemTime,
     /// The recipients still to be delivered, without angle brackets.
     pub recipients: Vec<String>,
+    /// The submitter has been told that the message is waiting.
+    pub delayed: bool,
 }
 
 fn seconds(time: SystemTime) -> u64 {
@@ -61,6 +63,9 @@ impl Envelope {
             self.attempts,
             seconds(self.next),
         );
+        if self.delayed {
+            out.push_str("delayed\n");
+        }
         for recipient in &self.recipients {
             out.push_str("rcpt ");
             out.push_str(recipient);
@@ -80,6 +85,8 @@ impl Envelope {
         let queued = time(value("queued")?)?;
         let attempts = value("attempts")?.parse().ok()?;
         let next = time(value("next")?)?;
+        let mut lines = lines.peekable();
+        let delayed = lines.next_if_eq(&"delayed").is_some();
         let recipients = lines
             .map(|l| l.strip_prefix("rcpt ").map(str::to_owned))
             .collect::<Option<Vec<_>>>()?;
@@ -90,6 +97,7 @@ impl Envelope {
             attempts,
             next,
             recipients,
+            delayed,
         })
     }
 }

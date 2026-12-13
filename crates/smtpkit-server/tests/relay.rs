@@ -360,6 +360,79 @@ fn an_unreachable_smarthost_is_not_tried_for_every_message() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// A port nothing listens on: bound, then released.
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Wait until every queued message has been tried at least `attempts` times.
+fn tried(scratch: &Scratch, attempts: u32) {
+    let queue = Queue::open(scratch.0.join("queue")).unwrap();
+    until("attempts", || {
+        let ids = scratch.queued();
+        !ids.is_empty()
+            && ids
+                .iter()
+                .all(|id| queue.envelope(id).is_ok_and(|e| e.attempts >= attempts))
+    });
+}
+
+#[test]
+fn a_waiting_message_is_reported_to_the_submitter_once() {
+    let near = Scratch::new();
+    let port = closed_port();
+    let extra = "relay-tls implicit\nrelay-delay-notice 1\nrelay-expire 600\n";
+    let sender = Running::start(&sender_text(&near.0, port, extra), &near.0);
+    // The return path is an alias of nobody else: the report stays on this host, in the submitter's mailbox.
+    submit(&sender, "alice@example.org", &["carol@remote.example"]);
+    until("notice", || {
+        !near.delivered("example.org", "alice").is_empty()
+    });
+    let notice = near.delivered("example.org", "alice").remove(0);
+    for wanted in [
+        "Return-Path: <>\r\n",
+        "To: <alice@example.org>\r\n",
+        "Subject: Your message is still waiting to be delivered\r\n",
+        "Auto-Submitted: auto-replied\r\n",
+        "Final-Recipient: rfc822; carol@remote.example\r\n",
+        "Action: delayed\r\n",
+        "Status: 4.0.0\r\n",
+        "Will-Retry-Until: ",
+        "Subject: a test\r\n",
+    ] {
+        assert!(notice.contains(wanted), "{wanted:?} not in {notice}");
+    }
+    assert!(!notice.contains("kept private"), "{notice}");
+    // No reply came from a server, so there is no diagnostic code to quote.
+    assert!(!notice.contains("Diagnostic-Code"), "{notice}");
+
+    // Tried again, and still one notice; the message is still waiting.
+    tried(&near, 3);
+    drop(sender);
+    let before = Queue::open(near.0.join("queue")).unwrap();
+    let attempts = before.envelope(&near.queued()[0]).unwrap().attempts;
+    let _sender = Running::start(&sender_text(&near.0, port, extra), &near.0);
+    tried(&near, attempts + 1);
+    assert_eq!(near.delivered("example.org", "alice").len(), 1);
+    assert_eq!(near.queued().len(), 1);
+}
+
+#[test]
+fn no_delay_is_reported_for_the_null_path_or_when_switched_off() {
+    for (from, notice) in [("", "1"), ("alice@example.org", "0")] {
+        let near = Scratch::new();
+        let extra = format!("relay-tls implicit\nrelay-delay-notice {notice}\nrelay-expire 600\n");
+        let sender = Running::start(&sender_text(&near.0, closed_port(), &extra), &near.0);
+        submit(&sender, from, &["carol@remote.example"]);
+        tried(&near, 3);
+        assert_eq!(near.delivered("example.org", "alice").len(), 0, "{from:?}");
+    }
+}
+
 #[test]
 fn only_an_authenticated_submitter_has_mail_sent_on() {
     let near = Scratch::new();
@@ -396,6 +469,11 @@ fn relay_settings_must_be_whole() {
     let relay = Settings::parse(&defaulted).unwrap().relay.unwrap();
     assert_eq!(relay.retry, Duration::from_secs(30 * 60));
     assert_eq!(relay.expire, Duration::from_secs(5 * 86_400));
+    assert_eq!(relay.delay_notice, Duration::from_secs(4 * 3600));
+    assert_eq!(
+        problem(&format!("{whole}relay-delay-notice soon\n")),
+        Problem::BadValue
+    );
     let without = |key: &str| {
         whole
             .lines()

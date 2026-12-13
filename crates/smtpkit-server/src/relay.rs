@@ -7,7 +7,8 @@
 //! When the smarthost cannot be reached or does not let the server in, no other message connects until
 //! `relay-retry` has passed (RFC 5321 section 4.5.4.1: a sender MUST delay retrying a destination that failed).
 //!
-//! A recipient is given up on, and the sender told, when the smarthost refuses it, the sender, or the message with a
+//! A message that has waited `relay-delay-notice` is reported as delayed, once. A recipient is given up on, and the
+//! sender told, when the smarthost refuses it, the sender, or the message with a
 //! 5yz reply. Everything else, a refused login included, is tried again until the message expires, so that a mistake
 //! in the settings loses no mail.
 
@@ -32,7 +33,7 @@ use tlskit_io::random;
 use crate::Account;
 use crate::policy::RelaySettings;
 use crate::queue::{Envelope, Queue};
-use crate::report::{Failed, Report};
+use crate::report::{Action, Failed, Report};
 use crate::store::Delivery;
 use crate::verify::{Anchors, Verifier};
 
@@ -217,13 +218,35 @@ impl Relay {
         let mut remaining = attempt.deferred;
         if !attempt.failed.is_empty() {
             // Recipients stay queued until the sender has been told.
-            if let Err(e) = self.tell(site, &envelope, &content, &attempt.failed) {
+            if let Err(e) = self.tell(site, &envelope, &content, Action::Failed, &attempt.failed) {
                 eprintln!("queue entry {id}: cannot report the failure: {e}");
                 remaining.extend(attempt.failed.into_iter().map(|f| f.recipient));
             }
         }
         if remaining.is_empty() {
             return self.queue.remove(id);
+        }
+        let notice = self.settings.delay_notice;
+        if !envelope.delayed && !notice.is_zero() && age >= notice && age < self.settings.expire {
+            let waiting: Vec<Failed> = remaining
+                .iter()
+                .map(|recipient| Failed {
+                    recipient: recipient.clone(),
+                    status: "4.0.0".into(),
+                    diagnostic: attempt.note.clone(),
+                })
+                .collect();
+            let until = envelope.queued + self.settings.expire;
+            match self.tell(
+                site,
+                &envelope,
+                &content,
+                Action::Delayed { until },
+                &waiting,
+            ) {
+                Ok(()) => envelope.delayed = true,
+                Err(e) => eprintln!("queue entry {id}: cannot report the delay: {e}"),
+            }
         }
         envelope.attempts = envelope.attempts.saturating_add(1);
         let wait = if envelope.attempts <= 2 {
@@ -245,10 +268,13 @@ impl Relay {
         site: &Site,
         envelope: &Envelope,
         content: &[u8],
+        action: Action,
         failed: &[Failed],
     ) -> Result<(), String> {
         let Some(from) = &envelope.from else {
-            eprintln!("undeliverable mail from <> dropped");
+            if action == Action::Failed {
+                eprintln!("undeliverable mail from <> dropped");
+            }
             return Ok(());
         };
         let owner = envelope
@@ -273,11 +299,11 @@ impl Relay {
             original: content,
             now,
         }
-        .write(failed);
+        .write(action, failed);
         site.delivery
             .deliver(&[owner], &[b"Return-Path: <>\r\n", &report], now)
             .map_err(|e| e.to_string())?;
-        eprintln!("reported {} undeliverable recipient(s)", failed.len());
+        eprintln!("reported {} recipient(s): {action:?}", failed.len());
         Ok(())
     }
 

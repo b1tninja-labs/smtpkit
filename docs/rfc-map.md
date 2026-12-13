@@ -58,7 +58,7 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 |---|---|
 | RFC 5321 §4.5.4.1 | queue, retry intervals, give-up time |
 | RFC 5321 §6.1 | responsibility after 250, the notification and its null path |
-| RFC 3464 §2 | the report's parts and fields |
+| RFC 3464 §2 (errata 2965, 8285, both editorial) | the report's parts and fields; `delayed` and `Will-Retry-Until` (§2.3.3, §2.3.9) |
 | RFC 6522 §3 (no errata) | `multipart/report` |
 | RFC 3463 §3.5 | 4.4.7, delivery time expired |
 | RFC 7817 §3 (no errata) | what the client checks in the certificate |
