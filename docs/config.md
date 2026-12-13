@@ -50,7 +50,7 @@ own users. Both need `tls-certificate`, `tls-key` and `users`. A submitter:
 
 - authenticates with `AUTH PLAIN`, offered only inside TLS, under the full address, `alice@example.org`;
 - sends as an address that delivers to their own mailbox (their aliases too), or with `<>`;
-- reaches local mailboxes only. **Nothing is sent on to other hosts**: there is no queue yet.
+- reaches local mailboxes and, when a smarthost is configured (below), mailboxes in other domains.
 
 Only the envelope sender is checked, not the `From` header field. A message without `Message-ID` is given one. The
 `Received` field of a submitted message shows recipients the address the user sent from. Envelope domains need a dot;
@@ -79,6 +79,32 @@ A wrong password or unknown account is answered 535; the third on one connection
 `auth-failures-per-window` from one address further passwords are answered 454 without being looked at. An attacker
 with many addresses is not held by this: use long passwords.
 
+## Sending on through a smarthost
+
+With these lines an authenticated submitter may also write to other domains. Mail is queued on disk and handed to one
+server, such as a provider's submission service, which delivers it. No `MX` record is looked up and nothing is signed.
+
+```text
+relay-host smtp.provider.example
+relay-ca /etc/ssl/certs/ca-certificates.crt
+relay-credentials /etc/smtpkit/smarthost-login
+queue /var/spool/smtpkit
+```
+
+- The connection is always inside TLS: `STARTTLS` on port 587, or `relay-tls implicit` on port 465. The smarthost's
+  certificate must lead to one of the authorities in `relay-ca` and name `relay-host`. There is no way to switch either
+  off. Revocation is not checked. A certificate that signs itself cannot be its own authority here.
+- `relay-credentials` is a file of two lines, the user name and the password, in clear: let only the server read it.
+- The queue directory holds messages and their addresses; it belongs to one server. A submitter is told 250 once the
+  message is there.
+- A recipient, sender or message the smarthost refuses with a 5yz reply is reported to the submitter at once, in a
+  delivery report placed in their mailbox. Every other failure, a refused password or certificate included, is tried
+  again and reported when `relay-expire` has passed. The report returns the message's header section, not its body.
+- While the smarthost cannot be reached or refuses the login, it is tried once per `relay-retry`, not once per
+  message.
+- Mail sent from `<>` is never reported on. No notice of delay is sent.
+- The smarthost must accept the submitters' addresses as senders.
+
 ## Keys
 
 | Key | Value | Occurs | Default |
@@ -92,6 +118,14 @@ with many addresses is not held by this: use long passwords.
 | `listen-submission` | address and port for submission with `STARTTLS` | 0 to 64 | |
 | `listen-submissions` | address and port for submission with implicit TLS | 0 to 64 | |
 | `users` | the users file, the rest of the line | once, required for submission | |
+| `relay-host` | domain name or IP address of the smarthost | once; needs a submission listener, `relay-ca` and `queue` | none: nothing is sent on |
+| `relay-port` | 1 to 65535 | once | 587, or 465 with implicit TLS |
+| `relay-tls` | `starttls` or `implicit` | once | `starttls` |
+| `relay-ca` | PEM file of the trusted authorities, the rest of the line | once, with `relay-host` | |
+| `relay-credentials` | file with the user name and password, the rest of the line | once | none: no `AUTH` |
+| `queue` | directory of the queue, the rest of the line | once, with `relay-host` | |
+| `relay-retry` | seconds before the second and third attempt, 1 to 2592000; later ones wait four times as long, at most three hours | once | 1800 |
+| `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
 | `domain` | a local domain | one or more, required | |
 | `mailbox` | `local@domain` | any number | |
 | `alias` | `local@domain` and the mailbox it delivers to | any number | |
@@ -130,5 +164,6 @@ mailbox or alias when it has one, and otherwise to the mailbox of the `postmaste
 
 ## What is refused
 
-Every other recipient. There is no relaying, no catch-all and no rewriting of `%` or `!` forms. Address literals
+Every other recipient, except those an authenticated submitter names when a smarthost is configured. There is no
+other relaying, no catch-all and no rewriting of `%` or `!` forms. Address literals
 such as `postmaster@[192.0.2.1]` are not local domains.

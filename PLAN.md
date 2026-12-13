@@ -44,7 +44,9 @@ The owner, 2026-12-12: "yes i think a python sibling / or optional feature using
 
 ## Not in scope
 
-- An MTA queue and relaying to other hosts. The client sends one transaction; retry is its caller's.
+- In the protocol crate, a queue or retry: the client sends one transaction. The server crate queues and retries for
+  one smarthost.
+- Delivery to each domain's `MX` hosts.
 - IMAP and POP3 access to stored mail (`imapkit`, `pop3kit`).
 - MTA-STS, DANE, TLS reporting, SPF, DKIM, DMARC, spam filtering (`docs/rfc-map.md`, D5).
 - The obsolete `SEND`, `SOML`, `SAML` and `TURN`.

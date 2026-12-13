@@ -1,0 +1,423 @@
+//! Sending submitted mail on through a smarthost. The smarthost is a second server of this crate on loopback; no
+//! mail leaves this machine.
+
+mod common;
+
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use common::{Secured, data, start_tls};
+use smtpkit::base64_encode;
+use smtpkit_server::Account;
+use smtpkit_server::auth::users_line;
+use smtpkit_server::driver::{Host, StartError, StopHandle};
+use smtpkit_server::policy::{Problem, Settings};
+use smtpkit_server::queue::Queue;
+use smtpkit_server::store::DirStore;
+
+/// The lowest iteration count allowed, so that an unoptimised test build is quick.
+const ITERATIONS: u32 = 4096;
+const PASSWORD: &str = "alice test password";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "smtpkit-relay-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let alice = Account::new("alice", "example.org").unwrap();
+        let line = users_line(&alice, PASSWORD, b"salt-for-alice", ITERATIONS).unwrap();
+        std::fs::write(path.join("users"), format!("{line}\n")).unwrap();
+        std::fs::write(
+            path.join("login"),
+            format!("alice@example.org\n{PASSWORD}\n"),
+        )
+        .unwrap();
+        Self(path)
+    }
+
+    fn delivered(&self, domain: &str, local: &str) -> Vec<String> {
+        let new = self.0.join(domain).join(local).join("new");
+        let Ok(entries) = std::fs::read_dir(new) else {
+            return Vec::new();
+        };
+        entries
+            .map(|e| String::from_utf8(std::fs::read(e.unwrap().path()).unwrap()).unwrap())
+            .collect()
+    }
+
+    fn queued(&self) -> Vec<String> {
+        Queue::open(self.0.join("queue")).unwrap().ids().unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Running {
+    addresses: Vec<SocketAddr>,
+    stop: StopHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(text: &str, store: &Path) -> Self {
+        let settings = Settings::parse(text).unwrap();
+        let host = Host::bind(settings, Arc::new(DirStore::open(store).unwrap())).unwrap();
+        Self {
+            addresses: host.local_addrs().unwrap(),
+            stop: host.stop_handle(),
+            thread: Some(thread::spawn(move || host.run())),
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn text(store: &Path, extra: &str) -> String {
+    format!(
+        "hostname mx.example.org\nlisten 127.0.0.1:0\nstore {}\ndomain example.org\n\
+         mailbox alice@example.org\npostmaster alice@example.org\nusers {}\n{extra}",
+        store.display(),
+        store.join("users").display(),
+    )
+}
+
+/// The smarthost: it takes mail for `remote.example` on a TLS port, or submissions after `STARTTLS`.
+fn smarthost(store: &Path, listener: &str) -> Running {
+    let extra = format!(
+        "{listener} 127.0.0.1:0\ndomain remote.example\nmailbox carol@remote.example\n\
+         tls-certificate {}\ntls-key {}\n",
+        data("relay-test-only-cert.pem"),
+        data("relay-test-only-key.pem")
+    );
+    Running::start(&text(store, &extra), store)
+}
+
+/// The settings of the sending server, with its smarthost at `port`.
+fn sender_text(store: &Path, port: u16, extra: &str) -> String {
+    let mut all = format!(
+        "listen-submission 127.0.0.1:0\ntls-certificate {}\ntls-key {}\nqueue {}\nrelay-port {port}\n{extra}",
+        data("test-only-cert.pem"),
+        data("test-only-key.pem"),
+        store.join("queue").display(),
+    );
+    for (key, value) in [
+        ("relay-host", "127.0.0.1".to_owned()),
+        ("relay-ca", data("relay-test-only-ca.pem")),
+        ("relay-retry", "1".to_owned()),
+    ] {
+        if !extra.lines().any(|l| l.split(' ').next() == Some(key)) {
+            let _ = writeln!(all, "{key} {value}");
+        }
+    }
+    text(store, &all)
+}
+
+fn authenticated(sender: &Running) -> Secured {
+    let mut session = start_tls(sender.addresses[1]);
+    session.say("EHLO client.example.com\r\n", "250");
+    let response = base64_encode(format!("\0alice@example.org\0{PASSWORD}").as_bytes());
+    session.say(&format!("AUTH PLAIN {response}\r\n"), "235");
+    session
+}
+
+/// Submit one message from `from` (empty for `<>`) to `recipients`.
+fn submit(sender: &Running, from: &str, recipients: &[&str]) {
+    let mut session = authenticated(sender);
+    session.say(&format!("MAIL FROM:<{from}>\r\n"), "250");
+    for to in recipients {
+        session.say(&format!("RCPT TO:<{to}>\r\n"), "250");
+    }
+    session.say("DATA\r\n", "354");
+    session.say(
+        "Subject: a test\r\nFrom: alice@example.org\r\n\r\nthe body, kept private\r\n.\r\n",
+        "250",
+    );
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn mail_for_elsewhere_goes_through_the_smarthost_inside_tls() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+
+    submit(
+        &sender,
+        "alice@example.org",
+        &["carol@remote.example", "alice@example.org"],
+    );
+    until("delivery", || {
+        !far.delivered("remote.example", "carol").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
+
+    let arrived = &far.delivered("remote.example", "carol")[0];
+    assert!(arrived.starts_with("Return-Path: <alice@example.org>\r\n"));
+    assert_eq!(arrived.matches("Return-Path:").count(), 1, "{arrived}");
+    assert_eq!(arrived.matches("Received:").count(), 2, "{arrived}");
+    assert!(arrived.contains("ESMTPSA"), "{arrived}");
+    assert!(arrived.ends_with("the body, kept private\r\n"));
+    // The local recipient was delivered here, once, and nothing was reported.
+    assert_eq!(near.delivered("example.org", "alice").len(), 1);
+}
+
+#[test]
+fn the_smarthost_is_given_the_password_after_starttls() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-submission");
+    let port = other.addresses[1].port();
+    let extra = format!("relay-credentials {}\n", near.0.join("login").display());
+    let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
+
+    submit(&sender, "alice@example.org", &["carol@remote.example"]);
+    until("delivery", || {
+        !far.delivered("remote.example", "carol").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
+    assert_eq!(near.delivered("example.org", "alice").len(), 0);
+}
+
+#[test]
+fn a_refused_recipient_is_reported_to_the_submitter() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+
+    submit(
+        &sender,
+        "alice@example.org",
+        &["carol@remote.example", "nobody@remote.example"],
+    );
+    until("report", || {
+        !near.delivered("example.org", "alice").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
+
+    assert_eq!(far.delivered("remote.example", "carol").len(), 1);
+    let report = &near.delivered("example.org", "alice")[0];
+    for wanted in [
+        "Return-Path: <>\r\n",
+        "To: <alice@example.org>\r\n",
+        "Auto-Submitted: auto-replied\r\n",
+        "report-type=delivery-status",
+        "Reporting-MTA: dns; mx.example.org\r\n",
+        "Final-Recipient: rfc822; nobody@remote.example\r\n",
+        "Action: failed\r\n",
+        "Status: 5.1.1\r\n",
+        "Diagnostic-Code: smtp; 550",
+        "Subject: a test\r\n",
+    ] {
+        assert!(report.contains(wanted), "{wanted:?} not in {report}");
+    }
+    assert!(!report.contains("carol@"), "{report}");
+    assert!(!report.contains("kept private"), "{report}");
+}
+
+#[test]
+fn a_report_is_never_reported_on() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+
+    submit(&sender, "", &["nobody@remote.example"]);
+    until("empty queue", || near.queued().is_empty());
+    assert_eq!(near.delivered("example.org", "alice").len(), 0);
+}
+
+/// A smarthost that cannot be verified is sent nothing, and the message is reported once it expires.
+fn nothing_is_sent(extra: &str) {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let extra = format!("relay-tls implicit\nrelay-expire 3\n{extra}");
+    let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
+
+    submit(&sender, "alice@example.org", &["carol@remote.example"]);
+    until("report", || {
+        !near.delivered("example.org", "alice").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
+
+    assert_eq!(far.delivered("remote.example", "carol").len(), 0);
+    let report = &near.delivered("example.org", "alice")[0];
+    assert!(report.contains("Status: 4.4.7\r\n"), "{report}");
+}
+
+#[test]
+fn a_certificate_from_another_authority_is_refused() {
+    nothing_is_sent(&format!("relay-ca {}\n", data("test-only-cert.pem")));
+}
+
+#[test]
+fn a_certificate_for_another_name_is_refused() {
+    nothing_is_sent("relay-host localhost\n");
+}
+
+#[test]
+fn queued_mail_survives_a_restart() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    // A port nothing listens on: bound, then released.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit(&sender, "alice@example.org", &["carol@remote.example"]);
+    drop(sender);
+    assert_eq!(near.queued().len(), 1);
+
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let _sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    until("delivery", || {
+        !far.delivered("remote.example", "carol").is_empty()
+    });
+}
+
+#[test]
+fn an_unreachable_smarthost_is_not_tried_for_every_message() {
+    let near = Scratch::new();
+    // A peer that hangs up at once, and counts how often it is called.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let extra = "relay-tls implicit\nrelay-retry 600\n";
+    let sender = Running::start(&sender_text(&near.0, port, extra), &near.0);
+
+    submit(&sender, "alice@example.org", &["carol@remote.example"]);
+    submit(&sender, "alice@example.org", &["dave@remote.example"]);
+    let queue = Queue::open(near.0.join("queue")).unwrap();
+    until("both waiting", || {
+        let ids = near.queued();
+        ids.len() == 2
+            && ids
+                .iter()
+                .all(|id| queue.envelope(id).unwrap().attempts > 0)
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn only_an_authenticated_submitter_has_mail_sent_on() {
+    let near = Scratch::new();
+    let sender = Running::start(&sender_text(&near.0, 1, ""), &near.0);
+
+    // The port for arriving mail takes nothing for elsewhere.
+    let mut stream = common::connect(sender.addresses[0]);
+    let mut say = |text: &str| {
+        use std::io::Write;
+        stream.write_all(text.as_bytes()).unwrap();
+        common::clear_reply(&mut stream)
+    };
+    say("");
+    say("EHLO client.example.com\r\n");
+    assert!(say("MAIL FROM:<alice@example.org>\r\n").starts_with("250"));
+    assert!(say("RCPT TO:<carol@remote.example>\r\n").starts_with("550 5.1.1"));
+
+    // A submitter may not have mail sent to an address literal, or to a mailbox this host does not have.
+    let mut session = authenticated(&sender);
+    session.say("MAIL FROM:<alice@example.org>\r\n", "250");
+    session.say("RCPT TO:<carol@[192.0.2.1]>\r\n", "550");
+    session.say("RCPT TO:<nobody@EXAMPLE.org>\r\n", "550 5.1.1");
+    assert_eq!(near.queued().len(), 0);
+}
+
+#[test]
+fn relay_settings_must_be_whole() {
+    let near = Scratch::new();
+    let problem = |text: &str| Settings::parse(text).unwrap_err().problem;
+    let whole = sender_text(&near.0, 587, "");
+    Settings::parse(&whole).unwrap();
+    // RFC 5321 section 4.5.4.1: at least 30 minutes between attempts, and days before giving up.
+    let defaulted = whole.replace("relay-retry 1\n", "");
+    let relay = Settings::parse(&defaulted).unwrap().relay.unwrap();
+    assert_eq!(relay.retry, Duration::from_secs(30 * 60));
+    assert_eq!(relay.expire, Duration::from_secs(5 * 86_400));
+    let without = |key: &str| {
+        whole
+            .lines()
+            .filter(|l| l.split(' ').next() != Some(key))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(problem(&without("relay-ca")), Problem::Missing("relay-ca"));
+    assert_eq!(problem(&without("queue")), Problem::Missing("queue"));
+    assert_eq!(
+        problem(&without("relay-host")),
+        Problem::Missing("relay-host")
+    );
+    assert_eq!(
+        problem(&without("listen-submission")),
+        Problem::Missing("listen-submission")
+    );
+    // There is no way to ask for an unprotected connection.
+    assert_eq!(
+        problem(&format!("{whole}relay-tls none\n")),
+        Problem::BadValue
+    );
+
+    let unreadable = sender_text(&near.0, 587, "relay-ca no-such-file\n");
+    let settings = Settings::parse(&unreadable).unwrap();
+    let bound = Host::bind(settings, Arc::new(DirStore::open(&near.0).unwrap()));
+    assert!(matches!(bound, Err(StartError::Relay(_))));
+}
+
+#[test]
+fn a_queue_entry_exists_only_once_committed() {
+    let near = Scratch::new();
+    let queue = Queue::open(near.0.join("queue")).unwrap();
+    let staged = queue.stage("abandoned-1", &[b"message"]).unwrap();
+    assert_eq!(near.queued().len(), 0);
+    drop(staged);
+    assert_eq!(std::fs::read_dir(near.0.join("queue")).unwrap().count(), 0);
+    // A name that would leave the directory is refused.
+    assert!(queue.stage("../escape", &[b"message"]).is_err());
+
+    // What a crash leaves is cleared at the next start.
+    for name in ["cut-1.msg", "cut-2.tmp"] {
+        std::fs::write(near.0.join("queue").join(name), b"half").unwrap();
+    }
+    queue.sweep().unwrap();
+    assert_eq!(std::fs::read_dir(near.0.join("queue")).unwrap().count(), 0);
+}

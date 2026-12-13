@@ -10,6 +10,9 @@ publish = false
 
 [dependencies]
 smtpkit = { path = "../smtpkit", version = "0.1.0" }
+# The smarthost's certificate: a path to a trust anchor and the host name, with tlskit checking the signatures.
+certpath = { path = "../../../certpath", version = "0.1.0" }
+certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
 mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
 tlskit = { path = "../../../tlskit", version = "0.2.0" }
 tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }

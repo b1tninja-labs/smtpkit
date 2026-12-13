@@ -1,0 +1,286 @@
+//! Mail waiting to be sent on, on disk (RFC 5321 section 4.5.4.1: what cannot be sent at once MUST be queued).
+//!
+//! One entry is two files in the queue directory: `<id>.msg`, the message as it will be sent, and `<id>.env`, its
+//! envelope and delivery state. The envelope is the commit point: it is written last, through a temporary file and a
+//! rename, so an entry either has both or does not exist. The layout is this program's own.
+//!
+//! An envelope is lines of `key value`; no value holds CR or LF. It names accounts and addresses, so the directory
+//! must be readable by the server alone.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Most messages waiting at once. One more is refused with a temporary failure.
+pub const MAX_QUEUED: usize = 10_000;
+/// Largest envelope file read.
+const MAX_ENVELOPE: u64 = 1 << 20;
+const VERSION: &str = "smtpkit-queue 1";
+
+/// The envelope of one queued message and where its delivery stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    /// The reverse path without angle brackets; `None` for `<>`.
+    pub from: Option<String>,
+    /// The local account that submitted the message, who is told when it cannot be sent: `local@domain`.
+    pub owner: String,
+    /// When it was accepted.
+    pub queued: SystemTime,
+    /// Delivery attempts made.
+    pub attempts: u32,
+    /// Not before this is the next attempt made.
+    pub next: SystemTime,
+    /// The recipients still to be delivered, without angle brackets.
+    pub recipients: Vec<String>,
+}
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn time(seconds: &str) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds.parse().ok()?))
+}
+
+impl Envelope {
+    fn write(&self) -> io::Result<String> {
+        let values = self
+            .from
+            .iter()
+            .chain([&self.owner])
+            .chain(&self.recipients);
+        if values.into_iter().any(|v| v.contains(['\r', '\n'])) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut out = format!(
+            "{VERSION}\nfrom {}\nowner {}\nqueued {}\nattempts {}\nnext {}\n",
+            self.from.as_deref().unwrap_or(""),
+            self.owner,
+            seconds(self.queued),
+            self.attempts,
+            seconds(self.next),
+        );
+        for recipient in &self.recipients {
+            out.push_str("rcpt ");
+            out.push_str(recipient);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        if lines.next()? != VERSION {
+            return None;
+        }
+        let mut value = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ');
+        let from = value("from")?;
+        let owner = value("owner")?.to_owned();
+        let queued = time(value("queued")?)?;
+        let attempts = value("attempts")?.parse().ok()?;
+        let next = time(value("next")?)?;
+        let recipients = lines
+            .map(|l| l.strip_prefix("rcpt ").map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            from: (!from.is_empty()).then(|| from.to_owned()),
+            owner,
+            queued,
+            attempts,
+            next,
+            recipients,
+        })
+    }
+}
+
+/// The queue directory.
+#[derive(Debug, Clone)]
+pub struct Queue {
+    directory: PathBuf,
+}
+
+/// A message written to the queue and not yet committed. Dropped without [`Staged::commit`], it is removed.
+#[derive(Debug)]
+pub struct Staged {
+    queue: Queue,
+    id: String,
+    committed: bool,
+}
+
+impl Staged {
+    /// Make the entry exist. When this returns `Ok`, the message is the queue's responsibility.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn commit(mut self, envelope: &Envelope) -> io::Result<()> {
+        self.queue.update(&self.id, envelope)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(self.queue.path(&self.id, "msg"));
+        }
+    }
+}
+
+impl Queue {
+    /// Open the queue at `directory`, creating it if missing.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn open(directory: impl Into<PathBuf>) -> io::Result<Self> {
+        let directory = directory.into();
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&directory)?;
+        Ok(Self { directory })
+    }
+
+    /// Remove what an interrupted write left: a temporary envelope, or a message without one. Only for the start of
+    /// the one server that owns the queue, before anything is staged.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn sweep(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.directory)? {
+            let path = entry?.path();
+            let orphan = match path.extension().and_then(|e| e.to_str()) {
+                Some("tmp") => true,
+                Some("msg") => !path.with_extension("env").exists(),
+                _ => false,
+            };
+            if orphan {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn path(&self, id: &str, kind: &str) -> PathBuf {
+        self.directory.join(format!("{id}.{kind}"))
+    }
+
+    /// Write the message of a new entry, the concatenation of `parts`. `id` must be letters, digits and hyphens,
+    /// and unused.
+    ///
+    /// # Errors
+    ///
+    /// The file system's, [`io::ErrorKind::QuotaExceeded`] when [`MAX_QUEUED`] wait, and
+    /// [`io::ErrorKind::InvalidInput`] for another `id`.
+    pub fn stage(&self, id: &str, parts: &[&[u8]]) -> io::Result<Staged> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if self.ids()?.len() >= MAX_QUEUED {
+            return Err(io::ErrorKind::QuotaExceeded.into());
+        }
+        let path = self.path(id, "msg");
+        let mut file = new_file(&path)?;
+        let staged = Staged {
+            queue: self.clone(),
+            id: id.to_owned(),
+            committed: false,
+        };
+        for part in parts {
+            file.write_all(part)?;
+        }
+        file.sync_all()?;
+        Ok(staged)
+    }
+
+    /// Replace the envelope of an entry, all of it or none.
+    ///
+    /// # Errors
+    ///
+    /// The file system's, and [`io::ErrorKind::InvalidInput`] for a value holding CR or LF.
+    pub fn update(&self, id: &str, envelope: &Envelope) -> io::Result<()> {
+        let text = envelope.write()?;
+        let temporary = self.path(id, "tmp");
+        let _ = fs::remove_file(&temporary);
+        let mut file = new_file(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, self.path(id, "env"))?;
+        sync_directory(&self.directory)
+    }
+
+    /// The committed entries, oldest name first.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn ids(&self) -> io::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let name = entry?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".env")) {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// The envelope of an entry.
+    ///
+    /// # Errors
+    ///
+    /// The file system's, and [`io::ErrorKind::InvalidData`] for a file this program did not write.
+    pub fn envelope(&self, id: &str) -> io::Result<Envelope> {
+        use std::io::Read;
+        let mut text = String::new();
+        fs::File::open(self.path(id, "env"))?
+            .take(MAX_ENVELOPE)
+            .read_to_string(&mut text)?;
+        Envelope::read(&text).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    /// The message of an entry.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn message(&self, id: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.path(id, "msg"))
+    }
+
+    /// Forget an entry: the envelope first, so that it stops existing before its message goes.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn remove(&self, id: &str) -> io::Result<()> {
+        fs::remove_file(self.path(id, "env"))?;
+        sync_directory(&self.directory)?;
+        fs::remove_file(self.path(id, "msg"))
+    }
+}
+
+fn new_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true).create_new(true).open(path)
+}
+
+/// Make a rename or removal durable, where the standard library can (see `docs/store.md`).
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps, reason = "the Unix one can fail")]
+fn sync_directory(_: &Path) -> io::Result<()> {
+    Ok(())
+}

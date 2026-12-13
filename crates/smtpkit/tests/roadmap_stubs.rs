@@ -16,11 +16,7 @@
 
 // smtp.host.refuse: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.bounce"]
-fn host_bounce() {
-    unimplemented!();
-}
+// smtp.host.bounce: built, see ROADMAP.md.
 
 // smtp.host.auth: built, see ROADMAP.md.
 
@@ -32,9 +28,17 @@ fn submission_header_domains() {
     unimplemented!();
 }
 
+// smtp.host.submission.relay: built, see ROADMAP.md.
+
 #[test]
-#[ignore = "smtp.host.submission.relay"]
-fn submission_relay() {
+#[ignore = "smtp.host.relay.revocation"]
+fn relay_revocation() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "smtp.host.relay.delayed"]
+fn relay_delayed() {
     unimplemented!();
 }
 

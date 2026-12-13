@@ -20,11 +20,11 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 6409 | Message Submission | Internet Standard 72, current | obsoletes 4409; updated by 8314 | 1 verified (3995, §8.7, editorial) | §4: authentication by default, 530, 554 | M1, M2 |
 | 8314 | Implicit TLS for submission and access | Proposed Standard, current | updated by 8997; updates 6409 and others | none verified (one on file) | §3.3 port 465; §4 server duties and the `tls` trace clause | M1, M2 |
 | 8997 | Deprecation of TLS 1.1 for submission | Proposed Standard, current | updates 8314 | none; text not read | TLS version floor | M2 |
-| 7817 | TLS server identity for email | Proposed Standard, current | updates 3207 and others | none; text not read | the client driver's certificate check | M3 |
+| 7817 | TLS server identity for email | Proposed Standard, current | updates 3207 and others | none; §3 read | the smarthost's certificate check | M2 |
 | 3848 | ESMTP and LMTP transmission types | Draft Standard, current | | none | §1: `with ESMTPS`, `ESMTPSA` and the rest | M2 |
 | 7504 | 521 and 556 reply codes | Proposed Standard, current | updates 1846, 5321 | none | §3: refusing at the greeting | M2 |
 | 3461 | Delivery Status Notifications (SMTP) | Draft Standard, current | obsoletes 1891; updated by 3798, 3885, 5337, 6533, 8098 | 5 verified: 686 (xtext is in §4), others editorial | §4 xtext and parameters | M1 (xtext), M4 |
-| 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, not read; text not read | the bounce message | M2 |
+| 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, both editorial; §2 read | the bounce message | M2 |
 | 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT`; refused until built | M1, M4 |
 | 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
 | 8689 | REQUIRETLS | Proposed Standard, current | | none verified (one reported on §4.2.1, one rejected) | §2, §4: recognized in `EHLO`; offering it is later | M4 |
@@ -55,6 +55,18 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 9989 | DMARC | Proposed Standard, obsoletes 7489 and 9091; text not read | built on SPF and DKIM; separate (D5) |
 | 8601 | Authentication-Results | Proposed Standard; text not read | written by whatever does the three above |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
+
+## Read for relaying (2026-12-12)
+
+| Section | What it governs |
+|---|---|
+| RFC 5321 §4.5.4.1 | queue, retry intervals, give-up time |
+| RFC 5321 §6.1 | responsibility after 250, the notification and its null path |
+| RFC 3464 §2 | the report's parts and fields |
+| RFC 6522 §3 (no errata) | `multipart/report` |
+| RFC 3463 §3.5 | 4.4.7, delivery time expired |
+| RFC 7817 §3 (no errata) | what the client checks in the certificate |
+| RFC 5280 §6, RFC 9525 | not read here: implemented and recorded by `certpath` |
 
 ## Read for AUTH and submission (2026-12-12)
 

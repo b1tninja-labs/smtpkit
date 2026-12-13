@@ -62,7 +62,16 @@ pub fn trace_fields(info: &TraceInfo) -> Vec<u8> {
     let mut out = String::new();
     let path = info.return_path.filter(|p| is_mailbox(p)).unwrap_or("");
     field(&mut out, "Return-Path:", &[format!("<{path}>")]);
+    let mut out = out.into_bytes();
+    out.extend_from_slice(&received_field(info));
+    out
+}
 
+/// The `Received` field alone, for a message that is sent on: `Return-Path` belongs to final delivery only (RFC 5321
+/// section 4.4).
+#[must_use]
+pub fn received_field(info: &TraceInfo) -> Vec<u8> {
+    let mut out = String::new();
     // RFC 5321 section 4.1.3. A dual-stack listener reports an IPv4 peer as a mapped IPv6 address.
     let literal = match info.peer.to_canonical() {
         IpAddr::V4(a) => format!("[{a}]"),
@@ -148,7 +157,7 @@ fn field(out: &mut String, name: &str, pieces: &[String]) {
 }
 
 /// `date-time` of RFC 5322 section 3.3, in universal time. A time outside years 1900 to 9999 is clamped.
-fn date_time(now: SystemTime) -> String {
+pub(crate) fn date_time(now: SystemTime) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

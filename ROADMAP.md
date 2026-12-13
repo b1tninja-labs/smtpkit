@@ -11,7 +11,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Milestone | Ends with | State |
 |---|---|---|
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
-| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH` and submission to local mailboxes; no relaying, bounces or streaming |
+| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost with delivery reports; no streaming |
 | M3 | the sending client, one transaction | built except pipelining |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | open |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
@@ -69,7 +69,8 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.host.loops`: a message with 100 or more `Received` fields is refused. | RFC 5321 §6.3 | `crates/smtpkit-server/tests/driver.rs::a_looping_message_is_refused_and_not_stored` |
 | [ok] | `smtp.host.limits`: connections in total and per address, commands, messages and octets per time, and a minimum data rate are bounded. | RFC 5321 §7.8 | `crates/smtpkit-server/tests/driver.rs::too_many_connections_and_commands_are_answered_421` |
 | [ok] | `smtp.host.refuse`: a connection can be refused at the greeting with 554 or 521 while still answering `QUIT`. | RFC 5321 §3.1; RFC 7504 §3 | `crates/smtpkit/tests/server.rs::refused_at_the_greeting_serves_only_quit` |
-| [open] | `smtp.host.bounce`: a failure found after 250 sends one delivery report with the null reverse path. | RFC 5321 §4.4, §4.5.5; RFC 3464 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::host_bounce` |
+| [ok] | `smtp.host.bounce`: recipients a queued message cannot reach are reported to the submitter in one delivery status notification with the null reverse path, returning the header section only. | RFC 5321 §6.1; RFC 3464 §2; RFC 6522 §3 | `crates/smtpkit-server/tests/relay.rs::a_refused_recipient_is_reported_to_the_submitter` |
+| [ok] | `smtp.host.bounce.loop`: a message sent from the null path is never reported on. | RFC 5321 §6.1 | `crates/smtpkit-server/tests/relay.rs::a_report_is_never_reported_on` |
 | [ok] | `smtp.host.auth`: `AUTH PLAIN` over TLS is checked with `mxkit-sasl` against a credential hook, the built-in one holding no password. | RFC 4954 §4, §6; RFC 4616 §2 | `crates/smtpkit-server/tests/submission.rs::plain_is_checked_against_the_stored_keys` |
 | [ok] | `smtp.host.auth.limits`: the third failed authentication closes the connection, and a peer past its failures per window has no password looked at. | RFC 4954 §9 | `crates/smtpkit-server/tests/submission.rs::wrong_passwords_are_limited_for_a_peer` |
 | [ok] | `smtp.server.auth_failures`: the state machine counts 535 refusals, not temporary ones, and closes at its limit of at least 3. | RFC 4954 §9 | `crates/smtpkit/tests/server.rs::failed_authentication_closes_after_three` |
@@ -78,7 +79,16 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.server.qualified`: a submission server answers 554 to an envelope domain of one label. | RFC 6409 §4.2 | `crates/smtpkit/tests/server.rs::submission_requires_qualified_domains` |
 | [ok] | `smtp.host.submission.sender`: a submitter sends as their own addresses or with the null path, to local mailboxes only, and a missing `Message-ID` is added. | RFC 6409 §6.1, §8.3 | `crates/smtpkit-server/tests/submission.rs::a_submitter_sends_only_as_themselves_and_only_to_local_mailboxes` |
 | [open] | `smtp.host.submission.headers`: a submitted message whose address header fields hold unqualified domains is refused; the server reads the header section, so it must. | RFC 6409 §4.2 | `crates/smtpkit/tests/roadmap_stubs.rs::submission_header_domains` |
-| [open] | `smtp.host.submission.relay`: submitted mail for other hosts is queued and sent on. | RFC 6409 §4; RFC 5321 §5 (not read) | `crates/smtpkit/tests/roadmap_stubs.rs::submission_relay` |
+| [ok] | `smtp.host.submission.relay`: submitted mail for other domains is queued and sent through one configured smarthost, inside TLS. | RFC 6409 §4; RFC 5321 §4.4, §4.5.4.1 | `crates/smtpkit-server/tests/relay.rs::mail_for_elsewhere_goes_through_the_smarthost_inside_tls` |
+| [ok] | `smtp.host.relay.authorized`: only an authenticated submitter has mail sent on; the port for arriving mail never relays. | RFC 6409 §4.3 | `crates/smtpkit-server/tests/relay.rs::only_an_authenticated_submitter_has_mail_sent_on` |
+| [ok] | `smtp.host.relay.path`: a smarthost whose certificate has no path to a trusted authority is sent nothing. | RFC 7817 §3; RFC 5280 §6 (by `certpath`) | `crates/smtpkit-server/tests/relay.rs::a_certificate_from_another_authority_is_refused` |
+| [ok] | `smtp.host.relay.identity`: nor is one whose certificate names another host. | RFC 7817 §3; RFC 9525 | `crates/smtpkit-server/tests/relay.rs::a_certificate_for_another_name_is_refused` |
+| [ok] | `smtp.host.relay.auth`: the server authenticates to the smarthost after `STARTTLS` when given credentials. | RFC 4954 §4 | `crates/smtpkit-server/tests/relay.rs::the_smarthost_is_given_the_password_after_starttls` |
+| [ok] | `smtp.host.relay.durable`: 250 is said when the message is in the queue, and it is sent after a restart. | RFC 5321 §6.1 | `crates/smtpkit-server/tests/relay.rs::queued_mail_survives_a_restart` |
+| [ok] | `smtp.host.relay.down`: a smarthost that cannot be reached is not tried again for every waiting message. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/relay.rs::an_unreachable_smarthost_is_not_tried_for_every_message` |
+| [ok] | `smtp.host.relay.schedule`: retry and give-up times are settings, by default 30 minutes and five days. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/relay.rs::relay_settings_must_be_whole` |
+| [open] | `smtp.host.relay.revocation`: a revoked smarthost certificate is refused; no CRL or OCSP answer is fetched today. | RFC 5280 §6.3 (not read) | `crates/smtpkit/tests/roadmap_stubs.rs::relay_revocation` |
+| [open] | `smtp.host.relay.delayed`: a submitter is told that a message is waiting, before it is given up on. | RFC 3464 §2.3.3 | `crates/smtpkit/tests/roadmap_stubs.rs::relay_delayed` |
 | [open] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_stream` |
 
 ## M3 sending client
@@ -148,9 +158,9 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
   them. No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
   Recommendation: push `tlskit` when ready, use an ECDSA key, and treat TLS here as opportunistic transport
   encryption, not proof of anything.
-- **D10, outbound mail.** Submission delivers to this host's own mailboxes only. Sending a user's mail to other
-  domains needs a queue, MX lookup (`dnskit`), delivery reports (`smtp.host.bounce`) and normally DKIM (D5).
-  Recommendation: first a single configured smarthost, which needs a queue and reports but no DNS or signing.
+- **D10, outbound mail (smarthost built 2026-12-12, as approved).** Submitted mail for other domains goes through one
+  configured smarthost, which needs no DNS lookups or signing here. Delivering directly to each domain's MX would need
+  `dnskit`, a queue keyed by destination, and DKIM signing (D5). Recommendation: stay with the smarthost.
 - **D11, mechanisms.** `PLAIN` only. `LOGIN`, which some older mail programs insist on, has no RFC; `SCRAM-SHA-256` can
   use the same users file. Recommendation: add `SCRAM-SHA-256` when a client of yours wants it, `LOGIN` only if one
   cannot do `PLAIN`.

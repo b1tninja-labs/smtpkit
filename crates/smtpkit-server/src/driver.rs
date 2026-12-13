@@ -13,9 +13,11 @@ use crate::Account;
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
+use crate::queue::{Envelope, Staged};
+use crate::relay::{Relay, Site};
 use crate::store::Delivery;
 use crate::tls::{Identity, Received, Session, TlsError};
-use crate::trace::{TraceInfo, missing_message_id, too_many_hops, trace_fields};
+use crate::trace::{TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields};
 
 /// How often a blocked read wakes to look at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(100);
@@ -39,6 +41,8 @@ pub enum StartError {
     Submission(&'static str),
     /// The users file could not be used. The text names no password material.
     Users(String),
+    /// The settings for sending mail on could not be used. The text names no password material.
+    Relay(String),
 }
 
 impl std::fmt::Display for StartError {
@@ -50,6 +54,7 @@ impl std::fmt::Display for StartError {
             Self::Tls(e) => write!(f, "cannot use TLS: {e}"),
             Self::Submission(what) => write!(f, "cannot take submissions: {what}"),
             Self::Users(what) => f.write_str(what),
+            Self::Relay(what) => write!(f, "cannot send mail on: {what}"),
         }
     }
 }
@@ -80,6 +85,7 @@ struct Shared {
     sequence: AtomicU64,
     identity: Option<Identity>,
     credentials: Option<Arc<dyn Credentials>>,
+    relay: Option<Arc<Relay>>,
 }
 
 /// What a listener is for.
@@ -165,6 +171,13 @@ impl Host {
         if submits && credentials.is_none() {
             return Err(StartError::Submission("no users"));
         }
+        let relay = settings
+            .relay
+            .clone()
+            .map(Relay::open)
+            .transpose()
+            .map_err(StartError::Relay)?
+            .map(Arc::new);
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -173,6 +186,7 @@ impl Host {
             sequence: AtomicU64::new(0),
             identity,
             credentials,
+            relay,
         });
         let settings = &shared.settings;
         let kinds = [
@@ -226,6 +240,7 @@ impl Host {
     /// Accept and serve until stopped, then wait for the open connections to end.
     pub fn run(self) {
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
+        let sender = self.start_sender();
         while !self.shared.stop.load(Ordering::SeqCst) {
             let mut idle = true;
             for (listener, role) in &self.listeners {
@@ -248,6 +263,27 @@ impl Host {
             // A panicked connection has already been reported by the panic hook.
             let _ = t.join();
         }
+        if let Some(sender) = sender {
+            let _ = sender.join();
+        }
+    }
+
+    /// The thread that works through the queue, when mail is sent on.
+    fn start_sender(&self) -> Option<JoinHandle<()>> {
+        let relay = Arc::clone(self.shared.relay.as_ref()?);
+        let settings = &self.shared.settings;
+        let site = Site {
+            hostname: settings.hostname.clone(),
+            postmaster: settings.policy.postmaster().to_string(),
+            delivery: Arc::clone(&self.shared.delivery),
+            stop: Arc::clone(&self.shared.stop),
+        };
+        thread::Builder::new()
+            .name("smtp-relay".into())
+            .spawn(move || relay.run(&site))
+            // Mail is still queued, and is sent after a restart.
+            .map_err(|e| eprintln!("cannot start the sending thread: {e}"))
+            .ok()
     }
 
     fn start(&self, mut stream: TcpStream, peer: IpAddr, role: Role) -> Option<JoinHandle<()>> {
@@ -313,6 +349,8 @@ struct Connection<'a> {
     user: Option<Account>,
     /// The mailboxes of the transaction under way.
     accounts: Vec<Account>,
+    /// Its recipients elsewhere, which are sent on.
+    remote: Vec<String>,
 }
 
 /// One connection, from greeting to close.
@@ -333,6 +371,7 @@ fn serve(
         role,
         user: None,
         accounts: Vec::new(),
+        remote: Vec::new(),
     };
     let mut buffer = vec![0u8; 16 * 1024];
     // When the current wait began: the last reply for a command, the last octets for data.
@@ -541,6 +580,7 @@ impl Connection<'_> {
         match event {
             Event::Mail(mail) => {
                 self.accounts.clear();
+                self.remote.clear();
                 if self.may_send_as(mail.from.as_ref()) {
                     // A decision is pending, so accepting cannot fail.
                     let _ = server.accept();
@@ -552,6 +592,7 @@ impl Connection<'_> {
             Event::Message(message) => {
                 let verdict = self.take_message(server, &message, cipher);
                 self.accounts.clear();
+                self.remote.clear();
                 match verdict {
                     Ok(()) => {
                         let _ = server.accept();
@@ -593,6 +634,17 @@ impl Connection<'_> {
                 self.accounts.push(account);
             }
             let _ = server.accept();
+        } else if let Some(remote) = self.elsewhere(to) {
+            if !self.remote.contains(&remote) {
+                self.remote.push(remote);
+            }
+            let _ = server.accept();
+        } else if self.role.submission
+            && to
+                .mailbox()
+                .is_some_and(|m| self.shared.settings.policy.serves(m.domain().as_str()))
+        {
+            reject(server, 550, "5.1.1 No such mailbox here");
         } else if self.role.submission {
             reject(
                 server,
@@ -602,6 +654,18 @@ impl Connection<'_> {
         } else {
             reject(server, 550, "5.1.1 No such mailbox here, and no relaying");
         }
+    }
+
+    /// The address to send to, when `to` is in another domain and this peer may have mail sent there: an
+    /// authenticated submitter, on a server with a smarthost. An address literal is not sent on.
+    fn elsewhere(&self, to: &Recipient) -> Option<String> {
+        if !self.role.submission || self.user.is_none() || self.shared.relay.is_none() {
+            return None;
+        }
+        let mailbox = to.mailbox()?;
+        let domain = mailbox.domain();
+        (!domain.is_literal() && !self.shared.settings.policy.serves(domain.as_str()))
+            .then(|| mailbox.to_string())
     }
 
     /// Check one `PLAIN` response. A name that failed is not logged: it may be a password typed in the wrong box.
@@ -656,7 +720,7 @@ impl Connection<'_> {
         {
             return Err((451, "4.7.0 Too much mail from you, try later"));
         }
-        if accounts.is_empty() {
+        if accounts.is_empty() && self.remote.is_empty() {
             return Err((451, "4.3.0 Local error"));
         }
         let now = SystemTime::now();
@@ -668,7 +732,7 @@ impl Connection<'_> {
             _ => None,
         };
         let helo = server.helo().map_or_else(String::new, ToString::to_string);
-        let trace = trace_fields(&TraceInfo {
+        let info = TraceInfo {
             helo: &helo,
             peer,
             hostname: shared.settings.hostname.as_str(),
@@ -680,30 +744,69 @@ impl Connection<'_> {
             return_path: return_path.as_deref(),
             recipient: recipient.as_deref(),
             now,
-        });
+        };
+        let trace = trace_fields(&info);
         let added = self
             .role
             .submission
             .then(|| missing_message_id(&message.content, &id, shared.settings.hostname.as_str()))
             .flatten()
             .unwrap_or_default();
-        match shared
-            .delivery
-            .deliver(accounts, &[&trace, added.as_bytes(), &message.content], now)
-        {
-            Ok(_) => {
-                eprintln!(
-                    "stored {id} from {peer}: {} octets, {} mailbox(es)",
-                    message.content.len(),
-                    accounts.len()
-                );
-                Ok(())
-            }
-            Err(e) => {
-                eprintln!("could not store {id} from {peer}: {e}");
-                Err((451, "4.3.0 Message not stored, try later"))
+        let failed = |e: &dyn std::fmt::Display| {
+            eprintln!("could not store {id} from {peer}: {e}");
+            (451, "4.3.0 Message not stored, try later")
+        };
+        // The queued copy is written first and committed last, so that a failure leaves nothing to be sent.
+        let queued = self
+            .stage(&id, &info, added.as_bytes(), &message.content)
+            .map_err(|e| failed(&e))?;
+        if !accounts.is_empty() {
+            shared
+                .delivery
+                .deliver(accounts, &[&trace, added.as_bytes(), &message.content], now)
+                .map_err(|e| failed(&e))?;
+        }
+        if let Some((staged, envelope)) = queued {
+            staged.commit(&envelope).map_err(|e| failed(&e))?;
+            if let Some(relay) = &shared.relay {
+                relay.wake();
             }
         }
+        eprintln!(
+            "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on",
+            message.content.len(),
+            accounts.len(),
+            self.remote.len()
+        );
+        Ok(())
+    }
+
+    /// Write the copy of a message that is to be sent on, if it has recipients elsewhere.
+    fn stage(
+        &self,
+        id: &str,
+        info: &TraceInfo,
+        added: &[u8],
+        content: &[u8],
+    ) -> io::Result<Option<(Staged, Envelope)>> {
+        if self.remote.is_empty() {
+            return Ok(None);
+        }
+        let (Some(relay), Some(user)) = (&self.shared.relay, &self.user) else {
+            return Err(io::Error::other("nowhere to send it"));
+        };
+        let staged = relay
+            .queue()
+            .stage(id, &[&received_field(info), added, content])?;
+        let envelope = Envelope {
+            from: info.return_path.map(str::to_owned),
+            owner: user.to_string(),
+            queued: info.now,
+            attempts: 0,
+            next: info.now,
+            recipients: self.remote.clone(),
+        };
+        Ok(Some((staged, envelope)))
     }
 }
 

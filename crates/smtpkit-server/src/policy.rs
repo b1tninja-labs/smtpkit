@@ -6,11 +6,12 @@
 //! rely on that. These are this host's own mailboxes, and [`Account`] keeps them in lower case, so a recipient
 //! matches whatever its ASCII case. `postmaster` has to (section 4.5.1). The envelope keeps what the client wrote.
 //!
-//! **Relaying.** There is none: a recipient resolves to a configured local account or to nothing.
+//! **Relaying.** A recipient resolves to a configured local account or to nothing. Where a smarthost is configured
+//! ([`RelaySettings`]), an authenticated submitter may also name mailboxes in other domains; nobody else may.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -34,6 +35,9 @@ const MAX_TRACKED_PEERS: u64 = 1_000_000;
 /// Thirty days: long enough for any window, short enough to add to a clock reading.
 const MAX_SECONDS: u64 = 30 * 86_400;
 const MAX_STORE_PATH: usize = 4096;
+/// RFC 5321 section 4.5.4.1: a retry interval of at least 30 minutes, and give up after 4 to 5 days or more.
+const DEFAULT_RETRY: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_EXPIRE: Duration = Duration::from_secs(5 * 86_400);
 
 /// Everything the server is configured with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,29 @@ pub struct Settings {
     pub policy: Policy,
     /// Connection and rate limits.
     pub limits: LimitsConfig,
+    /// Where submitted mail for other domains goes; without it, nothing is sent on.
+    pub relay: Option<RelaySettings>,
+}
+
+/// The one server that submitted mail for other domains is sent through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaySettings {
+    /// Its domain name or IP address, which its certificate must name.
+    pub host: String,
+    /// Its port: 587, or 465 with `implicit_tls`, unless another is given.
+    pub port: u16,
+    /// TLS from the first octet instead of `STARTTLS`.
+    pub implicit_tls: bool,
+    /// The PEM certificates trusted to have issued its certificate.
+    pub ca: PathBuf,
+    /// A file holding the user name and the password, a line each.
+    pub credentials: Option<PathBuf>,
+    /// The directory of the queue.
+    pub queue: PathBuf,
+    /// The first wait before trying again; later waits are longer.
+    pub retry: Duration,
+    /// How long a message is tried before it is given up on.
+    pub expire: Duration,
 }
 
 /// The local addresses, and the account each delivers to.
@@ -74,6 +101,18 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Whether `domain` is one of this host's own.
+    #[must_use]
+    pub fn serves(&self, domain: &str) -> bool {
+        self.domains.contains(&domain.to_ascii_lowercase())
+    }
+
+    /// The account that takes the postmaster's mail.
+    #[must_use]
+    pub fn postmaster(&self) -> &Account {
+        &self.postmaster
+    }
+
     /// Whether `account` is a configured mailbox.
     #[must_use]
     pub fn is_mailbox(&self, account: &Account) -> bool {
@@ -165,6 +204,73 @@ struct Draft {
     mailboxes: Vec<(usize, Account)>,
     aliases: Vec<(usize, Account, Account)>,
     postmaster: Option<(usize, Account)>,
+    relay: RelayDraft,
+}
+
+/// The `relay-` keys and `queue`, as given.
+#[derive(Default)]
+struct RelayDraft {
+    host: Option<String>,
+    port: Option<u16>,
+    implicit_tls: Option<bool>,
+    ca: Option<PathBuf>,
+    credentials: Option<PathBuf>,
+    queue: Option<PathBuf>,
+    retry: Option<Duration>,
+    expire: Option<Duration>,
+}
+
+impl RelayDraft {
+    fn line(&mut self, key: &str, value: &str) -> Result<(), Problem> {
+        match key {
+            "relay-host" => {
+                if value.parse::<IpAddr>().is_err() {
+                    domain_name(value)?;
+                }
+                self.host = Some(value.to_owned());
+            }
+            "relay-port" => self.port = Some(integer(value, 1, u16::MAX.into())?),
+            "relay-tls" => {
+                self.implicit_tls = Some(match value {
+                    "starttls" => false,
+                    "implicit" => true,
+                    _ => return Err(Problem::BadValue),
+                });
+            }
+            "relay-ca" => self.ca = Some(path(value)?),
+            "relay-credentials" => self.credentials = Some(path(value)?),
+            "queue" => self.queue = Some(path(value)?),
+            "relay-retry" => self.retry = Some(seconds(value, 1)?),
+            "relay-expire" => self.expire = Some(seconds(value, 1)?),
+            _ => return Err(Problem::UnknownKey),
+        }
+        Ok(())
+    }
+
+    /// `None` when no `relay-` key or `queue` was given.
+    fn finish(self) -> Result<Option<RelaySettings>, &'static str> {
+        let unused = self.port.is_none()
+            && self.implicit_tls.is_none()
+            && self.ca.is_none()
+            && self.credentials.is_none()
+            && self.queue.is_none()
+            && self.retry.is_none()
+            && self.expire.is_none();
+        let Some(host) = self.host else {
+            return if unused { Ok(None) } else { Err("relay-host") };
+        };
+        let implicit_tls = self.implicit_tls.unwrap_or(false);
+        Ok(Some(RelaySettings {
+            host,
+            port: self.port.unwrap_or(if implicit_tls { 465 } else { 587 }),
+            implicit_tls,
+            ca: self.ca.ok_or("relay-ca")?,
+            credentials: self.credentials,
+            queue: self.queue.ok_or("queue")?,
+            retry: self.retry.unwrap_or(DEFAULT_RETRY),
+            expire: self.expire.unwrap_or(DEFAULT_EXPIRE),
+        }))
+    }
 }
 
 impl Draft {
@@ -225,6 +331,8 @@ impl Draft {
             "auth-failures-per-window" => {
                 limits.auth_failures_per_window = integer(value, 1, u32::MAX.into())?;
             }
+            "queue" => self.relay.line(key, value)?,
+            _ if key.starts_with("relay-") => self.relay.line(key, value)?,
             "max-tracked-peers" => limits.max_tracked_peers = integer(value, 1, MAX_TRACKED_PEERS)?,
             "window" => limits.window = seconds(value, 1)?,
             "command-timeout" => limits.command_timeout = seconds(value, 1)?,
@@ -270,6 +378,11 @@ impl Draft {
         let submits = !self.listen_submission.is_empty() || !self.listen_submissions.is_empty();
         if submits && self.users.is_none() {
             return Err(missing("users"));
+        }
+        let relay = self.relay.finish().map_err(missing)?;
+        // Only a submitter may have mail sent on.
+        if relay.is_some() && !submits {
+            return Err(missing("listen-submission"));
         }
         if self.domains.is_empty() {
             return Err(missing("domain"));
@@ -318,6 +431,7 @@ impl Draft {
                 postmaster,
             },
             limits: self.limits,
+            relay,
         })
     }
 }
