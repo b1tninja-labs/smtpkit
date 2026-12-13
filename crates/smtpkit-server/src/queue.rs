@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smtpkit::{EnvelopeId, MailDsn, Notify, OriginalRecipient, RcptDsn, Return};
 
+use crate::durable::{self, sync_dir};
+
 /// Most messages waiting at once. One more is refused with a temporary failure.
 pub const MAX_QUEUED: usize = 10_000;
 /// Largest envelope file read.
@@ -197,6 +199,10 @@ impl Queue {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.recursive(true).create(&directory)?;
+        // Make the directory's own name last. The parent may be one this process cannot flush.
+        if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = sync_dir(parent);
+        }
         Ok(Self { directory })
     }
 
@@ -266,8 +272,7 @@ impl Queue {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, self.path(id, "env"))?;
-        sync_directory(&self.directory)
+        durable::rename(&temporary, &self.path(id, "env")).1
     }
 
     /// The committed entries, oldest name first.
@@ -317,7 +322,7 @@ impl Queue {
     /// The file system's.
     pub fn remove(&self, id: &str) -> io::Result<()> {
         fs::remove_file(self.path(id, "env"))?;
-        sync_directory(&self.directory)?;
+        sync_dir(&self.directory)?;
         fs::remove_file(self.path(id, "msg"))
     }
 }
@@ -327,16 +332,4 @@ fn new_file(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.write(true).create_new(true).open(path)
-}
-
-/// Make a rename or removal durable, where the standard library can (see `docs/store.md`).
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps, reason = "the Unix one can fail")]
-fn sync_directory(_: &Path) -> io::Result<()> {
-    Ok(())
 }

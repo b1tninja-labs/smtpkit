@@ -1,10 +1,6 @@
 //! Obligations not yet built; `ROADMAP.md` names each.
 
-#[test]
-#[ignore = "smtp.host.delivery.windows"]
-fn delivery_windows() {
-    unimplemented!();
-}
+// smtp.host.delivery.windows: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.host.received.utf8"]

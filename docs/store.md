@@ -76,7 +76,14 @@ What "flushed" means depends on the system:
 | System | File content | The rename and new directories |
 |---|---|---|
 | Unix | `fsync` of the file | `fsync` of each directory; a file system that answers that it cannot (`EINVAL`, unsupported) is taken as it is |
-| Windows | the file's buffers are flushed | **not flushed**: the standard library has no call for it. A power loss just after a delivery was acknowledged can lose the message |
+| Windows | the file's buffers are flushed | each renamed file is flushed again, and each directory is opened for writing and flushed |
+
+On Windows the two steps rest on different ground. Microsoft's "File Caching" page says that file system metadata is
+cached and that to store a change of it "the file must either be flushed or be opened with
+`FILE_FLAG_WRITE_THROUGH`"; hence the second flush of the file. A directory is flushed with `FlushFileBuffers` on a
+handle from `CreateFile` with `FILE_FLAG_BACKUP_SEMANTICS`; that call succeeds on NTFS, but the "Directory Handles"
+page does not list it among those a directory handle takes. The server's account needs write access to the
+directories it flushes: without it, delivery fails with a temporary error rather than going on unflushed.
 
 None of this survives a disk or a file system that reports a flush it has not done. Durability has not been tested by
 cutting power on any system.

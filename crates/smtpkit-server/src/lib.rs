@@ -4,6 +4,7 @@ pub mod account;
 pub mod auth;
 mod checks;
 pub mod driver;
+mod durable;
 pub mod limits;
 pub mod policy;
 pub mod queue;

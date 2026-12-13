@@ -61,7 +61,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.host.tls`: `STARTTLS` and implicit TLS through `tlskit` with a certificate and key the operator supplies. | RFC 3207 §4; RFC 8314 §3.3 | `crates/smtpkit-server/tests/tls.rs::starttls_delivers_and_the_trace_names_the_suite` |
 | [ok] | `smtp.host.recipients`: the binary takes its local domains and mailboxes from configuration, accepts postmaster for each, and relays for nobody unauthenticated. | RFC 5321 §4.5.1 | `crates/smtpkit-server/tests/driver.rs::nothing_is_relayed_and_unknown_mailboxes_are_refused` |
 | [ok] | `smtp.host.delivery`: a storage hook, and a first maildir-like store: 250 only after the message is durable, 451 when storing fails. | RFC 5321 §4.2.5, §6.1 | `crates/smtpkit-server/tests/driver.rs::success_is_said_only_after_the_store_succeeds_and_failure_is_temporary` |
-| [open] | `smtp.host.delivery.windows`: on Windows the rename into `new` and new directories are flushed too, so a power loss after 250 cannot lose the message (D7). | RFC 5321 §6.1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::delivery_windows` |
+| [ok] | `smtp.host.delivery.windows`: on Windows the rename into `new` and new directories are flushed too, before 250 (D7). | RFC 5321 §6.1 | `crates/smtpkit-server/tests/store.rs::delivery_windows` |
 | [ok] | `smtp.host.received`: a `Received` line is prepended with the date, the peer address, the `EHLO` name and the `with` type, and `Return-Path` on final delivery. | RFC 5321 §4.4; RFC 3848 §1; RFC 8314 §4.3 | `crates/smtpkit-server/tests/driver.rs::a_message_reaches_each_mailbox_with_trace_fields` |
 | [ok] | `smtp.host.received.tls`: a message received over TLS is marked `ESMTPS` and names the cipher suite. | RFC 8314 §4.3; RFC 3848 §1 | `crates/smtpkit-server/tests/tls.rs::starttls_delivers_and_the_trace_names_the_suite` |
 | [ok] | `smtp.host.received.auth`: a message submitted after `AUTH` inside TLS is marked `ESMTPSA`. | RFC 3848 §1; RFC 4954 §7 | `crates/smtpkit-server/tests/submission.rs::the_client_authenticates_and_submits` |
@@ -187,9 +187,11 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
   (D10).
 - **D6, the web interface (decided by the owner, 2026-12-12).** A webmail in Python served through `rustgi`, a sibling
   project (`../mxweb`), after the server path. No crate here depends on Python. No administration interface is planned.
-- **D7, durability on Windows.** File contents are flushed; the rename and new directories are not, because the
-  standard library has no call for it and `unsafe` is forbidden. Recommendation: host on Linux, where directories are
-  synced, and keep the limit documented (`docs/store.md`).
+- **D7, durability on Windows (built 2026-12-13, in safe `std`).** A directory is opened with
+  `FILE_FLAG_BACKUP_SEMANTICS` and write access through `OpenOptionsExt` and flushed, and a renamed file is flushed
+  again after the rename. Microsoft documents the second for metadata and does not list `FlushFileBuffers` among the
+  calls a directory handle takes (`docs/store.md`), so Linux remains the better documented host. Nothing was tested
+  by cutting power.
 - **D8, limit defaults.** Per peer and hour: 100 messages, 200 MiB, 2000 commands; 10 connections at once; IPv6 peers
   grouped by /64. None was measured against real traffic. Recommendation: keep until there is traffic to measure.
 - **D9, `command-timeout` below five minutes.** A smaller value is accepted and documented as going against RFC 5321

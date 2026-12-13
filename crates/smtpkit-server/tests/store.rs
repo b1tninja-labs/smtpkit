@@ -307,3 +307,45 @@ fn recipient_count_is_bounded() {
     );
     assert_eq!(names(&temp.0), NONE);
 }
+
+/// A handle on `dir` that lets nobody else open it for writing, which is what flushing it takes.
+#[cfg(windows)]
+fn hold(dir: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .unwrap()
+}
+
+/// A delivery that cannot flush a directory it changed is not reported as done: the flush is asked for, and heeded.
+#[cfg(windows)]
+#[test]
+fn delivery_windows() {
+    let temp = Temp::new();
+    let store = DirStore::open(&temp.0).unwrap();
+    let now = SystemTime::now();
+    let alice = [account("alice")];
+    store.deliver(&alice, &[b"one\r\n"], now).unwrap();
+    let new = mailbox(&temp.0, "alice").join("new");
+
+    // The rename into `new`.
+    let held = hold(&new);
+    store.deliver(&alice, &[b"two\r\n"], now).unwrap_err();
+    assert_eq!(names(&new).len(), 1, "nothing of the failed delivery stays");
+    drop(held);
+
+    // A new directory's name in the one above it.
+    let held = hold(&temp.0);
+    let other = [Account::new("bob", "example.net").unwrap()];
+    store.deliver(&other, &[b"three\r\n"], now).unwrap_err();
+    drop(held);
+
+    store.deliver(&other, &[b"three\r\n"], now).unwrap();
+    store.deliver(&alice, &[b"two\r\n"], now).unwrap();
+    assert_eq!(names(&new).len(), 2);
+}

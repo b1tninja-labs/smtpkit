@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Account;
+use crate::durable::{self, sync_dir};
 
 /// The most accounts one delivery takes.
 pub const MAX_RECIPIENTS: usize = 1000;
@@ -219,9 +220,9 @@ fn stage_one(mailbox: &Mailbox, name: &str, parts: &[&[u8]]) -> io::Result<bool>
 /// Renames every staged file into `new`. On a failure, takes back those already there.
 fn publish(mailboxes: &[Mailbox], name: &str) -> Result<(), StoreError> {
     for (index, mailbox) in mailboxes.iter().enumerate() {
-        let renamed = fs::rename(mailbox.tmp.join(name), mailbox.new.join(name));
-        let placed = if renamed.is_ok() { index + 1 } else { index };
-        if let Err(error) = renamed.and_then(|()| sync_dir(&mailbox.new)) {
+        let (moved, outcome) = durable::rename(&mailbox.tmp.join(name), &mailbox.new.join(name));
+        let placed = index + usize::from(moved);
+        if let Err(error) = outcome {
             let mut left = false;
             for done in &mailboxes[..placed] {
                 match fs::remove_file(done.new.join(name)) {
@@ -273,27 +274,4 @@ fn file_options() -> OpenOptions {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o640);
     options
-}
-
-#[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
-    match std::fs::File::open(path)?.sync_all() {
-        // A file system that cannot flush a directory says so this way; there is nothing more to ask of it.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-/// The standard library offers no way to flush a directory here.
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-fn sync_dir(_path: &Path) -> io::Result<()> {
-    Ok(())
 }
