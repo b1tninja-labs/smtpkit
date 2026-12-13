@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mxkit_message::header::{self, Limits};
 use smtpkit::{Domain, Mailbox};
+use smtpkit_dmarc::{AddressField, check_address_field};
 
 /// A message with this many `Received` fields is taken to be looping (RFC 5321 section 6.3).
 const MAX_HOPS: usize = 100;
@@ -212,6 +213,47 @@ pub fn missing_message_id(content: &[u8], id: &str, hostname: &str) -> Option<St
     let has_one = header.get_all("Message-ID").next().is_some();
     (!has_one && is_atom(id) && Domain::parse(hostname).is_ok())
         .then(|| format!("Message-ID: <{id}@{hostname}>\r\n"))
+}
+
+/// The fields of RFC 5322 sections 3.6.2, 3.6.3, 3.6.6 and 4.5 that hold addresses, and
+/// `Disposition-Notification-To`.
+const ADDRESS_FIELDS: [&str; 13] = [
+    "From",
+    "Sender",
+    "Reply-To",
+    "To",
+    "Cc",
+    "Bcc",
+    "Resent-From",
+    "Resent-Sender",
+    "Resent-Reply-To",
+    "Resent-To",
+    "Resent-Cc",
+    "Resent-Bcc",
+    "Disposition-Notification-To",
+];
+
+/// Why the address fields of a submitted message do not let it be taken (RFC 6409 section 4.2), as the text of a 554
+/// reply. A header section or an address field that cannot be read is refused too: whether its domains are qualified
+/// cannot be told, and this server adds to what it submits.
+#[must_use]
+pub fn unqualified_address(content: &[u8]) -> Option<&'static str> {
+    let Ok((header, _)) = header::parse(content, &Limits::default()) else {
+        return Some("5.6.0 The header section cannot be read");
+    };
+    for field in header.fields() {
+        if !ADDRESS_FIELDS.iter().any(|name| field.is(name)) {
+            continue;
+        }
+        match check_address_field(&field.unfolded()) {
+            AddressField::Qualified => {}
+            AddressField::Unqualified => {
+                return Some("5.6.0 Addresses in the header need fully qualified domains");
+            }
+            AddressField::Unreadable => return Some("5.6.0 An address field cannot be read"),
+        }
+    }
+    None
 }
 
 /// Whether a message has already passed through so many servers that it is looping: 100 or more `Received`

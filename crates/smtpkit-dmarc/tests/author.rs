@@ -225,3 +225,44 @@ fn every_address_is_given_with_its_local_part() {
     assert_eq!(read("undisclosed:;"), Ok(vec![]));
     assert_eq!(read("a@[192.0.2.1]"), Err(AuthorError::DomainLiteral));
 }
+
+#[test]
+fn address_fields_are_bounded_and_nothing_hostile_is_qualified() {
+    use smtpkit_dmarc::{AddressField, MAX_ADDRESS_FIELD, check_address_field};
+    let one = "user@example.org, ";
+    let long = one.repeat(MAX_ADDRESS_FIELD / one.len());
+    assert_eq!(
+        check_address_field(long.as_bytes()),
+        AddressField::Qualified
+    );
+    let too_long = "a".repeat(MAX_ADDRESS_FIELD + 1);
+    assert_eq!(
+        check_address_field(too_long.as_bytes()),
+        AddressField::Unreadable
+    );
+    // The one unqualified address at the end of a long list is seen.
+    let last = format!("{}x@sales", one.repeat(100));
+    assert_eq!(
+        check_address_field(last.as_bytes()),
+        AddressField::Unqualified
+    );
+    for bad in [
+        "(".repeat(30_000).as_str(),
+        "<".repeat(30_000).as_str(),
+        "a:".repeat(20_000).as_str(),
+        "x@",
+        "x@sales.",
+        "x@.org",
+        "\"open",
+        "x@[open",
+        "x@example.org\0",
+    ] {
+        assert_eq!(
+            check_address_field(bad.as_bytes()),
+            AddressField::Unreadable,
+            "{}",
+            &bad[..bad.len().min(20)]
+        );
+    }
+    assert_eq!(check_address_field(b"x@\xff.org"), AddressField::Unreadable);
+}

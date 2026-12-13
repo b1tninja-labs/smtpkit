@@ -69,7 +69,8 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | Section | What it governs |
 |---|---|
 | RFC 4954 §4, §6, §7, §9 (errata 5224 and three editorial) | the exchange, reply codes, `ESMTPSA`, dropping after failures |
-| RFC 6409 §4, §6, §8 | 554 for unqualified domains, 530, sender rights, `Message-ID` |
+| RFC 6409 §4, §6, §8 | 554 for unqualified domains in the envelope and the address fields, 530, sender rights, `Message-ID` |
+| RFC 5322 §3.4, §3.6.2, §3.6.3, §3.6.6, §4.4, §4.5 (verified errata read, none on these) | which fields hold addresses, and their syntax with the obsolete forms |
 | RFC 4616 §2 (one editorial erratum) | the `PLAIN` message and `authzid` |
 | RFC 7677 §4 | the iteration count |
 | RFC 3463 §3.2 | 5.1.2 and 5.1.8 |

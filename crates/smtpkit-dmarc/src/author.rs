@@ -10,6 +10,40 @@ use crate::name;
 /// The longest `From` field body read, unfolded, in octets.
 pub const MAX_FROM: usize = 8192;
 
+/// The longest address field body [`check_address_field`] reads, unfolded, in octets.
+pub const MAX_ADDRESS_FIELD: usize = 64 * 1024;
+
+/// What an address field holds, for a submission server that must not let an unqualified domain out (RFC 6409
+/// section 4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressField {
+    /// Every domain has at least two labels or is a domain literal; also a field that names no address.
+    Qualified,
+    /// Some address has a domain of one label.
+    Unqualified,
+    /// Not an address list, so nothing can be said of its domains: an address without a domain, for one.
+    Unreadable,
+}
+
+/// Look at the domains of an address field: `From`, `To` and the others that hold an address list. `value` is what
+/// follows the colon, unfolded. The routes of the obsolete syntax are ignored, as RFC 5322 section 4.4 asks.
+#[must_use]
+pub fn check_address_field(value: &[u8]) -> AddressField {
+    let Ok(mut parser) = parser(value, MAX_ADDRESS_FIELD) else {
+        return AddressField::Unreadable;
+    };
+    parser.qualification = Some(true);
+    // An empty field, or one of commas alone, names nobody (RFC 5322 sections 3.6.3 and 4.5.3).
+    if parser.tokens.iter().all(|t| *t == Token::Special(',')) {
+        return AddressField::Qualified;
+    }
+    match (parser.address_list(), parser.qualification) {
+        (Ok(()), Some(true)) => AddressField::Qualified,
+        (Ok(()), _) => AddressField::Unqualified,
+        (Err(_), _) => AddressField::Unreadable,
+    }
+}
+
 /// Where the Author Domain comes from.
 #[derive(Clone, Copy, Debug)]
 pub enum Author<'a> {
@@ -258,6 +292,9 @@ struct Parser<'a> {
     at: usize,
     domains: Vec<String>,
     mailboxes: Vec<AuthorMailbox>,
+    /// `Some` when only qualification is asked: whether every domain so far is qualified. Nothing is collected then,
+    /// and domain literals are allowed.
+    qualification: Option<bool>,
 }
 
 impl<'a> Parser<'a> {
@@ -348,7 +385,9 @@ impl<'a> Parser<'a> {
         let mut text = String::new();
         match self.next() {
             Some(Token::Atom(atom)) => text.push_str(atom),
-            Some(Token::Literal) if local.is_some() => return Err(AuthorError::DomainLiteral),
+            Some(Token::Literal) if local.is_some() && self.qualification.is_none() => {
+                return Err(AuthorError::DomainLiteral);
+            }
             Some(Token::Literal) => return Ok(()),
             _ => return Err(AuthorError::Syntax),
         }
@@ -361,6 +400,10 @@ impl<'a> Parser<'a> {
         }
         if let Some(local) = local {
             let domain = name::normalize(&text).ok_or(AuthorError::InvalidDomain)?;
+            if let Some(qualified) = &mut self.qualification {
+                *qualified &= domain.contains('.');
+                return Ok(());
+            }
             if !self.domains.contains(&domain) {
                 self.domains.push(domain.clone());
             }
@@ -430,21 +473,27 @@ fn from_value(value: &[u8]) -> Result<String, AuthorError> {
     }
 }
 
-/// Read a `From` field body as an address list.
-fn parse(value: &[u8]) -> Result<Parsed, AuthorError> {
-    if value.len() > MAX_FROM {
+/// A parser over one field body of at most `max` octets.
+fn parser(value: &[u8], max: usize) -> Result<Parser<'_>, AuthorError> {
+    if value.len() > max {
         return Err(AuthorError::TooLong);
     }
     let text = core::str::from_utf8(value).map_err(|_| AuthorError::Syntax)?;
     if text.contains(['\0', '\r', '\n']) {
         return Err(AuthorError::Syntax);
     }
-    let mut parser = Parser {
+    Ok(Parser {
         tokens: tokens(text)?,
         at: 0,
         domains: Vec::new(),
         mailboxes: Vec::new(),
-    };
+        qualification: None,
+    })
+}
+
+/// Read a `From` field body as an address list.
+fn parse(value: &[u8]) -> Result<Parsed, AuthorError> {
+    let mut parser = parser(value, MAX_FROM)?;
     parser.address_list()?;
     Ok(Parsed {
         domains: parser.domains,

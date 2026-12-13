@@ -53,8 +53,13 @@ own users. Both need `tls-certificate`, `tls-key` and `users`. A submitter:
 - reaches local mailboxes and, when a smarthost is configured (below), mailboxes in other domains.
 
 Only the envelope sender is checked, not the `From` header field. A message without `Message-ID` is given one. The
-`Received` field of a submitted message shows recipients the address the user sent from. Envelope domains need a dot;
-address header fields are not checked (`ROADMAP.md`).
+`Received` field of a submitted message shows recipients the address the user sent from.
+
+Envelope domains need a dot, and so do the domains in the address fields of a submitted message (`From`, `Sender`,
+`Reply-To`, `To`, `Cc`, `Bcc`, their `Resent-` forms and `Disposition-Notification-To`); a domain literal is let
+through. Such a message is answered 554 at the end of the data, as is one whose header section or one of those fields
+cannot be read: an address without a domain, a field over 65536 octets, or octets that are not UTF-8. Mail that arrives
+on `listen` is not held to this.
 
 ```text
 listen-submission 0.0.0.0:587

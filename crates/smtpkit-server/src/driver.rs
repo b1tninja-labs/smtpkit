@@ -19,7 +19,9 @@ use crate::relay::{Relay, Site};
 use crate::signing::Signers;
 use crate::store::Delivery;
 use crate::tls::{Identity, Received, Session, TlsError};
-use crate::trace::{TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields};
+use crate::trace::{
+    TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields, unqualified_address,
+};
 use smtpkit_resolver::StubResolver;
 
 /// How often a blocked read wakes to look at the clock and the stop flag.
@@ -743,6 +745,11 @@ impl Connection<'_> {
         }
         if accounts.is_empty() && self.remote.is_empty() {
             return Err((451, "4.3.0 Local error"));
+        }
+        if self.role.submission {
+            if let Some(why) = unqualified_address(&message.content) {
+                return Err((554, why));
+            }
         }
         let now = SystemTime::now();
         let id = shared.next_id(now);

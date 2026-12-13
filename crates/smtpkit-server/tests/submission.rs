@@ -494,7 +494,6 @@ fn a_from_that_is_not_the_submitters_own_is_not_signed() {
         "From: bob@example.org\r\n",
         "From: alice@example.org, bob@example.org\r\n",
         "From: alice@example.org\r\nFrom: bob@example.org\r\n",
-        "From: <alice@example.org> <bob@example.org>\r\n",
         // No key for that domain.
         "From: alice@elsewhere.test\r\n",
         "Subject: no author\r\n",
@@ -572,4 +571,51 @@ fn dkim_settings() {
         Settings::parse(&incoming_only).unwrap_err().problem,
         Problem::Missing("listen-submission")
     );
+}
+
+/// Submit, as alice and to bob, on an authenticated connection, and give the answer to the message.
+fn answer_to(peer: &mut Secured, header: &str) -> String {
+    peer.say("MAIL FROM:<alice@example.org>\r\n", "250");
+    peer.say("RCPT TO:<bob@example.org>\r\n", "250");
+    peer.say("DATA\r\n", "354");
+    peer.send(format!("{header}\r\nbody\r\n.\r\n").as_bytes());
+    peer.reply()
+}
+
+#[test]
+fn header_addresses_need_qualified_domains() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut peer = submissions(&server);
+    peer.say(&auth_line("alice", "alice test password"), "235");
+    for header in [
+        "To: bob@sales\r\n",
+        "To: bob\r\n",
+        "From: <alice@localhost>\r\n",
+        "Cc: a@example.org,\r\n b@squeaky\r\n",
+        "Reply-To: team: a@example.org, b@sales;\r\n",
+        "Sender: alice @ mail\r\n",
+        "Resent-To: bob@sales\r\n",
+        "Disposition-Notification-To: <alice@host>\r\n",
+        // A second field, and the white space before the colon of the obsolete syntax.
+        "To: bob@example.org\r\nTo : bob@sales\r\n",
+        "Bcc: \"bob@example.org\" <bob@sales>\r\n",
+        "To: not an address list @@\r\n",
+        "From: <alice@example.org> <bob@example.org>\r\n",
+        "no colon here\r\n",
+    ] {
+        let reply = answer_to(&mut peer, header);
+        assert!(reply.starts_with("554 5.6.0 "), "{header:?} gave {reply}");
+    }
+    assert_eq!(scratch.delivered("bob").len(), 0);
+
+    // What names no domain of one label is taken.
+    for header in [
+        "From: Alice <alice@example.org>\r\nTo: bob@[192.0.2.1], <@a,@b:bob@example.org>\r\n",
+        "To: undisclosed-recipients:;\r\nBcc:\r\nSubject: to@sales is not a field of addresses\r\n",
+    ] {
+        let reply = answer_to(&mut peer, header);
+        assert!(reply.starts_with("250"), "{header:?} gave {reply}");
+    }
+    assert_eq!(scratch.delivered("bob").len(), 2);
 }

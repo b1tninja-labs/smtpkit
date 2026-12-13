@@ -22,11 +22,7 @@
 
 // smtp.host.submission: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.submission.headers"]
-fn submission_header_domains() {
-    unimplemented!();
-}
+// smtp.host.submission.headers: built, see ROADMAP.md.
 
 // smtp.host.submission.relay: built, see ROADMAP.md.
 

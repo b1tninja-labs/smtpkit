@@ -25,7 +25,10 @@ use alloc::vec::Vec;
 
 use smtpkit_lookup::{Lookup, LookupError};
 
-pub use author::{Author, AuthorError, AuthorMailbox, MAX_FROM, author_domain, author_mailboxes};
+pub use author::{
+    AddressField, Author, AuthorError, AuthorMailbox, MAX_ADDRESS_FIELD, MAX_FROM, author_domain,
+    author_mailboxes, check_address_field,
+};
 pub use record::{Alignment, MAX_RECORD, Policy, Psd, Record};
 
 /// The most identifiers for which an Organizational Domain is looked up in one evaluation.
