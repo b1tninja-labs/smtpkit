@@ -15,6 +15,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | M3 | the sending client, one transaction | built except pipelining |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | open |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
+| M6 | SPF, DKIM, DMARC, ARC, MTA-STS, DANE and the reports around them | open |
 
 ## M1 receiving server
 
@@ -108,6 +109,36 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | `smtp.web.store-contract`: the layout of the delivery store is a written contract that `../mxweb` reads without linking to these crates. | PLAN.md, Web interface | `crates/smtpkit-server/tests/store.rs::a_reader_following_the_document_finds_the_message` |
+
+## M6 sender authentication and reporting
+
+Asked for by the owner on 2026-12-12. None is built. Status of each RFC was read with `rfc_info` that day; a section
+number is where to start reading, and the text and errata are to be read before a row is built. These checks need a
+DNS resolver (`dnskit`) and signatures, so they go in a crate of their own (D5), fed by what the server hands over;
+the rows move there with their stubs. `cryptokit` has no Ed25519 yet, which `mail.dkim.verify` needs. Order:
+results, SPF, DKIM verify, DMARC, then signing before any mail is sent to other domains, then ARC and reports.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `mail.results`: the outcome of each check is written as `Authentication-Results`, and incoming fields that claim this host's name are removed first. | RFC 8601 §2, §4, §5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_results` |
+| [open] | `mail.iprev`: the peer address is checked against its reverse and forward names. | RFC 8601 §3 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_iprev` |
+| [open] | `mail.spf`: SPF is evaluated for the `HELO` and `MAIL FROM` identities, within its lookup limits, and recorded. | RFC 7208 §4, §5, §8, §9 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_spf` |
+| [open] | `mail.dkim.verify`: DKIM signatures are verified, `rsa-sha1` and short RSA keys refused, `ed25519-sha256` included. | RFC 6376 §6; RFC 8301; RFC 8463 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dkim_verify` |
+| [open] | `mail.dkim.sign`: submitted and relayed mail is signed with the sending domain's key. | RFC 6376 §5; RFC 8301; RFC 8463 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dkim_sign` |
+| [open] | `mail.dmarc`: the policy of the author domain is found by the DNS tree walk, identifier alignment applied to SPF and DKIM, and the published handling honoured or recorded. | RFC 9989 §4.4, §4.10, §5.3, §5.4 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc` |
+| [open] | `mail.dmarc.aggregate`: aggregate reports are produced and sent to the addresses a domain publishes. | RFC 9990 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_aggregate` |
+| [open] | `mail.dmarc.failure`: failure reports are produced, if the owner wants them at all: they carry message data. | RFC 9991; RFC 9989 §10.2 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_failure` |
+| [open] | `mail.arc.verify`: an ARC chain on a received message is validated and recorded. | RFC 8617 §5 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_arc_verify` |
+| [open] | `mail.arc.seal`: a message this host passes on is sealed with its assessment. | RFC 8617 §5 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_arc_seal` |
+| [open] | `mail.eai`: SPF, DKIM and DMARC use the right form of internationalized domain names. | RFC 8616 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_eai` |
+| [open] | `mail.mtasts`: a recipient domain's MTA-STS policy is honoured when sending. | RFC 8461 (text read only in §1) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_mtasts` |
+| [open] | `mail.dane`: DANE TLSA records are honoured when sending, from validated DNSSEC answers only. | RFC 7672 (text read only in §1) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dane` |
+| [open] | `mail.tlsrpt`: TLS failures when sending are reported to domains that ask. | RFC 8460 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_tlsrpt` |
+| [open] | `mail.feedback`: abuse feedback reports about this host's mail are read. | RFC 5965 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_feedback` |
+| [open] | `mail.unsubscribe`: bulk mail carries one-click `List-Unsubscribe`, signed with DKIM. | RFC 8058 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_unsubscribe` |
+
+Not rows, because no RFC defines them here: DKIM2 (no draft of it is stored in `primarysource`; the datatracker was not
+checked), BIMI and sender rewriting for forwarded mail (SRS).
 
 ## Open owner decisions
 

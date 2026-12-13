@@ -77,3 +77,99 @@ fn ext_lmtp() {
 }
 
 // smtp.web.store-contract: built, see ROADMAP.md.
+
+#[test]
+#[ignore = "mail.results"]
+fn mail_results() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.iprev"]
+fn mail_iprev() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.spf"]
+fn mail_spf() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.dkim.verify"]
+fn mail_dkim_verify() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.dkim.sign"]
+fn mail_dkim_sign() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.dmarc"]
+fn mail_dmarc() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.dmarc.aggregate"]
+fn mail_dmarc_aggregate() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.dmarc.failure"]
+fn mail_dmarc_failure() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.arc.verify"]
+fn mail_arc_verify() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.arc.seal"]
+fn mail_arc_seal() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.eai"]
+fn mail_eai() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.mtasts"]
+fn mail_mtasts() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.dane"]
+fn mail_dane() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.tlsrpt"]
+fn mail_tlsrpt() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.feedback"]
+fn mail_feedback() {
+    unimplemented!();
+}
+
+#[test]
+#[ignore = "mail.unsubscribe"]
+fn mail_unsubscribe() {
+    unimplemented!();
+}
