@@ -44,6 +44,12 @@ pub struct Settings {
     pub listen: Vec<SocketAddr>,
     /// Addresses that speak TLS from the first octet (RFC 8314 section 3.3).
     pub listen_tls: Vec<SocketAddr>,
+    /// Submission addresses that offer `STARTTLS` (port 587, RFC 6409).
+    pub listen_submission: Vec<SocketAddr>,
+    /// Submission addresses that speak TLS from the first octet (port 465, RFC 8314 section 3.3).
+    pub listen_submissions: Vec<SocketAddr>,
+    /// The users file of the accounts that may submit ([`crate::auth::Users`]).
+    pub users: Option<PathBuf>,
     /// The PEM certificate chain and private key; without them no TLS is offered.
     pub tls: Option<(PathBuf, PathBuf)>,
     /// The directory of the delivery store.
@@ -68,6 +74,12 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Whether `account` is a configured mailbox.
+    #[must_use]
+    pub fn is_mailbox(&self, account: &Account) -> bool {
+        self.routes.get(account) == Some(account)
+    }
+
     /// The account that mail for `to` is delivered to; `None` means the recipient is refused.
     ///
     /// Quoting is removed first (RFC 5321 section 4.1.2: all quoted forms are equivalent). A domain that is not
@@ -141,6 +153,9 @@ struct Draft {
     hostname: Option<Domain>,
     listen: Vec<SocketAddr>,
     listen_tls: Vec<SocketAddr>,
+    listen_submission: Vec<SocketAddr>,
+    listen_submissions: Vec<SocketAddr>,
+    users: Option<PathBuf>,
     certificate: Option<PathBuf>,
     key: Option<PathBuf>,
     store: Option<PathBuf>,
@@ -173,26 +188,10 @@ impl Draft {
                 };
                 self.aliases.push((number, account(from)?, account(to)?));
             }
-            "listen" => {
-                let address = value.parse().map_err(|_| Problem::BadValue)?;
-                if self.listen.contains(&address) {
-                    return Err(Problem::Repeated);
-                }
-                if self.listen.len() >= MAX_LISTEN {
-                    return Err(Problem::BadValue);
-                }
-                self.listen.push(address);
-            }
-            "listen-tls" => {
-                let address = value.parse().map_err(|_| Problem::BadValue)?;
-                if self.listen_tls.contains(&address) {
-                    return Err(Problem::Repeated);
-                }
-                if self.listen_tls.len() >= MAX_LISTEN {
-                    return Err(Problem::BadValue);
-                }
-                self.listen_tls.push(address);
-            }
+            "listen" => address(&mut self.listen, value)?,
+            "listen-tls" => address(&mut self.listen_tls, value)?,
+            "listen-submission" => address(&mut self.listen_submission, value)?,
+            "listen-submissions" => address(&mut self.listen_submissions, value)?,
             _ => self.single(number, key, value)?,
         }
         Ok(())
@@ -208,6 +207,7 @@ impl Draft {
             }
             "tls-certificate" => self.certificate = Some(path(value)?),
             "tls-key" => self.key = Some(path(value)?),
+            "users" => self.users = Some(path(value)?),
             "postmaster" => self.postmaster = Some((number, account(value)?)),
             "max-message-size" => {
                 let size = integer(value, MIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE)?;
@@ -221,6 +221,9 @@ impl Draft {
             "octets-per-window" => limits.octets_per_window = integer(value, 1, u64::MAX)?,
             "commands-per-window" => {
                 limits.commands_per_window = integer(value, 1, u32::MAX.into())?;
+            }
+            "auth-failures-per-window" => {
+                limits.auth_failures_per_window = integer(value, 1, u32::MAX.into())?;
             }
             "max-tracked-peers" => limits.max_tracked_peers = integer(value, 1, MAX_TRACKED_PEERS)?,
             "window" => limits.window = seconds(value, 1)?,
@@ -254,10 +257,20 @@ impl Draft {
         let store = self.store.ok_or_else(|| missing("store"))?;
         let tls = match (self.certificate, self.key) {
             (Some(certificate), Some(key)) => Some((certificate, key)),
-            (None, None) if self.listen_tls.is_empty() => None,
+            (None, None)
+                if self.listen_tls.is_empty()
+                    && self.listen_submission.is_empty()
+                    && self.listen_submissions.is_empty() =>
+            {
+                None
+            }
             (None, _) => return Err(missing("tls-certificate")),
             (_, None) => return Err(missing("tls-key")),
         };
+        let submits = !self.listen_submission.is_empty() || !self.listen_submissions.is_empty();
+        if submits && self.users.is_none() {
+            return Err(missing("users"));
+        }
         if self.domains.is_empty() {
             return Err(missing("domain"));
         }
@@ -293,6 +306,9 @@ impl Draft {
             hostname,
             listen: self.listen,
             listen_tls: self.listen_tls,
+            listen_submission: self.listen_submission,
+            listen_submissions: self.listen_submissions,
+            users: self.users,
             tls,
             store,
             max_message_size: self.max_message_size.unwrap_or(DEFAULT_MESSAGE_SIZE),
@@ -304,6 +320,19 @@ impl Draft {
             limits: self.limits,
         })
     }
+}
+
+/// One more listen address.
+fn address(list: &mut Vec<SocketAddr>, value: &str) -> Result<(), Problem> {
+    let address = value.parse().map_err(|_| Problem::BadValue)?;
+    if list.contains(&address) {
+        return Err(Problem::Repeated);
+    }
+    if list.len() >= MAX_LISTEN {
+        return Err(Problem::BadValue);
+    }
+    list.push(address);
+    Ok(())
 }
 
 /// The rest of a line as a path.

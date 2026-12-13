@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use smtpkit::{Config, ConfigError, Event, Message, Reply, Server};
+use smtpkit::{Config, ConfigError, Event, Mailbox, Message, Recipient, Reply, Secret, Server};
 
 use crate::Account;
+use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
 use crate::store::Delivery;
 use crate::tls::{Identity, Received, Session, TlsError};
-use crate::trace::{TraceInfo, too_many_hops, trace_fields};
+use crate::trace::{TraceInfo, missing_message_id, too_many_hops, trace_fields};
 
 /// How often a blocked read wakes to look at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(100);
@@ -34,6 +35,10 @@ pub enum StartError {
     NoListener,
     /// The certificate or key could not be used.
     Tls(TlsError),
+    /// A submission listener has no TLS or nobody to check passwords with.
+    Submission(&'static str),
+    /// The users file could not be used. The text names no password material.
+    Users(String),
 }
 
 impl std::fmt::Display for StartError {
@@ -43,6 +48,8 @@ impl std::fmt::Display for StartError {
             Self::Config(e) => write!(f, "bad settings: {e}"),
             Self::NoListener => f.write_str("no listen address"),
             Self::Tls(e) => write!(f, "cannot use TLS: {e}"),
+            Self::Submission(what) => write!(f, "cannot take submissions: {what}"),
+            Self::Users(what) => f.write_str(what),
         }
     }
 }
@@ -72,14 +79,29 @@ struct Shared {
     stop: Arc<AtomicBool>,
     sequence: AtomicU64,
     identity: Option<Identity>,
+    credentials: Option<Arc<dyn Credentials>>,
+}
+
+/// What a listener is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Role {
+    /// Takes mail from this host's own users, who must authenticate (RFC 6409).
+    pub submission: bool,
+    /// Speaks TLS from the first octet (RFC 8314 section 3.3).
+    pub implicit_tls: bool,
 }
 
 impl Shared {
-    fn config(&self, implicit_tls: bool) -> Config {
-        let mut config = Config::new(self.settings.hostname.clone());
+    fn config(&self, role: Role) -> Config {
+        let hostname = self.settings.hostname.clone();
+        let mut config = if role.submission {
+            Config::submission(hostname, &["PLAIN"])
+        } else {
+            Config::new(hostname)
+        };
         config.max_message_size = self.settings.max_message_size;
-        config.implicit_tls = implicit_tls;
-        config.starttls = self.identity.is_some() && !implicit_tls;
+        config.implicit_tls = role.implicit_tls;
+        config.starttls = self.identity.is_some() && !role.implicit_tls;
         config
     }
 
@@ -87,25 +109,42 @@ impl Shared {
     fn next_id(&self, now: SystemTime) -> String {
         let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let n = self.sequence.fetch_add(1, Ordering::Relaxed);
-        format!("{seconds:x}.{:x}.{n:x}", std::process::id())
+        // Hyphens, not dots: the trace field takes an atom (RFC 5322 section 3.2.3).
+        format!("{seconds:x}-{:x}-{n:x}", std::process::id())
     }
 }
 
 /// A bound server that has not yet started to accept.
 pub struct Host {
     shared: Arc<Shared>,
-    /// Each with whether it speaks TLS from the start.
-    listeners: Vec<(TcpListener, bool)>,
+    listeners: Vec<(TcpListener, Role)>,
     limiter: Arc<Limiter>,
 }
 
 impl Host {
-    /// Bind every listen address.
+    /// Bind every listen address. The passwords of submitters are those of the `users` file.
     ///
     /// # Errors
     ///
     /// [`StartError`].
     pub fn bind(settings: Settings, delivery: Arc<dyn Delivery>) -> Result<Self, StartError> {
+        let credentials = match &settings.users {
+            Some(path) => Some(load_users(path, &settings)?),
+            None => None,
+        };
+        Self::bind_with(settings, delivery, credentials)
+    }
+
+    /// As [`bind`](Self::bind), asking `credentials` about passwords; the `users` setting is not read.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`].
+    pub fn bind_with(
+        settings: Settings,
+        delivery: Arc<dyn Delivery>,
+        credentials: Option<Arc<dyn Credentials>>,
+    ) -> Result<Self, StartError> {
         if settings.listen.is_empty() {
             return Err(StartError::NoListener);
         }
@@ -118,6 +157,14 @@ impl Host {
         if identity.as_ref().is_some_and(Identity::is_rsa) {
             eprintln!("warning: RSA signing here has no blinding; prefer an ECDSA certificate");
         }
+        let submits =
+            !settings.listen_submission.is_empty() || !settings.listen_submissions.is_empty();
+        if submits && identity.is_none() {
+            return Err(StartError::Submission("no TLS certificate"));
+        }
+        if submits && credentials.is_none() {
+            return Err(StartError::Submission("no users"));
+        }
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -125,16 +172,28 @@ impl Host {
             stop: Arc::new(AtomicBool::new(false)),
             sequence: AtomicU64::new(0),
             identity,
+            credentials,
         });
-        // Fail now, not on the first connection.
-        Server::new(shared.config(false)).map_err(StartError::Config)?;
+        let settings = &shared.settings;
+        let kinds = [
+            (&settings.listen, false, false),
+            (&settings.listen_tls, false, true),
+            (&settings.listen_submission, true, false),
+            (&settings.listen_submissions, true, true),
+        ];
         let mut listeners = Vec::new();
-        let plain = shared.settings.listen.iter().map(|a| (a, false));
-        let implicit = shared.settings.listen_tls.iter().map(|a| (a, true));
-        for (address, tls) in plain.chain(implicit) {
-            let listener = TcpListener::bind(address)?;
-            listener.set_nonblocking(true)?;
-            listeners.push((listener, tls));
+        for (addresses, submission, implicit_tls) in kinds {
+            let role = Role {
+                submission,
+                implicit_tls,
+            };
+            for address in addresses {
+                // Fail now, not on the first connection.
+                Server::new(shared.config(role)).map_err(StartError::Config)?;
+                let listener = TcpListener::bind(address)?;
+                listener.set_nonblocking(true)?;
+                listeners.push((listener, role));
+            }
         }
         Ok(Self {
             shared,
@@ -152,6 +211,12 @@ impl Host {
         self.listeners.iter().map(|(l, _)| l.local_addr()).collect()
     }
 
+    /// What each address of [`local_addrs`](Self::local_addrs) is for, in the same order.
+    #[must_use]
+    pub fn roles(&self) -> Vec<Role> {
+        self.listeners.iter().map(|(_, role)| *role).collect()
+    }
+
     /// A handle that stops [`run`](Self::run) from another thread.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
@@ -163,11 +228,11 @@ impl Host {
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
         while !self.shared.stop.load(Ordering::SeqCst) {
             let mut idle = true;
-            for (listener, implicit) in &self.listeners {
+            for (listener, role) in &self.listeners {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         idle = false;
-                        threads.extend(self.start(stream, peer.ip(), *implicit));
+                        threads.extend(self.start(stream, peer.ip(), *role));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     // Running out of descriptors and the like: report, and do not spin.
@@ -185,7 +250,7 @@ impl Host {
         }
     }
 
-    fn start(&self, mut stream: TcpStream, peer: IpAddr, implicit: bool) -> Option<JoinHandle<()>> {
+    fn start(&self, mut stream: TcpStream, peer: IpAddr, role: Role) -> Option<JoinHandle<()>> {
         // Windows hands the listener's non-blocking mode on to the accepted socket.
         let prepared = stream
             .set_nonblocking(false)
@@ -197,8 +262,8 @@ impl Host {
         let Ok(permit) = self.limiter.connect(peer, Instant::now()) else {
             // Best effort, on the accept thread: a few octets into an empty socket buffer.
             // On a TLS port there is nothing a refused peer could read, so it is only dropped.
-            if !implicit {
-                if let Ok(mut server) = Server::new(self.shared.config(false)) {
+            if !role.implicit_tls {
+                if let Ok(mut server) = Server::new(self.shared.config(role)) {
                     let _ = server.take_output();
                     server.shutdown();
                     let _ = stream.write_all(&server.take_output());
@@ -211,7 +276,7 @@ impl Host {
         thread::Builder::new()
             .name("smtp-connection".into())
             .spawn(move || {
-                if let Err(e) = serve(&shared, &permit, stream, peer, implicit) {
+                if let Err(e) = serve(&shared, &permit, stream, peer, role) {
                     eprintln!("connection from {peer} ended: {e}");
                 }
             })
@@ -220,24 +285,61 @@ impl Host {
     }
 }
 
+/// The users file, every account of which must be a configured mailbox.
+fn load_users(
+    path: &std::path::Path,
+    settings: &Settings,
+) -> Result<Arc<dyn Credentials>, StartError> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_USERS_FILE).read_to_string(&mut text))
+        .map_err(|e| StartError::Users(format!("cannot read {}: {e}", path.display())))?;
+    let users = Users::parse(&text).map_err(|e| StartError::Users(e.to_string()))?;
+    if let Some(account) = users.accounts().find(|a| !settings.policy.is_mailbox(a)) {
+        return Err(StartError::Users(format!(
+            "users file: {account} is not a configured mailbox"
+        )));
+    }
+    Ok(Arc::new(users))
+}
+
+/// What one connection has established.
+struct Connection<'a> {
+    shared: &'a Shared,
+    permit: &'a Permit,
+    peer: IpAddr,
+    role: Role,
+    /// Who authenticated.
+    user: Option<Account>,
+    /// The mailboxes of the transaction under way.
+    accounts: Vec<Account>,
+}
+
 /// One connection, from greeting to close.
 fn serve(
     shared: &Shared,
     permit: &Permit,
     mut stream: TcpStream,
     peer: IpAddr,
-    implicit: bool,
+    role: Role,
 ) -> io::Result<()> {
-    let Ok(mut server) = Server::new(shared.config(implicit)) else {
+    let Ok(mut server) = Server::new(shared.config(role)) else {
         return Ok(());
     };
-    let mut accounts: Vec<Account> = Vec::new();
+    let mut connection = Connection {
+        shared,
+        permit,
+        peer,
+        role,
+        user: None,
+        accounts: Vec::new(),
+    };
     let mut buffer = vec![0u8; 16 * 1024];
     // When the current wait began: the last reply for a command, the last octets for data.
     let mut waiting_since = Instant::now();
     let mut clock = Clock::default();
     let mut counted = 0;
-    let mut tls = if implicit {
+    let mut tls = if role.implicit_tls {
         Some(new_session(shared)?)
     } else {
         None
@@ -247,14 +349,7 @@ fn serve(
             server.shutdown();
         }
         let suite = tls.as_ref().and_then(Session::suite);
-        let start_tls = answer_events(
-            shared,
-            permit,
-            &mut server,
-            peer,
-            suite.as_deref(),
-            &mut accounts,
-        );
+        let start_tls = connection.answer_events(&mut server, suite.as_deref());
         while counted < server.commands_received() {
             counted += 1;
             if permit.command(Instant::now()).is_err() {
@@ -406,26 +501,6 @@ fn decrypt(
     Ok(received)
 }
 
-/// Answer everything the server asks. `true` when it asks for the TLS handshake to start.
-fn answer_events(
-    shared: &Shared,
-    permit: &Permit,
-    server: &mut Server,
-    peer: IpAddr,
-    cipher: Option<&str>,
-    accounts: &mut Vec<Account>,
-) -> bool {
-    let mut start_tls = false;
-    while let Some(event) = server.poll() {
-        if event == Event::StartTls {
-            start_tls = true;
-        } else {
-            answer(shared, permit, server, event, peer, cipher, accounts);
-        }
-    }
-    start_tls
-}
-
 fn new_session(shared: &Shared) -> io::Result<Session> {
     let identity = shared
         .identity
@@ -447,116 +522,194 @@ fn send(stream: &mut TcpStream, tls: Option<&mut Session>, data: &[u8]) -> io::R
     }
 }
 
-fn refusal(code: u16, text: &str) -> Option<Reply> {
-    Reply::new(code, text).ok()
-}
-
-/// Decide what one event asks. Leaving a decision unmade refuses it, so every early return is a refusal.
-fn answer(
-    shared: &Shared,
-    permit: &Permit,
-    server: &mut Server,
-    event: Event,
-    peer: IpAddr,
-    cipher: Option<&str>,
-    accounts: &mut Vec<Account>,
-) {
-    match event {
-        Event::Mail(_) => {
-            accounts.clear();
-            // A decision is pending, so accepting cannot fail.
-            let _ = server.accept();
+impl Connection<'_> {
+    /// Answer everything the server asks. `true` when it asks for the TLS handshake to start.
+    fn answer_events(&mut self, server: &mut Server, cipher: Option<&str>) -> bool {
+        let mut start_tls = false;
+        while let Some(event) = server.poll() {
+            if event == Event::StartTls {
+                start_tls = true;
+            } else {
+                self.answer(server, event, cipher);
+            }
         }
-        Event::Recipient(to) => match shared.settings.policy.resolve(&to) {
-            Some(account) => {
-                if !accounts.contains(&account) {
-                    accounts.push(account);
+        start_tls
+    }
+
+    /// Decide what one event asks. Leaving a decision unmade refuses it, so every early return is a refusal.
+    fn answer(&mut self, server: &mut Server, event: Event, cipher: Option<&str>) {
+        match event {
+            Event::Mail(mail) => {
+                self.accounts.clear();
+                if self.may_send_as(mail.from.as_ref()) {
+                    // A decision is pending, so accepting cannot fail.
+                    let _ = server.accept();
+                } else {
+                    reject(server, 550, "5.7.1 Not your address");
                 }
+            }
+            Event::Recipient(to) => self.recipient(server, &to),
+            Event::Message(message) => {
+                let verdict = self.take_message(server, &message, cipher);
+                self.accounts.clear();
+                match verdict {
+                    Ok(()) => {
+                        let _ = server.accept();
+                    }
+                    Err((code, text)) => reject(server, code, text),
+                }
+            }
+            // The core offers `PLAIN` alone, and only on a submission listener inside TLS.
+            Event::Auth { initial, .. } => match initial {
+                Some(response) => self.authenticate(server, &response),
+                None => {
+                    let _ = server.auth_challenge(b"");
+                }
+            },
+            Event::AuthResponse(response) => self.authenticate(server, &response),
+            // Handled by the caller.
+            Event::StartTls => server.shutdown(),
+        }
+    }
+
+    /// A submitter sends as an address that delivers to their own mailbox, or with the null path of a report
+    /// (RFC 6409 section 6.1). Mail arriving from elsewhere may name anyone.
+    fn may_send_as(&self, from: Option<&Mailbox>) -> bool {
+        if !self.role.submission {
+            return true;
+        }
+        let Some(user) = &self.user else {
+            return false;
+        };
+        from.is_none_or(|from| {
+            let from = Recipient::Mailbox(from.clone());
+            self.shared.settings.policy.resolve(&from).as_ref() == Some(user)
+        })
+    }
+
+    fn recipient(&mut self, server: &mut Server, to: &Recipient) {
+        if let Some(account) = self.shared.settings.policy.resolve(to) {
+            if !self.accounts.contains(&account) {
+                self.accounts.push(account);
+            }
+            let _ = server.accept();
+        } else if self.role.submission {
+            reject(
+                server,
+                550,
+                "5.7.1 Only local mailboxes: this server sends nothing on",
+            );
+        } else {
+            reject(server, 550, "5.1.1 No such mailbox here, and no relaying");
+        }
+    }
+
+    /// Check one `PLAIN` response. A name that failed is not logged: it may be a password typed in the wrong box.
+    fn authenticate(&mut self, server: &mut Server, response: &Secret) {
+        let Some(credentials) = &self.shared.credentials else {
+            return;
+        };
+        if self.permit.auth_attempt(Instant::now()).is_err() {
+            reject(
+                server,
+                454,
+                "4.7.0 Too many failed authentications, try later",
+            );
+            return;
+        }
+        let verdict = response
+            .decode()
+            .map_or(Verdict::Refused, |m| check_plain(&**credentials, &m));
+        match verdict {
+            Verdict::Accepted(account) => {
+                self.permit.auth_succeeded();
+                eprintln!("{account} authenticated from {}", self.peer);
+                self.user = Some(account);
                 let _ = server.accept();
             }
-            None => {
-                if let Some(reply) = refusal(550, "5.1.1 No such mailbox here, and no relaying") {
-                    let _ = server.reject(&reply);
-                }
+            Verdict::Refused => {
+                eprintln!("authentication failed from {}", self.peer);
+                reject(server, 535, "5.7.8 Authentication credentials invalid");
             }
-        },
-        Event::Message(message) => {
-            let verdict = take_message(shared, permit, server, &message, peer, cipher, accounts);
-            accounts.clear();
-            match verdict {
-                Ok(()) => {
-                    let _ = server.accept();
-                }
-                Err((code, text)) => {
-                    if let Some(reply) = refusal(code, text) {
-                        let _ = server.reject(&reply);
-                    }
-                }
+            Verdict::Unavailable => {
+                self.permit.auth_succeeded();
+                reject(server, 454, "4.7.0 Temporary authentication failure");
             }
         }
-        // `StartTls` is handled by the caller; `AUTH` is not offered, so it does not arrive.
-        Event::StartTls | Event::Auth { .. } | Event::AuthResponse(_) => server.shutdown(),
+    }
+
+    /// Check and store one message. `Ok` means it is durable and 250 may be said.
+    fn take_message(
+        &self,
+        server: &Server,
+        message: &Message,
+        cipher: Option<&str>,
+    ) -> Result<(), (u16, &'static str)> {
+        let (shared, peer, accounts) = (self.shared, self.peer, &self.accounts);
+        if too_many_hops(&message.content) {
+            return Err((554, "5.4.6 Too many hops, or an unreadable header section"));
+        }
+        if self
+            .permit
+            .message(message.content.len() as u64, Instant::now())
+            .is_err()
+        {
+            return Err((451, "4.7.0 Too much mail from you, try later"));
+        }
+        if accounts.is_empty() {
+            return Err((451, "4.3.0 Local error"));
+        }
+        let now = SystemTime::now();
+        let id = shared.next_id(now);
+        // `None` writes the null path of a delivery report.
+        let return_path = message.mail.from.as_ref().map(ToString::to_string);
+        let recipient = match message.recipients.as_slice() {
+            [only] => Some(only.to_string()),
+            _ => None,
+        };
+        let helo = server.helo().map_or_else(String::new, ToString::to_string);
+        let trace = trace_fields(&TraceInfo {
+            helo: &helo,
+            peer,
+            hostname: shared.settings.hostname.as_str(),
+            extended: server.is_extended(),
+            tls: server.is_tls(),
+            authenticated: server.is_authenticated(),
+            cipher,
+            id: &id,
+            return_path: return_path.as_deref(),
+            recipient: recipient.as_deref(),
+            now,
+        });
+        let added = self
+            .role
+            .submission
+            .then(|| missing_message_id(&message.content, &id, shared.settings.hostname.as_str()))
+            .flatten()
+            .unwrap_or_default();
+        match shared
+            .delivery
+            .deliver(accounts, &[&trace, added.as_bytes(), &message.content], now)
+        {
+            Ok(_) => {
+                eprintln!(
+                    "stored {id} from {peer}: {} octets, {} mailbox(es)",
+                    message.content.len(),
+                    accounts.len()
+                );
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("could not store {id} from {peer}: {e}");
+                Err((451, "4.3.0 Message not stored, try later"))
+            }
+        }
     }
 }
 
-/// Check and store one message. `Ok` means it is durable and 250 may be said.
-fn take_message(
-    shared: &Shared,
-    permit: &Permit,
-    server: &Server,
-    message: &Message,
-    peer: IpAddr,
-    cipher: Option<&str>,
-    accounts: &[Account],
-) -> Result<(), (u16, &'static str)> {
-    if too_many_hops(&message.content) {
-        return Err((554, "5.4.6 Too many hops, or an unreadable header section"));
-    }
-    if permit
-        .message(message.content.len() as u64, Instant::now())
-        .is_err()
-    {
-        return Err((451, "4.7.0 Too much mail from you, try later"));
-    }
-    if accounts.is_empty() {
-        return Err((451, "4.3.0 Local error"));
-    }
-    let now = SystemTime::now();
-    let id = shared.next_id(now);
-    // `None` writes the null path of a delivery report.
-    let return_path = message.mail.from.as_ref().map(ToString::to_string);
-    let recipient = match message.recipients.as_slice() {
-        [only] => Some(only.to_string()),
-        _ => None,
-    };
-    let helo = server.helo().map_or_else(String::new, ToString::to_string);
-    let trace = trace_fields(&TraceInfo {
-        helo: &helo,
-        peer,
-        hostname: shared.settings.hostname.as_str(),
-        extended: server.is_extended(),
-        tls: server.is_tls(),
-        cipher,
-        id: &id,
-        return_path: return_path.as_deref(),
-        recipient: recipient.as_deref(),
-        now,
-    });
-    match shared
-        .delivery
-        .deliver(accounts, &[&trace, &message.content], now)
-    {
-        Ok(_) => {
-            eprintln!(
-                "stored {id} from {peer}: {} octets, {} mailbox(es)",
-                message.content.len(),
-                accounts.len()
-            );
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("could not store {id} from {peer}: {e}");
-            Err((451, "4.3.0 Message not stored, try later"))
-        }
+fn reject(server: &mut Server, code: u16, text: &str) {
+    if let Ok(reply) = Reply::new(code, text) {
+        // Without a pending decision there is nothing to refuse.
+        let _ = server.reject(&reply);
     }
 }

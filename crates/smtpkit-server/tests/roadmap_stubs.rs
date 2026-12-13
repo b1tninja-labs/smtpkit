@@ -7,7 +7,7 @@ fn delivery_windows() {
 }
 
 #[test]
-#[ignore = "smtp.host.received.auth"]
-fn received_auth() {
+#[ignore = "smtp.host.received.utf8"]
+fn received_utf8() {
     unimplemented!();
 }

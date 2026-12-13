@@ -13,11 +13,12 @@ SMTP in Rust, with no `unsafe` and no third-party dependency. Two crates:
 
 `docs/config.md` describes the settings file and `docs/store.md` where mail is put.
 
-With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port.
+With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port. With a users file it also takes
+submissions on ports 587 and 465, for its own mailboxes only: it sends nothing on to other hosts.
 
-**Not ready to be trusted on the public internet.** No `AUTH` or submission; no SPF, DKIM, DMARC or spam filtering;
+**Not ready to be trusted on the public internet.** No SPF, DKIM, DMARC or spam filtering;
 the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
-on loopback only. It expects `../mxkit` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
+on loopback only. It expects `../mxkit`, `../cryptokit` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
 
 ## Receiving, in your own program
 
@@ -45,7 +46,8 @@ Anything you do not accept is refused. `STARTTLS` and `AUTH` are handed to you a
 ## Sending
 
 `Client::new(ClientConfig { name, tls }, Transaction { from, recipients, content })`, then `receive`, `poll`,
-`take_output` until `ClientEvent::Closed`.
+`take_output` until `ClientEvent::Closed`. `Client::authenticate` takes a mechanism from `smtpkit::sasl` and uses it
+only inside TLS.
 
 ## Documents
 

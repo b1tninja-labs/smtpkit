@@ -9,7 +9,9 @@ readme = "../../README.md"
 publish = false
 
 [dependencies]
+cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false }
 mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
+mxkit-sasl = { path = "../../../mxkit/crates/mxkit-sasl", version = "0.1.0" }
 
 [lints]
 workspace = true

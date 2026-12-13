@@ -13,6 +13,7 @@ fn info() -> TraceInfo<'static> {
         hostname: "mx.example.org",
         extended: true,
         tls: false,
+        authenticated: false,
         cipher: None,
         id: "q1a2b3",
         return_path: Some("sender@example.com"),

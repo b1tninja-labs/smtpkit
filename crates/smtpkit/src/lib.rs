@@ -31,6 +31,10 @@ mod ehlo;
 mod param;
 mod reply;
 mod server;
+mod util;
+
+/// The SASL mechanisms a [`Client`] authenticates with.
+pub use mxkit_sasl as sasl;
 
 pub use address::{
     AddressError, Domain, MAX_DOMAIN, MAX_LABEL, MAX_LOCAL_PART, MAX_PATH, Mailbox, Recipient,
@@ -47,3 +51,4 @@ pub use ehlo::Extensions;
 pub use param::{Param, XtextError, xtext_decode, xtext_encode};
 pub use reply::{EnhancedCode, MAX_REPLY_LINE, Reply, ReplyError, ReplyParser};
 pub use server::{Config, ConfigError, Event, MailFrom, Message, Server, StateError};
+pub use util::{base64_decode, base64_encode, constant_time_eq};

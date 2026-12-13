@@ -157,6 +157,12 @@ fn a_message_reaches_each_mailbox_with_trace_fields() {
     peer.expect("DATA\r\n", "354");
     peer.expect(MESSAGE, "250");
     peer.expect("QUIT\r\n", "221");
+    for local in ["alice", "bob"] {
+        // The identifier of the log line is in the trace field.
+        // The field may be folded before the clause.
+        let unfolded = scratch.delivered(local)[0].replace("\r\n\t", " ");
+        assert!(unfolded.contains(" id "), "{unfolded}");
+    }
     // Alice was named twice (herself and as postmaster) and gets one copy.
     for local in ["alice", "bob"] {
         let got = scratch.delivered(local);

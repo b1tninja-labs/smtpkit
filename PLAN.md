@@ -18,7 +18,8 @@ out. The caller supplies sockets, TLS, time, storage and every policy decision.
 
 Hosting is a second crate, `smtpkit-server`: sockets, one thread per connection, timeouts, the delivery store
 (`docs/store.md`), limits, trace fields, the settings file (`docs/config.md`) and the binary. It is the only place
-with I/O. TLS is `tlskit`'s combined server (`tls.rs`). It has no `AUTH` yet. The web interface is a webmail outside this
+with I/O. TLS is `tlskit`'s combined server (`tls.rs`). Submission listeners take `AUTH PLAIN`
+(`auth.rs`) and deliver locally. The web interface is a webmail outside this
 workspace (below).
 
 ## Web interface
@@ -37,7 +38,7 @@ The owner, 2026-12-12: "yes i think a python sibling / or optional feature using
 | Need | State |
 |---|---|
 | TLS server | `tlskit`, used; reviewed once, unaudited (D1) |
-| SASL for submission | `mxkit-sasl`, being written |
+| SASL for submission | `mxkit-sasl`, used: `PLAIN` in both directions |
 | MX lookup, DNS | only for sending and for SPF, DKIM, DMARC; later |
 | Message parsing | `mxkit-message`, not needed to receive and store |
 
@@ -59,4 +60,4 @@ answered here: connection floods and slow peers (M2), forged senders (D5), a cal
 The protocol crate is tested with in-memory transcripts. The server crate is tested over loopback sockets; no test
 reaches another machine. Checked by hand on 2026-12-12: Python's `smtplib` delivered a message to the binary over
 loopback, was refused a relay, and the stored body matched with CRLF line ends. With TLS, Python's `ssl` and `openssl s_client` verified the certificate and
-connected over TLS 1.3 and 1.2, with `STARTTLS` and on a TLS port. No other client has been tried.
+connected over TLS 1.3 and 1.2, with `STARTTLS` and on a TLS port. Submission was tested with this crate's own client over `tlskit`; no other client has authenticated to it.

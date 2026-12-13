@@ -39,6 +39,8 @@ pub struct LimitsConfig {
     pub octets_per_window: u64,
     /// Commands taken from one peer within `window`.
     pub commands_per_window: u32,
+    /// Failed authentications from one peer within `window`, after which its passwords are not looked at.
+    pub auth_failures_per_window: u32,
     /// Peers whose counts are remembered.
     pub max_tracked_peers: usize,
     /// The span the per-peer counts above are measured over.
@@ -61,6 +63,7 @@ impl Default for LimitsConfig {
             messages_per_window: 100,
             octets_per_window: 200 << 20,
             commands_per_window: 2000,
+            auth_failures_per_window: 10,
             max_tracked_peers: 10_000,
             window: Duration::from_secs(3600),
             command_timeout: Duration::from_secs(300),
@@ -84,6 +87,8 @@ pub enum Refusal {
     Octets,
     /// The peer's `commands_per_window` is used up.
     Commands,
+    /// The peer's `auth_failures_per_window` is used up.
+    Authentication,
 }
 
 impl fmt::Display for Refusal {
@@ -94,6 +99,7 @@ impl fmt::Display for Refusal {
             Self::Messages => "too many messages from this address",
             Self::Octets => "too much message data from this address",
             Self::Commands => "too many commands from this address",
+            Self::Authentication => "too many failed authentications from this address",
         })
     }
 }
@@ -105,6 +111,7 @@ struct Usage {
     since: Instant,
     messages: u32,
     commands: u32,
+    auth_failures: u32,
     octets: u64,
 }
 
@@ -114,12 +121,13 @@ impl Usage {
             since: now,
             messages: 0,
             commands: 0,
+            auth_failures: 0,
             octets: 0,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.messages == 0 && self.commands == 0 && self.octets == 0
+        self.messages == 0 && self.commands == 0 && self.auth_failures == 0 && self.octets == 0
     }
 
     fn expired(&self, now: Instant, window: Duration) -> bool {
@@ -138,6 +146,10 @@ impl Usage {
         let of = |used: u64, limit: u64| u128::from(used) * 1_000_000 / u128::from(limit.max(1));
         of(self.messages.into(), config.messages_per_window.into())
             .max(of(self.commands.into(), config.commands_per_window.into()))
+            .max(of(
+                self.auth_failures.into(),
+                config.auth_failures_per_window.into(),
+            ))
             .max(of(self.octets, config.octets_per_window))
     }
 }
@@ -288,6 +300,30 @@ impl Permit {
             usage.commands += 1;
             Ok(())
         })
+    }
+
+    /// Counts a password about to be checked, as a failure until [`auth_succeeded`](Self::auth_succeeded) says
+    /// otherwise, so that connections checking at once cannot pass the limit together.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Authentication`]; the password should not be checked.
+    pub fn auth_attempt(&self, now: Instant) -> Result<(), Refusal> {
+        self.count(now, |usage, config| {
+            if usage.auth_failures >= config.auth_failures_per_window {
+                return Err(Refusal::Authentication);
+            }
+            usage.auth_failures += 1;
+            Ok(())
+        })
+    }
+
+    /// Takes back the last [`auth_attempt`](Self::auth_attempt): it did not fail.
+    pub fn auth_succeeded(&self) {
+        let mut table = self.limiter.table();
+        if let Some(peer) = table.peers.get_mut(&self.key) {
+            peer.usage.auth_failures = peer.usage.auth_failures.saturating_sub(1);
+        }
     }
 
     /// Counts an accepted message of `octets` against the peer's window.

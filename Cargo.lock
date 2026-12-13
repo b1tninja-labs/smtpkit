@@ -7,6 +7,10 @@ name = "berkit"
 version = "0.1.0"
 
 [[package]]
+name = "cryptokit"
+version = "0.1.0"
+
+[[package]]
 name = "mxkit-core"
 version = "0.1.0"
 
@@ -14,6 +18,14 @@ version = "0.1.0"
 name = "mxkit-message"
 version = "0.1.0"
 dependencies = [
+ "mxkit-core",
+]
+
+[[package]]
+name = "mxkit-sasl"
+version = "0.1.0"
+dependencies = [
+ "cryptokit",
  "mxkit-core",
 ]
 
@@ -28,7 +40,9 @@ dependencies = [
 name = "smtpkit"
 version = "0.1.0"
 dependencies = [
+ "cryptokit",
  "mxkit-core",
+ "mxkit-sasl",
 ]
 
 [[package]]

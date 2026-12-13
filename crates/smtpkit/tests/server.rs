@@ -643,3 +643,86 @@ fn command_lines_are_counted() {
     send(&mut s, "EHLO a.example\r\nNOOP\r\nbogus\r\n");
     assert_eq!(s.commands_received(), 3);
 }
+
+#[test]
+fn submission_requires_qualified_domains() {
+    let mut c = Config::submission(domain("foo.com"), &["PLAIN"]);
+    c.implicit_tls = true;
+    c.starttls = false;
+    let mut s = server(c);
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"AUTH PLAIN AHUAcA==\r\n");
+    assert!(s.poll().is_some());
+    s.accept().unwrap();
+    text(&mut s);
+
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@sales>\r\n"),
+        "554 5.1.8 Sender domain is not fully qualified\r\n"
+    );
+    assert!(send(&mut s, "MAIL FROM:<a@bar.com>\r\n").starts_with("250"));
+    assert_eq!(
+        send(&mut s, "RCPT TO:<b@sales>\r\n"),
+        "554 5.1.2 Recipient domain is not fully qualified\r\n"
+    );
+    // An address literal and the domainless postmaster name no partial domain.
+    assert!(send(&mut s, "RCPT TO:<b@[192.0.2.1]>\r\n").ends_with("\r\n"));
+    assert!(!send(&mut s, "RCPT TO:<Postmaster>\r\n").starts_with("554"));
+    assert!(send(&mut s, "RSET\r\nMAIL FROM:<>\r\n").ends_with("250 2.1.0 OK\r\n"));
+
+    // A server that only receives takes what it is given.
+    let mut s = server(config());
+    assert!(send(&mut s, "EHLO bar.com\r\nMAIL FROM:<a@sales>\r\n").ends_with("250 2.1.0 OK\r\n"));
+}
+
+#[test]
+fn failed_authentication_closes_after_three() {
+    let mut c = Config::submission(domain("foo.com"), &["PLAIN"]);
+    c.implicit_tls = true;
+    c.starttls = false;
+    c.max_auth_failures = 2;
+    assert_eq!(
+        Server::new(c.clone()).unwrap_err(),
+        ConfigError::AuthFailureLimit
+    );
+    c.max_auth_failures = 3;
+    let mut s = server(c);
+    send(&mut s, "EHLO bar.com\r\n");
+    let fail = |s: &mut Server, code| {
+        s.receive(b"AUTH PLAIN AHUAcA==\r\n");
+        assert!(s.poll().is_some());
+        s.reject(&Reply::new(code, "no").unwrap()).unwrap();
+        text(s)
+    };
+    // A temporary failure is not the client's and is not counted.
+    for _ in 0..3 {
+        assert_eq!(fail(&mut s, 454), "454 no\r\n");
+    }
+    assert_eq!(fail(&mut s, 535), "535 no\r\n");
+    assert_eq!(fail(&mut s, 535), "535 no\r\n");
+    assert_eq!(
+        fail(&mut s, 535),
+        "535 no\r\n421 4.7.0 Too many failed authentications\r\n"
+    );
+    assert!(s.is_closed());
+}
+
+#[test]
+fn an_over_long_authentication_line_fails_with_500() {
+    let mut c = Config::submission(domain("foo.com"), &["PLAIN"]);
+    c.implicit_tls = true;
+    c.starttls = false;
+    let mut s = server(c);
+    send(&mut s, "EHLO bar.com\r\n");
+    s.receive(b"AUTH PLAIN\r\n");
+    assert!(s.poll().is_some());
+    s.auth_challenge(b"").unwrap();
+    text(&mut s);
+    s.receive(&vec![b'A'; 13_000]);
+    assert_eq!(s.poll(), None);
+    assert_eq!(
+        text(&mut s),
+        "500 5.5.6 Authentication exchange line too long\r\n"
+    );
+    assert!(s.is_closed());
+}

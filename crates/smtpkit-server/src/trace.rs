@@ -39,6 +39,8 @@ pub struct TraceInfo<'a> {
     pub extended: bool,
     /// The message arrived inside TLS.
     pub tls: bool,
+    /// The client authenticated with `AUTH`.
+    pub authenticated: bool,
     /// The TLS cipher suite, as its registered name or `0x` and four hex digits (RFC 8314 section 4.3).
     pub cipher: Option<&'a str>,
     /// The queue identifier: an atom.
@@ -76,11 +78,13 @@ pub fn trace_fields(info: &TraceInfo) -> Vec<u8> {
     } else {
         "unknown.invalid"
     };
-    // RFC 3848 section 1: ESMTPS is ESMTP inside TLS. There is no such name for HELO.
-    let protocol = match (info.extended, info.tls) {
-        (false, _) => "SMTP",
-        (true, false) => "ESMTP",
-        (true, true) => "ESMTPS",
+    // RFC 3848 section 1: S is added inside TLS and A after authentication. There is no such name for HELO.
+    let protocol = match (info.extended, info.tls, info.authenticated) {
+        (false, ..) => "SMTP",
+        (true, false, false) => "ESMTP",
+        (true, true, false) => "ESMTPS",
+        (true, false, true) => "ESMTPA",
+        (true, true, true) => "ESMTPSA",
     };
 
     let mut clauses = vec![
@@ -188,6 +192,17 @@ fn date_time(now: SystemTime) -> String {
         time / 60 % 60,
         time % 60,
     )
+}
+
+/// The `Message-ID` field a submission server adds to a message that has none (RFC 6409 section 8.3). `None` when
+/// there is one, or when the header section cannot be read, since adding to it could then make it worse. `id` and
+/// `hostname` must be an atom and a domain.
+#[must_use]
+pub fn missing_message_id(content: &[u8], id: &str, hostname: &str) -> Option<String> {
+    let (header, _) = header::parse(content, &Limits::default()).ok()?;
+    let has_one = header.get_all("Message-ID").next().is_some();
+    (!has_one && is_atom(id) && Domain::parse(hostname).is_ok())
+        .then(|| format!("Message-ID: <{id}@{hostname}>\r\n"))
 }
 
 /// Whether a message has already passed through so many servers that it is looping: 100 or more `Received`

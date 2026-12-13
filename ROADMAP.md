@@ -11,8 +11,8 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Milestone | Ends with | State |
 |---|---|---|
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
-| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built without `AUTH`, submission, bounces and streaming |
-| M3 | the sending client, one transaction | built except AUTH and pipelining |
+| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH` and submission to local mailboxes; no relaying, bounces or streaming |
+| M3 | the sending client, one transaction | built except pipelining |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | open |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
 
@@ -63,13 +63,21 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [open] | `smtp.host.delivery.windows`: on Windows the rename into `new` and new directories are flushed too, so a power loss after 250 cannot lose the message (D7). | RFC 5321 §6.1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::delivery_windows` |
 | [ok] | `smtp.host.received`: a `Received` line is prepended with the date, the peer address, the `EHLO` name and the `with` type, and `Return-Path` on final delivery. | RFC 5321 §4.4; RFC 3848 §1; RFC 8314 §4.3 | `crates/smtpkit-server/tests/driver.rs::a_message_reaches_each_mailbox_with_trace_fields` |
 | [ok] | `smtp.host.received.tls`: a message received over TLS is marked `ESMTPS` and names the cipher suite. | RFC 8314 §4.3; RFC 3848 §1 | `crates/smtpkit-server/tests/tls.rs::starttls_delivers_and_the_trace_names_the_suite` |
-| [open] | `smtp.host.received.auth`: the `with` types for authenticated and `SMTPUTF8` sessions, once either is offered. | RFC 3848 §1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::received_auth` |
+| [ok] | `smtp.host.received.auth`: a message submitted after `AUTH` inside TLS is marked `ESMTPSA`. | RFC 3848 §1; RFC 4954 §7 | `crates/smtpkit-server/tests/submission.rs::the_client_authenticates_and_submits` |
+| [open] | `smtp.host.received.utf8`: the `with` types of `SMTPUTF8` sessions, once it is offered. | RFC 6531 §3.7.3 (not read) | `crates/smtpkit-server/tests/roadmap_stubs.rs::received_utf8` |
 | [ok] | `smtp.host.loops`: a message with 100 or more `Received` fields is refused. | RFC 5321 §6.3 | `crates/smtpkit-server/tests/driver.rs::a_looping_message_is_refused_and_not_stored` |
 | [ok] | `smtp.host.limits`: connections in total and per address, commands, messages and octets per time, and a minimum data rate are bounded. | RFC 5321 §7.8 | `crates/smtpkit-server/tests/driver.rs::too_many_connections_and_commands_are_answered_421` |
 | [ok] | `smtp.host.refuse`: a connection can be refused at the greeting with 554 or 521 while still answering `QUIT`. | RFC 5321 §3.1; RFC 7504 §3 | `crates/smtpkit/tests/server.rs::refused_at_the_greeting_serves_only_quit` |
 | [open] | `smtp.host.bounce`: a failure found after 250 sends one delivery report with the null reverse path. | RFC 5321 §4.4, §4.5.5; RFC 3464 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::host_bounce` |
-| [open] | `smtp.host.auth`: `AUTH` is finished with `mxkit-sasl` mechanisms against a credential hook, `PLAIN` over TLS first, with failed attempts limited. | RFC 4954 §4, §6 | `crates/smtpkit/tests/roadmap_stubs.rs::host_auth` |
-| [open] | `smtp.host.submission`: the submission listener requires authentication and fully qualified envelope domains, answering 554 otherwise. | RFC 6409 §4.2, §4.3 | `crates/smtpkit/tests/roadmap_stubs.rs::host_submission` |
+| [ok] | `smtp.host.auth`: `AUTH PLAIN` over TLS is checked with `mxkit-sasl` against a credential hook, the built-in one holding no password. | RFC 4954 §4, §6; RFC 4616 §2 | `crates/smtpkit-server/tests/submission.rs::plain_is_checked_against_the_stored_keys` |
+| [ok] | `smtp.host.auth.limits`: the third failed authentication closes the connection, and a peer past its failures per window has no password looked at. | RFC 4954 §9 | `crates/smtpkit-server/tests/submission.rs::wrong_passwords_are_limited_for_a_peer` |
+| [ok] | `smtp.server.auth_failures`: the state machine counts 535 refusals, not temporary ones, and closes at its limit of at least 3. | RFC 4954 §9 | `crates/smtpkit/tests/server.rs::failed_authentication_closes_after_three` |
+| [ok] | `smtp.server.auth_line`: an over-long line of an exchange fails with 500. | RFC 4954 §4 | `crates/smtpkit/tests/server.rs::an_over_long_authentication_line_fails_with_500` |
+| [ok] | `smtp.host.submission`: submission listeners (`STARTTLS` and implicit TLS) require TLS and authentication; incoming ones offer no `AUTH`. | RFC 6409 §4.3; RFC 8314 §3.3 | `crates/smtpkit-server/tests/submission.rs::starttls_comes_before_auth` |
+| [ok] | `smtp.server.qualified`: a submission server answers 554 to an envelope domain of one label. | RFC 6409 §4.2 | `crates/smtpkit/tests/server.rs::submission_requires_qualified_domains` |
+| [ok] | `smtp.host.submission.sender`: a submitter sends as their own addresses or with the null path, to local mailboxes only, and a missing `Message-ID` is added. | RFC 6409 §6.1, §8.3 | `crates/smtpkit-server/tests/submission.rs::a_submitter_sends_only_as_themselves_and_only_to_local_mailboxes` |
+| [open] | `smtp.host.submission.headers`: a submitted message whose address header fields hold unqualified domains is refused; the server reads the header section, so it must. | RFC 6409 §4.2 | `crates/smtpkit/tests/roadmap_stubs.rs::submission_header_domains` |
+| [open] | `smtp.host.submission.relay`: submitted mail for other hosts is queued and sent on. | RFC 6409 §4; RFC 5321 §5 (not read) | `crates/smtpkit/tests/roadmap_stubs.rs::submission_relay` |
 | [open] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_stream` |
 
 ## M3 sending client
@@ -83,7 +91,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.client.starttls_injection`: plaintext after the 220 to `STARTTLS` ends the session. | RFC 3207 §6 | `crates/smtpkit/tests/client.rs::starttls_plaintext_injection_is_refused_by_the_client` |
 | [ok] | `smtp.client.requirements`: `SMTPUTF8`, `8BITMIME` and `SIZE` are checked before `MAIL`, `HELO` is the fallback, and content with bare CR or LF is never sent. | RFC 6531 §3.2; RFC 6152 §2; RFC 1870 §6; RFC 5321 §4.1.1.4 | `crates/smtpkit/tests/client.rs::client_requirements_and_fallback` |
 | [ok] | `smtp.client.refusals`: a refusal or a 421 at any stage ends the transaction with that stage and reply. | RFC 5321 §4.3.2 | `crates/smtpkit/tests/client.rs::server_refusals_end_the_transaction` |
-| [open] | `smtp.client.auth`: `AUTH` with `mxkit-sasl`, only inside TLS by default. | RFC 4954 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::client_auth` |
+| [ok] | `smtp.client.auth`: `AUTH` with any `mxkit-sasl` mechanism, only inside TLS by default, and nothing is sent when it fails. | RFC 4954 §4 | `crates/smtpkit/tests/client.rs::authenticates_before_mail_inside_tls_only` |
 | [open] | `smtp.client.pipelining`: commands are grouped when offered, every reply checked. | RFC 2920 §3.1 | `crates/smtpkit/tests/roadmap_stubs.rs::client_pipelining` |
 
 ## M4 further extensions
@@ -109,6 +117,12 @@ The first use is hosting a server that receives mail, so the order is server fir
   them. No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
   Recommendation: push `tlskit` when ready, use an ECDSA key, and treat TLS here as opportunistic transport
   encryption, not proof of anything.
+- **D10, outbound mail.** Submission delivers to this host's own mailboxes only. Sending a user's mail to other
+  domains needs a queue, MX lookup (`dnskit`), delivery reports (`smtp.host.bounce`) and normally DKIM (D5).
+  Recommendation: first a single configured smarthost, which needs a queue and reports but no DNS or signing.
+- **D11, mechanisms.** `PLAIN` only. `LOGIN`, which some older mail programs insist on, has no RFC; `SCRAM-SHA-256` can
+  use the same users file. Recommendation: add `SCRAM-SHA-256` when a client of yours wants it, `LOGIN` only if one
+  cannot do `PLAIN`.
 - **D2, the hosting crate (built 2026-12-12).** As recommended: a second crate here, `smtpkit-server` (std, library plus binary), so the
   protocol crate stays `no_std` without I/O.
 - **D3, bare CR or LF.** Built: 421 and close. The alternative, reading to the end of data and answering 554, keeps

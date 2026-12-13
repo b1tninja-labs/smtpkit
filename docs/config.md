@@ -43,6 +43,42 @@ only by the server's user. That the key belongs to the certificate is not checke
 Use an ECDSA key (P-256). `tlskit`'s RSA signing has no blinding, so its timing may tell a patient attacker about an
 RSA key; the server warns at start. A sender too old to offer the extended main secret fails the TLS 1.2 handshake.
 
+## Submission
+
+`listen-submission` (port 587, `STARTTLS`) and `listen-submissions` (port 465, TLS at once) take mail from this host's
+own users. Both need `tls-certificate`, `tls-key` and `users`. A submitter:
+
+- authenticates with `AUTH PLAIN`, offered only inside TLS, under the full address, `alice@example.org`;
+- sends as an address that delivers to their own mailbox (their aliases too), or with `<>`;
+- reaches local mailboxes only. **Nothing is sent on to other hosts**: there is no queue yet.
+
+Only the envelope sender is checked, not the `From` header field. A message without `Message-ID` is given one. The
+`Received` field of a submitted message shows recipients the address the user sent from. Envelope domains need a dot;
+address header fields are not checked (`ROADMAP.md`).
+
+```text
+listen-submission 0.0.0.0:587
+listen-submissions 0.0.0.0:465
+tls-certificate /etc/smtpkit/cert.pem
+tls-key /etc/smtpkit/key.pem
+users /etc/smtpkit/users
+```
+
+### The users file
+
+One account a line, each a configured `mailbox`; no password is stored. Make a line with
+
+    smtpkit-server hash-password alice@example.org
+
+which reads the password from standard input (typed input is echoed; pipe it in to avoid that). A line is
+`account SCRAM-SHA-256 iterations salt stored-key server-key`, the last three in base64, what `SCRAM-SHA-256` stores
+(RFC 5802 section 2.1). Keep the file readable by the server alone: it allows guessing at leisure. A password is
+printable ASCII; `SASLprep` is not implemented. The file is read once, at start.
+
+A wrong password or unknown account is answered 535; the third on one connection closes it, and after
+`auth-failures-per-window` from one address further passwords are answered 454 without being looked at. An attacker
+with many addresses is not held by this: use long passwords.
+
 ## Keys
 
 | Key | Value | Occurs | Default |
@@ -53,6 +89,9 @@ RSA key; the server warns at start. A sender too old to offer the extended main 
 | `tls-certificate` | PEM file, the certificate chain, leaf first, the rest of the line | once, with `tls-key` | none: no TLS |
 | `tls-key` | PEM file, the unencrypted private key (RSA, or ECDSA P-256 or P-384) | once, with `tls-certificate` | none |
 | `listen-tls` | address and port that speaks TLS from the first octet (RFC 8314 section 3.3) | 0 to 64; needs the two keys above | |
+| `listen-submission` | address and port for submission with `STARTTLS` | 0 to 64 | |
+| `listen-submissions` | address and port for submission with implicit TLS | 0 to 64 | |
+| `users` | the users file, the rest of the line | once, required for submission | |
 | `domain` | a local domain | one or more, required | |
 | `mailbox` | `local@domain` | any number | |
 | `alias` | `local@domain` and the mailbox it delivers to | any number | |
@@ -63,6 +102,7 @@ RSA key; the server warns at start. A sender too old to offer the extended main 
 | `messages-per-window` | messages from one address per window, at least 1 | once | 100 |
 | `octets-per-window` | message octets from one address per window, at least 1 | once | 209715200 |
 | `commands-per-window` | commands from one address per window, at least 1 | once | 2000 |
+| `auth-failures-per-window` | failed authentications from one address per window, at least 1 | once | 10 |
 | `max-tracked-peers` | addresses the limiter remembers, 1 to 1000000 | once | 10000 |
 | `window` | seconds, 1 to 2592000 | once | 3600 |
 | `command-timeout` | seconds, 1 to 2592000 | once | 300 |

@@ -4,12 +4,16 @@
 //! [`Client::take_output`]. Commands are sent one at a time; `PIPELINING` is not used yet. Timeouts are the
 //! caller's (RFC 5321 section 4.5.3.2).
 
-use alloc::string::ToString;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use mxkit_core::base64;
+use mxkit_sasl::{ClientMechanism, Secret as SaslSecret};
+
 use crate::address::{Domain, Mailbox, Recipient};
-use crate::command::{Command, CommandError};
+use crate::command::{Command, CommandError, MAX_COMMAND_LINE, Secret};
 use crate::data::{DataError, MAX_TEXT_LINE, write_data};
 use crate::ehlo::Extensions;
 use crate::param::Param;
@@ -68,6 +72,8 @@ pub enum Stage {
     Hello,
     /// `STARTTLS`.
     StartTls,
+    /// `AUTH`.
+    Auth,
     /// `MAIL`.
     Mail,
     /// `RCPT`.
@@ -103,6 +109,12 @@ pub enum ClientError {
     TooLarge,
     /// The call does not fit the state.
     State,
+    /// Credentials were given and the connection is not inside TLS.
+    AuthNeedsTls,
+    /// The server does not offer `AUTH` with the mechanism.
+    AuthUnavailable,
+    /// The mechanism could not go on, or the server did not prove what it must.
+    Auth(mxkit_sasl::Error),
 }
 
 impl fmt::Display for ClientError {
@@ -119,6 +131,9 @@ impl fmt::Display for ClientError {
             Self::Needs8BitMime => f.write_str("server does not offer 8BITMIME"),
             Self::TooLarge => f.write_str("message larger than the server accepts"),
             Self::State => f.write_str("call does not fit the state"),
+            Self::AuthNeedsTls => f.write_str("will not authenticate without TLS"),
+            Self::AuthUnavailable => f.write_str("server does not offer the AUTH mechanism"),
+            Self::Auth(e) => write!(f, "authentication failed: {e}"),
         }
     }
 }
@@ -156,12 +171,21 @@ enum State {
     Helo,
     StartTls,
     AwaitingTls,
+    Auth,
     Mail,
     Recipient,
     Data,
     Content,
     Quit,
     Done,
+}
+
+/// The authentication a client was given to perform.
+struct Authentication {
+    mechanism: Box<dyn ClientMechanism + Send>,
+    /// An initial response too long for the `AUTH` line, kept for the first challenge.
+    held: Option<SaslSecret>,
+    plaintext_allowed: bool,
 }
 
 /// One connection, as the sending client sees it.
@@ -178,6 +202,7 @@ pub struct Client {
     next: usize,
     accepted: Vec<Recipient>,
     refused: Vec<(Recipient, Reply)>,
+    auth: Option<Authentication>,
 }
 
 impl fmt::Debug for Client {
@@ -222,7 +247,27 @@ impl Client {
             next: 0,
             accepted: Vec::new(),
             refused: Vec::new(),
+            auth: None,
         })
+    }
+
+    /// Authenticate with `mechanism` before sending (RFC 4954), and send nothing if that cannot be done. It is
+    /// done only inside TLS. Call this before the greeting is polled.
+    pub fn authenticate(&mut self, mechanism: Box<dyn ClientMechanism + Send>) {
+        self.auth = Some(Authentication {
+            mechanism,
+            held: None,
+            plaintext_allowed: false,
+        });
+    }
+
+    /// As [`authenticate`](Self::authenticate), but also in clear. For tests and links that are protected by
+    /// other means: `PLAIN` sends the password as it is.
+    pub fn authenticate_in_clear(&mut self, mechanism: Box<dyn ClientMechanism + Send>) {
+        self.authenticate(mechanism);
+        if let Some(auth) = &mut self.auth {
+            auth.plaintext_allowed = true;
+        }
     }
 
     /// Append octets received from the transport.
@@ -337,8 +382,9 @@ impl Client {
                 self.state = State::AwaitingTls;
                 return Ok(Some(ClientEvent::StartTls));
             }
-            State::StartTls if self.config.tls == TlsPolicy::Opportunistic => self.mail()?,
+            State::StartTls if self.config.tls == TlsPolicy::Opportunistic => self.ready()?,
             State::StartTls => return Err(self.abandon(refused(Stage::StartTls, reply))),
+            State::Auth => self.auth_reply(reply)?,
             State::Mail if reply.code() == 250 => self.recipient()?,
             State::Mail => return Err(self.abandon(refused(Stage::Mail, reply))),
             State::Recipient => return self.recipient_reply(reply),
@@ -377,8 +423,78 @@ impl Client {
                 return Err(self.abandon(ClientError::TlsUnavailable));
             }
         }
-        self.mail()?;
+        self.ready()?;
         Ok(None)
+    }
+
+    /// The session is as protected as it will be: authenticate if asked to, then send.
+    fn ready(&mut self) -> Result<(), ClientError> {
+        let Some(auth) = &mut self.auth else {
+            return self.mail();
+        };
+        if !self.tls && !auth.plaintext_allowed {
+            return Err(self.abandon(ClientError::AuthNeedsTls));
+        }
+        let name = auth.mechanism.name();
+        let offered = &self.extensions.auth;
+        if !offered.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+            return Err(self.abandon(ClientError::AuthUnavailable));
+        }
+        let mechanism = String::from(name);
+        let initial = match auth.mechanism.initial_response() {
+            Ok(initial) => initial,
+            Err(e) => return Err(self.abandon(ClientError::Auth(e))),
+        };
+        // RFC 4954 section 4: an initial response that would make the command too long waits for a challenge,
+        // and one of zero length is written "=".
+        let initial = initial.and_then(|response| {
+            let wire = match response.as_bytes() {
+                [] => String::from("="),
+                octets => base64::encode(octets),
+            };
+            if "AUTH  \r\n".len() + mechanism.len() + wire.len() <= MAX_COMMAND_LINE {
+                Some(Secret::new(wire.into_bytes()))
+            } else {
+                auth.held = Some(response);
+                None
+            }
+        });
+        self.send(&Command::Auth { mechanism, initial }, State::Auth)
+    }
+
+    fn auth_reply(&mut self, reply: Reply) -> Result<(), ClientError> {
+        let Some(auth) = &mut self.auth else {
+            return Err(self.abandon(ClientError::State));
+        };
+        match reply.code() {
+            235 => match auth.mechanism.success(None) {
+                Ok(()) => self.mail(),
+                Err(e) => Err(self.abandon(ClientError::Auth(e))),
+            },
+            334 => {
+                let text = reply.lines().first().map_or("", |l| l.as_str());
+                let response = base64::decode(text.as_bytes())
+                    .map_err(|_| mxkit_sasl::Error::Syntax("challenge is not base64"))
+                    .and_then(|challenge| match auth.held.take() {
+                        Some(held) if challenge.is_empty() => Ok(held),
+                        _ => auth.mechanism.respond(&challenge),
+                    });
+                match response {
+                    Ok(response) => {
+                        let wire = base64::encode(response.as_bytes());
+                        self.output.extend_from_slice(wire.as_bytes());
+                        self.output.extend_from_slice(b"\r\n");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        // Cancel the exchange, then leave.
+                        self.output.extend_from_slice(b"*\r\n");
+                        Err(self.abandon(ClientError::Auth(e)))
+                    }
+                }
+            }
+            _ => Err(self.abandon(refused(Stage::Auth, reply))),
+        }
     }
 
     fn mail(&mut self) -> Result<(), ClientError> {

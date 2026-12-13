@@ -1,5 +1,6 @@
 //! The sending side, against scripted replies and against the crate's own server.
 
+use smtpkit::sasl::PlainClient;
 use smtpkit::{
     Client, ClientConfig, ClientError, ClientEvent, Config, DataError, Domain, Event, Mailbox,
     Outcome, Recipient, Server, Stage, TlsPolicy, Transaction,
@@ -316,4 +317,68 @@ fn server_refusals_end_the_transaction() {
         }
         assert_eq!(c.poll(), Ok(None));
     }
+}
+
+fn with_password(tls: TlsPolicy) -> Client {
+    let mut c = client(tls, transaction(&["b@foo.com"], b"hi\r\n"));
+    let plain = PlainClient::new("", "tim", "tanstaaftanstaaf").unwrap();
+    c.authenticate(Box::new(plain));
+    c
+}
+
+/// Greet a client that is inside TLS with these extensions and return what it sends.
+fn greet(c: &mut Client, extensions: &str) -> Result<String, ClientError> {
+    assert_eq!(step(c, "220 foo.com\r\n"), "EHLO bar.com\r\n");
+    c.receive(format!("250-foo.com\r\n{extensions}").as_bytes());
+    c.poll()?;
+    Ok(sent(c))
+}
+
+#[test]
+fn authenticates_before_mail_inside_tls_only() {
+    let mut c = with_password(TlsPolicy::Active);
+    let line = greet(&mut c, "250 AUTH LOGIN PLAIN\r\n").unwrap();
+    assert_eq!(line, "AUTH PLAIN AHRpbQB0YW5zdGFhZnRhbnN0YWFm\r\n");
+    assert!(!format!("{c:?}").contains("AHRpbQ"));
+    assert!(step(&mut c, "235 2.7.0 ok\r\n").starts_with("MAIL FROM:"));
+
+    // Refused: nothing is sent but QUIT.
+    let mut c = with_password(TlsPolicy::Active);
+    greet(&mut c, "250 AUTH PLAIN\r\n").unwrap();
+    c.receive(b"535 5.7.8 no\r\n");
+    let Err(ClientError::Refused(Stage::Auth, reply)) = c.poll() else {
+        panic!("not refused")
+    };
+    assert_eq!((reply.code(), sent(&mut c)), (535, "QUIT\r\n".into()));
+
+    let mut c = with_password(TlsPolicy::Active);
+    assert_eq!(
+        greet(&mut c, "250 AUTH LOGIN\r\n"),
+        Err(ClientError::AuthUnavailable)
+    );
+
+    let mut c = with_password(TlsPolicy::Never);
+    assert_eq!(
+        greet(&mut c, "250 AUTH PLAIN\r\n"),
+        Err(ClientError::AuthNeedsTls)
+    );
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+
+    // A challenge PLAIN has no answer to is cancelled.
+    let mut c = with_password(TlsPolicy::Active);
+    greet(&mut c, "250 AUTH PLAIN\r\n").unwrap();
+    c.receive(b"334 Zm9v\r\n");
+    assert!(matches!(c.poll(), Err(ClientError::Auth(_))));
+    assert_eq!(sent(&mut c), "*\r\nQUIT\r\n");
+
+    // Too long for the command line: the response waits for the empty challenge.
+    let mut c = client(TlsPolicy::Active, transaction(&["b@foo.com"], b"hi\r\n"));
+    let long = "p".repeat(400);
+    c.authenticate(Box::new(PlainClient::new("", "tim", &long).unwrap()));
+    assert_eq!(
+        greet(&mut c, "250 AUTH PLAIN\r\n").unwrap(),
+        "AUTH PLAIN\r\n"
+    );
+    let response = step(&mut c, "334 \r\n");
+    assert!(response.starts_with("AHRpbQBwcHBw"), "{response}");
 }

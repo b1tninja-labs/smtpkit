@@ -25,6 +25,8 @@ use crate::reply::Reply;
 const MAX_PENDING_INPUT: usize = 1 << 20;
 /// The smallest recipient limit RFC 5321 section 4.5.3.1.8 allows.
 const MIN_RECIPIENTS: usize = 100;
+/// RFC 4954 section 9: a server that drops a connection for failed authentication should not do so before this many.
+const MIN_AUTH_FAILURES: u32 = 3;
 
 /// What one server accepts and offers.
 #[derive(Debug, Clone)]
@@ -52,6 +54,11 @@ pub struct Config {
     pub require_auth: bool,
     /// Offer `AUTH` without TLS. RFC 4954 section 4 says a server SHOULD NOT for password mechanisms.
     pub allow_plaintext_auth: bool,
+    /// Failed authentications (535) after which the connection is closed; at least 3 (RFC 4954 section 9).
+    pub max_auth_failures: u32,
+    /// Refuse, with 554, an envelope domain that is a single label, as a submission server does (RFC 6409
+    /// section 4.2). The check is that the name has a dot; no DNS is consulted.
+    pub require_qualified_domains: bool,
     /// Offer `SMTPUTF8`. The caller must then handle UTF-8 addresses and headers.
     pub smtputf8: bool,
 }
@@ -72,18 +79,21 @@ impl Config {
             auth_mechanisms: Vec::new(),
             require_auth: false,
             allow_plaintext_auth: false,
+            max_auth_failures: MIN_AUTH_FAILURES,
+            require_qualified_domains: false,
             smtputf8: false,
         }
     }
 
-    /// A submission server with `STARTTLS` (port 587): TLS and authentication are required. For implicit TLS
-    /// (port 465) set `implicit_tls` and clear `starttls`.
+    /// A submission server with `STARTTLS` (port 587): TLS, authentication and fully qualified envelope domains
+    /// are required. For implicit TLS (port 465) set `implicit_tls` and clear `starttls`.
     #[must_use]
     pub fn submission(domain: Domain, mechanisms: &[&str]) -> Self {
         Self {
             starttls: true,
             require_tls: true,
             require_auth: true,
+            require_qualified_domains: true,
             auth_mechanisms: mechanisms.iter().map(|&m| m.into()).collect(),
             ..Self::new(domain)
         }
@@ -103,6 +113,8 @@ pub enum ConfigError {
     NoMechanism,
     /// The greeting given to [`Server::refused`] is not a 554 or 521 reply.
     Greeting,
+    /// `max_auth_failures` is below 3.
+    AuthFailureLimit,
 }
 
 impl fmt::Display for ConfigError {
@@ -113,6 +125,7 @@ impl fmt::Display for ConfigError {
             Self::Mechanism => "bad SASL mechanism list",
             Self::NoMechanism => "authentication required but no mechanism offered",
             Self::Greeting => "a refusing greeting must be 554 or 521",
+            Self::AuthFailureLimit => "authentication failure limit below 3",
         })
     }
 }
@@ -221,6 +234,7 @@ pub struct Server {
     authenticated: bool,
     transaction: Option<Transaction>,
     errors: u32,
+    auth_failures: u32,
     commands: u64,
 }
 
@@ -257,6 +271,9 @@ impl Server {
         if config.require_auth && config.auth_mechanisms.is_empty() {
             return Err(ConfigError::NoMechanism);
         }
+        if config.max_auth_failures < MIN_AUTH_FAILURES {
+            return Err(ConfigError::AuthFailureLimit);
+        }
         let mut output = Vec::new();
         output.extend_from_slice(b"220 ");
         output.extend_from_slice(config.domain.as_str().as_bytes());
@@ -272,6 +289,7 @@ impl Server {
             authenticated: false,
             transaction: None,
             errors: 0,
+            auth_failures: 0,
             commands: 0,
         })
     }
@@ -432,9 +450,17 @@ impl Server {
         if !pending || !(reply.is_transient() || reply.is_permanent()) {
             return Err(StateError);
         }
+        let failed_auth = matches!(self.state, State::Auth) && reply.code() == 535;
         self.state = State::Command;
         reply.write(&mut self.output);
         self.count_error();
+        if failed_auth {
+            self.auth_failures = self.auth_failures.saturating_add(1);
+            if self.auth_failures >= self.config.max_auth_failures && !self.is_closed() {
+                self.reply(421, Some((7, 0)), "Too many failed authentications");
+                self.close();
+            }
+        }
         Ok(())
     }
 
@@ -586,6 +612,13 @@ impl Server {
     /// A bare CR or LF, or a line with no end in sight. Nothing after it can be trusted to be a command: two
     /// parsers that disagree about line ends is how a second message is smuggled (RFC 5321 section 2.3.8).
     fn framing(&mut self, e: LineError) {
+        // RFC 4954 section 4: an over-long line of an exchange fails AUTH with 500. The rest of the line cannot be
+        // told from a command, so the connection ends here too.
+        if matches!(self.state, State::AuthLine) && matches!(e, LineError::TooLong { .. }) {
+            self.reply(500, Some((5, 6)), "Authentication exchange line too long");
+            self.close();
+            return;
+        }
         let text = match e {
             LineError::TooLong { .. } => "Line too long",
             LineError::BareCr | LineError::BareLf => "Bare CR or LF not allowed",
@@ -694,6 +727,8 @@ impl Server {
             self.error(530, (7, 0), "Must issue a STARTTLS command first");
         } else if self.config.require_auth && !self.authenticated {
             self.error(530, (7, 0), "Authentication required");
+        } else if from.as_ref().is_some_and(|m| self.unqualified(m)) {
+            self.error(554, (1, 8), "Sender domain is not fully qualified");
         } else {
             match self.mail_params(from, params) {
                 Ok(mail) => {
@@ -762,6 +797,14 @@ impl Server {
         Ok(mail)
     }
 
+    /// Whether this server refuses the mailbox's domain as a single label.
+    fn unqualified(&self, mailbox: &Mailbox) -> bool {
+        let domain = mailbox.domain();
+        self.config.require_qualified_domains
+            && !domain.is_literal()
+            && !domain.as_str().contains('.')
+    }
+
     fn recipient(&mut self, to: Recipient, params: &[Param]) -> Option<Event> {
         let Some(t) = &self.transaction else {
             self.error(503, (5, 1), "Send MAIL first");
@@ -770,6 +813,8 @@ impl Server {
         let utf8 = to.mailbox().is_some_and(|m| !m.is_ascii());
         if utf8 && !t.mail.smtputf8 {
             self.error(553, (6, 7), "Address needs SMTPUTF8");
+        } else if to.mailbox().is_some_and(|m| self.unqualified(m)) {
+            self.error(554, (1, 2), "Recipient domain is not fully qualified");
         } else if !params.is_empty() {
             self.error(555, (5, 4), "Parameter not recognized");
         } else if t.recipients.len() >= self.config.max_recipients {

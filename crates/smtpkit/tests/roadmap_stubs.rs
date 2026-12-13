@@ -22,15 +22,19 @@ fn host_bounce() {
     unimplemented!();
 }
 
+// smtp.host.auth: built, see ROADMAP.md.
+
+// smtp.host.submission: built, see ROADMAP.md.
+
 #[test]
-#[ignore = "smtp.host.auth"]
-fn host_auth() {
+#[ignore = "smtp.host.submission.headers"]
+fn submission_header_domains() {
     unimplemented!();
 }
 
 #[test]
-#[ignore = "smtp.host.submission"]
-fn host_submission() {
+#[ignore = "smtp.host.submission.relay"]
+fn submission_relay() {
     unimplemented!();
 }
 
@@ -40,11 +44,7 @@ fn host_stream() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "smtp.client.auth"]
-fn client_auth() {
-    unimplemented!();
-}
+// smtp.client.auth: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.client.pipelining"]

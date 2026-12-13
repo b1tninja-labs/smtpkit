@@ -56,6 +56,17 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8601 | Authentication-Results | Proposed Standard; text not read | written by whatever does the three above |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
 
+## Read for AUTH and submission (2026-12-12)
+
+| Section | What it governs |
+|---|---|
+| RFC 4954 §4, §6, §7, §9 (errata 5224 and three editorial) | the exchange, reply codes, `ESMTPSA`, dropping after failures |
+| RFC 6409 §4, §6, §8 | 554 for unqualified domains, 530, sender rights, `Message-ID` |
+| RFC 4616 §2 (one editorial erratum) | the `PLAIN` message and `authzid` |
+| RFC 7677 §4 | the iteration count |
+| RFC 3463 §3.2 | 5.1.2 and 5.1.8 |
+| RFC 8314 §3.3 | port 465; a submission port implements `AUTH` |
+
 ## Read for the server crate (M2, 2026-12-12)
 
 | Section | What it governs |
