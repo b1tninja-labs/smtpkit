@@ -2,18 +2,19 @@
 
 use crate::key::{Algorithm, PublicKey};
 use crate::message::{Canonicalization, Field, Message, MessageError, is_field_name};
-use crate::{MAX_SIGNED_NAMES, key, tags};
+use crate::{MAX_SIGNED_NAMES, arc, key, tags};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Range;
 use cryptokit::ed25519;
 use cryptokit::rsa::HashAlg;
 use smtpkit_lookup::{Lookup, LookupError};
 
 /// The longest `DKIM-Signature` field evaluated, in octets.
-const MAX_SIGNATURE_FIELD: usize = 16 * 1024;
+pub(crate) const MAX_SIGNATURE_FIELD: usize = 16 * 1024;
 
 /// The limits and local policy of [`verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +170,24 @@ pub struct SignatureResult {
     pub signed_fields: Vec<String>,
 }
 
+impl SignatureResult {
+    /// Before anything of the field has been read.
+    pub(crate) fn unread() -> Self {
+        Self {
+            verdict: Verdict::TempFail,
+            domain: None,
+            selector: None,
+            identity: None,
+            algorithm: None,
+            testing: false,
+            timestamp: None,
+            expiration: None,
+            unsigned_body: 0,
+            signed_fields: Vec::new(),
+        }
+    }
+}
+
 /// The results, in the order the signature fields appear.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -219,7 +238,7 @@ pub(crate) fn is_within(name: &str, parent: &str) -> bool {
     })
 }
 
-fn domain_tag(value: &[u8], labels: usize) -> Result<String, PermFail> {
+pub(crate) fn domain_tag(value: &[u8], labels: usize) -> Result<String, PermFail> {
     if !value.is_ascii() {
         return Err(PermFail::UnsupportedIdn);
     }
@@ -231,7 +250,7 @@ fn domain_tag(value: &[u8], labels: usize) -> Result<String, PermFail> {
 }
 
 /// 1 to `digits` decimal digits; a value past `u64` saturates.
-fn number(value: &[u8], digits: usize) -> Result<u64, PermFail> {
+pub(crate) fn number(value: &[u8], digits: usize) -> Result<u64, PermFail> {
     if value.is_empty() || value.len() > digits || !value.iter().all(u8::is_ascii_digit) {
         return Err(PermFail::Syntax);
     }
@@ -266,37 +285,66 @@ fn quoted_printable(value: &[u8]) -> Result<String, PermFail> {
     Ok(text)
 }
 
-fn base64(value: &[u8]) -> Result<Vec<u8>, PermFail> {
+pub(crate) fn base64(value: &[u8]) -> Result<Vec<u8>, PermFail> {
     mxkit_core::base64::decode(&tags::without_fws(value))
         .ok()
         .filter(|data| !data.is_empty())
         .ok_or(PermFail::Syntax)
 }
 
-struct Signature<'a> {
-    algorithm: Algorithm,
+/// Which field a signature was read from.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// `DKIM-Signature`.
+    Dkim,
+    /// `ARC-Message-Signature`, whose tag list starts `tags_at` octets into the value, after the instance. It has no
+    /// `v=`, and no `i=` of the DKIM kind (RFC 8617 section 4.1.2).
+    ArcMessage { tags_at: usize },
+}
+
+pub(crate) struct Signature<'a> {
+    pub(crate) algorithm: Algorithm,
     header: Canonicalization,
-    body: Canonicalization,
-    domain: String,
-    selector: String,
+    pub(crate) body: Canonicalization,
+    pub(crate) domain: String,
+    pub(crate) selector: String,
     identity_domain: String,
     names: Vec<&'a [u8]>,
-    length: Option<u64>,
+    pub(crate) length: Option<u64>,
     value: Vec<u8>,
     body_hash: Vec<u8>,
     /// The field with the value of `b=` deleted.
     unsigned: Vec<u8>,
 }
 
+/// The header and body algorithms of `c=`, `simple` where it does not say.
+fn canonicalizations(c: Option<&[u8]>) -> Result<(Canonicalization, Canonicalization), PermFail> {
+    let (mut header, mut body) = (Canonicalization::Simple, Canonicalization::Simple);
+    if let Some(c) = c {
+        let canon = |n| Canonicalization::from_name(n).ok_or(PermFail::UnsupportedCanonicalization);
+        let mut parts = c.splitn(2, |&b| b == b'/');
+        header = canon(parts.next().unwrap_or_default())?;
+        if let Some(second) = parts.next() {
+            body = canon(second)?;
+        }
+    }
+    Ok((header, body))
+}
+
 /// Section 6.1.1. Fills `result` with what it can read, then returns the signature if every check passes.
-fn read_signature<'a>(
+pub(crate) fn read_signature<'a>(
     field: &Field<'a>,
+    kind: Kind,
     result: &mut SignatureResult,
 ) -> Result<Signature<'a>, PermFail> {
     if field.raw.len() > MAX_SIGNATURE_FIELD {
         return Err(PermFail::Syntax);
     }
-    let value = field.value();
+    let tags_at = match kind {
+        Kind::Dkim => 0,
+        Kind::ArcMessage { tags_at } => tags_at,
+    };
+    let value = field.value().get(tags_at..).ok_or(PermFail::Syntax)?;
     let tags = tags::parse(value).ok_or(PermFail::Syntax)?;
     let tag = |name| tags::find(&tags, name).map(|t| t.value);
     let required = |name| tag(name).ok_or(PermFail::MissingTag);
@@ -307,8 +355,11 @@ fn read_signature<'a>(
     result.selector = selector.clone().and_then(Result::ok);
     result.algorithm = tag("a").and_then(|a| String::from_utf8(a.to_vec()).ok());
 
-    if required("v")? != b"1" {
-        return Err(PermFail::Version);
+    match kind {
+        Kind::Dkim if required("v")? != b"1" => return Err(PermFail::Version),
+        // A second instance tag.
+        Kind::ArcMessage { .. } if tag("i").is_some() => return Err(PermFail::Syntax),
+        _ => {}
     }
     let algorithm = match required("a")? {
         b"rsa-sha256" => Algorithm::Rsa,
@@ -327,6 +378,10 @@ fn read_signature<'a>(
         if names.len() >= MAX_SIGNED_NAMES || !is_field_name(name) {
             return Err(PermFail::Syntax);
         }
+        // RFC 8617 section 4.1.2: the message signature covers no ARC field.
+        if matches!(kind, Kind::ArcMessage { .. }) && arc::is_arc_field(name) {
+            return Err(PermFail::Syntax);
+        }
         names.push(name);
     }
     result.signed_fields = names
@@ -337,15 +392,7 @@ fn read_signature<'a>(
         return Err(PermFail::FromNotSigned);
     }
 
-    let (mut header, mut body) = (Canonicalization::Simple, Canonicalization::Simple);
-    if let Some(c) = tag("c") {
-        let canon = |n| Canonicalization::from_name(n).ok_or(PermFail::UnsupportedCanonicalization);
-        let mut parts = c.splitn(2, |&b| b == b'/');
-        header = canon(parts.next().unwrap_or_default())?;
-        if let Some(second) = parts.next() {
-            body = canon(second)?;
-        }
-    }
+    let (header, body) = canonicalizations(tag("c"))?;
 
     let identity = match tag("i") {
         Some(i) => quoted_printable(i)?,
@@ -378,10 +425,7 @@ fn read_signature<'a>(
         }
     }
 
-    // The whole value of `b=`, with the white space around it (section 3.7).
-    let start = field.value_start();
-    let mut unsigned = field.raw[..start + b.span.start].to_vec();
-    unsigned.extend_from_slice(&field.raw[start + b.span.end..]);
+    let unsigned = without_signature(field, tags_at, &b.span);
 
     Ok(Signature {
         algorithm,
@@ -398,24 +442,118 @@ fn read_signature<'a>(
     })
 }
 
+/// `field` with the whole value of `b=`, and the white space around it, deleted (section 3.7). `span` indexes the
+/// value from `tags_at` on.
+pub(crate) fn without_signature(field: &Field<'_>, tags_at: usize, span: &Range<usize>) -> Vec<u8> {
+    let start = field.value_start() + tags_at;
+    let mut unsigned = field.raw[..start + span.start].to_vec();
+    unsigned.extend_from_slice(&field.raw[start + span.end..]);
+    unsigned
+}
+
+/// Whether `value` signs `digest` with `key`.
+pub(crate) fn signature_is_good(key: &PublicKey, digest: &[u8; 32], value: &[u8]) -> bool {
+    match key {
+        PublicKey::Rsa(key) => key.verify_pkcs1_v15(HashAlg::Sha256, digest, value).is_ok(),
+        // PureEdDSA over the SHA-256 hash (RFC 8463 section 3).
+        PublicKey::Ed25519(key) => value
+            .try_into()
+            .is_ok_and(|value| ed25519::verify(key, digest, value).is_ok()),
+    }
+}
+
 type Answers = BTreeMap<String, Result<Vec<Vec<u8>>, LookupError>>;
 type BodyHashes = BTreeMap<(Canonicalization, Option<u64>), ([u8; 32], u64)>;
 
-struct Verification<'a, 'm, L: ?Sized> {
+pub(crate) struct Verification<'a, 'm, L: ?Sized> {
     message: &'a Message<'m>,
     now: u64,
     options: &'a VerifyOptions,
     lookup: &'a mut L,
     answers: Answers,
     bodies: BodyHashes,
+    /// The most key names asked about.
+    max_lookups: usize,
+    /// A key was not asked for because of `max_lookups`.
+    pub(crate) limit_reached: bool,
 }
 
-impl<L: Lookup + ?Sized> Verification<'_, '_, L> {
+impl<'a, 'm, L: Lookup + ?Sized> Verification<'a, 'm, L> {
+    pub(crate) fn new(
+        message: &'a Message<'m>,
+        now: u64,
+        options: &'a VerifyOptions,
+        lookup: &'a mut L,
+        max_lookups: usize,
+    ) -> Self {
+        Self {
+            message,
+            now,
+            options,
+            lookup,
+            answers: Answers::new(),
+            bodies: BodyHashes::new(),
+            max_lookups,
+            limit_reached: false,
+        }
+    }
+
     fn evaluate(&mut self, index: usize, result: &mut SignatureResult) -> Verdict {
-        let signature = match read_signature(&self.message.fields[index], result) {
-            Ok(signature) => signature,
-            Err(reason) => return Verdict::PermFail(reason),
-        };
+        match read_signature(&self.message.fields[index], Kind::Dkim, result) {
+            Ok(signature) => self.judge(index, &signature, result),
+            Err(reason) => Verdict::PermFail(reason),
+        }
+    }
+
+    /// The key records of `selector` under `domain`, each name asked once.
+    pub(crate) fn records(
+        &mut self,
+        selector: &str,
+        domain: &str,
+    ) -> Result<Vec<Vec<u8>>, Verdict> {
+        let name = format!("{selector}._domainkey.{domain}");
+        if name.len() > 253 {
+            return Err(Verdict::PermFail(PermFail::Syntax));
+        }
+        if !self.answers.contains_key(&name) && self.answers.len() >= self.max_lookups {
+            self.limit_reached = true;
+            return Err(Verdict::TempFail);
+        }
+        let lookup = &mut *self.lookup;
+        let answer = self
+            .answers
+            .entry(name)
+            .or_insert_with_key(|name| lookup.txt(name));
+        match answer {
+            Ok(records) if records.is_empty() => Err(Verdict::PermFail(PermFail::NoKey)),
+            Ok(records) => Ok(records
+                .iter()
+                .take(self.options.max_key_records)
+                .cloned()
+                .collect()),
+            Err(LookupError::Temporary) => Err(Verdict::TempFail),
+            Err(LookupError::NoSuchDomain | LookupError::BadName) => {
+                Err(Verdict::PermFail(PermFail::NoKey))
+            }
+        }
+    }
+
+    /// The hash of the whole canonical body, or of its first `length` octets, and its whole length.
+    pub(crate) fn body(&mut self, canon: Canonicalization, length: Option<u64>) -> ([u8; 32], u64) {
+        let message = self.message;
+        *self
+            .bodies
+            .entry((canon, length))
+            .or_insert_with(|| message.body_hash(canon, length))
+    }
+
+    /// The time, the key and the hashes of a signature that was read from the field at `index`.
+    pub(crate) fn judge(
+        &mut self,
+        index: usize,
+        signature: &Signature<'_>,
+        result: &mut SignatureResult,
+    ) -> Verdict {
         let skew = self.options.clock_skew;
         if result
             .timestamp
@@ -429,26 +567,13 @@ impl<L: Lookup + ?Sized> Verification<'_, '_, L> {
         {
             return Verdict::PermFail(PermFail::Expired);
         }
-        let name = format!("{}._domainkey.{}", signature.selector, signature.domain);
-        if name.len() > 253 {
-            return Verdict::PermFail(PermFail::Syntax);
-        }
-        let lookup = &mut *self.lookup;
-        let answer = self
-            .answers
-            .entry(name)
-            .or_insert_with_key(|name| lookup.txt(name));
-        let records = match answer {
-            Ok(records) if records.is_empty() => return Verdict::PermFail(PermFail::NoKey),
-            Ok(records) => records.clone(),
-            Err(LookupError::Temporary) => return Verdict::TempFail,
-            Err(LookupError::NoSuchDomain | LookupError::BadName) => {
-                return Verdict::PermFail(PermFail::NoKey);
-            }
+        let records = match self.records(&signature.selector, &signature.domain) {
+            Ok(records) => records,
+            Err(verdict) => return verdict,
         };
         let mut reason = PermFail::NoKey;
-        for record in records.iter().take(self.options.max_key_records) {
-            match self.check(index, &signature, record, result) {
+        for record in &records {
+            match self.check(index, signature, record, result) {
                 Ok(()) => return Verdict::Pass,
                 Err(e) => reason = e,
             }
@@ -472,35 +597,20 @@ impl<L: Lookup + ?Sized> Verification<'_, '_, L> {
         if record.strict_identity && signature.identity_domain != signature.domain {
             return Err(PermFail::DomainMismatch);
         }
-        let message = self.message;
-        let (digest, length) = *self
-            .bodies
-            .entry((signature.body, signature.length))
-            .or_insert_with(|| message.body_hash(signature.body, signature.length));
+        let (digest, length) = self.body(signature.body, signature.length);
         if signature.length.is_some_and(|l| l > length) {
             return Err(PermFail::BodyLengthTooLong);
         }
         if digest[..] != signature.body_hash[..] {
             return Err(PermFail::BodyHashMismatch);
         }
-        let digest = message.header_hash(
+        let digest = self.message.header_hash(
             &signature.names,
             &signature.unsigned,
             signature.header,
             Some(index),
         );
-        let good = match &key {
-            PublicKey::Rsa(key) => key
-                .verify_pkcs1_v15(HashAlg::Sha256, &digest, &signature.value)
-                .is_ok(),
-            // PureEdDSA over the SHA-256 hash (RFC 8463 section 3).
-            PublicKey::Ed25519(key) => signature
-                .value
-                .as_slice()
-                .try_into()
-                .is_ok_and(|value| ed25519::verify(key, &digest, value).is_ok()),
-        };
-        if !good {
+        if !signature_is_good(&key, &digest, &signature.value) {
             return Err(PermFail::SignatureMismatch);
         }
         result.unsigned_body = signature.length.map_or(0, |l| length - l);
@@ -525,14 +635,8 @@ pub fn verify<L: Lookup + ?Sized>(
     lookup: &mut L,
 ) -> Result<Report, MessageError> {
     let message = Message::parse(message, options.max_header_bytes, options.max_header_fields)?;
-    let mut verification = Verification {
-        message: &message,
-        now,
-        options,
-        lookup,
-        answers: Answers::new(),
-        bodies: BodyHashes::new(),
-    };
+    // `max_signatures` bounds the questions.
+    let mut verification = Verification::new(&message, now, options, lookup, usize::MAX);
     let mut report = Report::default();
     for (index, field) in message.fields.iter().enumerate() {
         if !field.is("DKIM-Signature") {
@@ -542,18 +646,7 @@ pub fn verify<L: Lookup + ?Sized>(
             report.skipped += 1;
             continue;
         }
-        let mut result = SignatureResult {
-            verdict: Verdict::TempFail,
-            domain: None,
-            selector: None,
-            identity: None,
-            algorithm: None,
-            testing: false,
-            timestamp: None,
-            expiration: None,
-            unsigned_body: 0,
-            signed_fields: Vec::new(),
-        };
+        let mut result = SignatureResult::unread();
         result.verdict = verification.evaluate(index, &mut result);
         report.signatures.push(result);
     }

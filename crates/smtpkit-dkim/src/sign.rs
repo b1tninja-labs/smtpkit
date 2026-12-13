@@ -146,19 +146,61 @@ impl From<MessageError> for SignError {
 /// Fold before a piece that would pass this column.
 const WIDTH: usize = 76;
 
-struct Folded {
-    text: String,
+/// A header field being written, folded as it grows.
+pub(crate) struct Folded {
+    pub(crate) text: String,
     column: usize,
 }
 
 impl Folded {
-    fn fold(&mut self) {
+    /// `name` is the field name with its colon.
+    pub(crate) fn new(name: &str) -> Self {
+        Self {
+            text: String::from(name),
+            column: name.len(),
+        }
+    }
+
+    /// Append the signature of `digest`, which ends the field.
+    pub(crate) fn sign(
+        mut self,
+        key: &RsaPrivateKey,
+        digest: &[u8; 32],
+    ) -> Result<String, SignError> {
+        let signature = key
+            .sign_pkcs1_v15(HashAlg::Sha256, digest)
+            .map_err(|_| SignError::Key)?;
+        let encoded = mxkit_core::base64::encode(&signature);
+        let mut rest = encoded.as_str();
+        while !rest.is_empty() {
+            if self.column >= WIDTH {
+                self.fold();
+            }
+            // Base64 is ASCII, so any index is a character boundary.
+            let (piece, after) = rest.split_at(rest.len().min(WIDTH - self.column));
+            self.push("", piece);
+            rest = after;
+        }
+        self.text.push_str("\r\n");
+        Ok(self.text)
+    }
+
+    /// The `h=` tag.
+    pub(crate) fn push_names(&mut self, names: &[&str]) {
+        for (i, name) in names.iter().enumerate() {
+            let (space, lead) = if i == 0 { (" ", "h=") } else { ("", "") };
+            let end = if i + 1 == names.len() { ';' } else { ':' };
+            self.push(space, &format!("{lead}{name}{end}"));
+        }
+    }
+
+    pub(crate) fn fold(&mut self) {
         self.text.push_str("\r\n\t");
         self.column = 1;
     }
 
     /// Append `piece`, on a new line if it does not fit; `space` separates it on the same line.
-    fn push(&mut self, space: &str, piece: &str) {
+    pub(crate) fn push(&mut self, space: &str, piece: &str) {
         if self.column + space.len() + piece.len() > WIDTH {
             self.fold();
         } else {
@@ -194,7 +236,10 @@ fn encode_identity(identity: &str, domain: &str) -> Result<String, SignError> {
 }
 
 /// The names for `h=`: every instance of each signed field, and one more of each oversigned one.
-fn names<'a>(message: &Message<'_>, options: &SignOptions<'a>) -> Result<Vec<&'a str>, SignError> {
+pub(crate) fn names<'a>(
+    message: &Message<'_>,
+    options: &SignOptions<'a>,
+) -> Result<Vec<&'a str>, SignError> {
     let count = |name: &str| message.fields.iter().filter(|f| f.is(name)).count();
     match count("From") {
         0 => return Err(SignError::NoFrom),
@@ -230,6 +275,35 @@ fn names<'a>(message: &Message<'_>, options: &SignOptions<'a>) -> Result<Vec<&'a
     Ok(names)
 }
 
+/// The checks on `d=`, `s=`, the times and the key that come before anything is signed.
+pub(crate) fn check_signer(
+    domain: &str,
+    selector: &str,
+    timestamp: Option<u64>,
+    expiration: Option<u64>,
+    key: &RsaPrivateKey,
+) -> Result<(), SignError> {
+    if !is_domain(domain, 2) {
+        return Err(SignError::Domain);
+    }
+    let query = selector.len() + "._domainkey.".len() + domain.len();
+    if !is_domain(selector, 1) || query > 253 {
+        return Err(SignError::Selector);
+    }
+    let too_large = |t: u64| t >= 1_000_000_000_000;
+    if timestamp.is_some_and(too_large)
+        || expiration.is_some_and(too_large)
+        || matches!((timestamp, expiration), (Some(t), Some(x)) if x <= t)
+    {
+        return Err(SignError::Time);
+    }
+    let bits = key.public_key().modulus_bits();
+    if !(MIN_KEY_BITS..=MAX_KEY_BITS).contains(&bits) {
+        return Err(SignError::Key);
+    }
+    Ok(())
+}
+
 /// Sign `message` with `rsa-sha256`. The result is one `DKIM-Signature` field, CRLF included, to be put before the
 /// first header field. The message must be in the form in which it will be sent (RFC 6376 section 5.3): CRLF line
 /// ends, not dot-stuffed, and with the fields that are to be signed already present.
@@ -245,38 +319,17 @@ pub fn sign(
     let SignOptions {
         domain, selector, ..
     } = *options;
-    if !is_domain(domain, 2) {
-        return Err(SignError::Domain);
-    }
-    let query = selector.len() + "._domainkey.".len() + domain.len();
-    if !is_domain(selector, 1) || query > 253 {
-        return Err(SignError::Selector);
-    }
-    let too_large = |t: u64| t >= 1_000_000_000_000;
-    if options.timestamp.is_some_and(too_large)
-        || options.expiration.is_some_and(too_large)
-        || matches!((options.timestamp, options.expiration), (Some(t), Some(x)) if x <= t)
-    {
-        return Err(SignError::Time);
-    }
+    check_signer(domain, selector, options.timestamp, options.expiration, key)?;
     let identity = options
         .identity
         .map(|i| encode_identity(i, domain))
         .transpose()?;
-    let bits = key.public_key().modulus_bits();
-    if !(MIN_KEY_BITS..=MAX_KEY_BITS).contains(&bits) {
-        return Err(SignError::Key);
-    }
     let limits = VerifyOptions::default();
     let message = Message::parse(message, limits.max_header_bytes, limits.max_header_fields)?;
     let names = names(&message, options)?;
 
     let (body_hash, _) = message.body_hash(options.body, None);
-    let start = "DKIM-Signature:";
-    let mut field = Folded {
-        text: String::from(start),
-        column: start.len(),
-    };
+    let mut field = Folded::new("DKIM-Signature:");
     field.push(" ", "v=1;");
     field.push(" ", "a=rsa-sha256;");
     let (header, body) = (options.header.name(), options.body.name());
@@ -292,31 +345,12 @@ pub fn sign(
     if let Some(x) = options.expiration {
         field.push(" ", &format!("x={x};"));
     }
-    for (i, name) in names.iter().enumerate() {
-        let (space, lead) = if i == 0 { (" ", "h=") } else { ("", "") };
-        let end = if i + 1 == names.len() { ';' } else { ':' };
-        field.push(space, &format!("{lead}{name}{end}"));
-    }
+    field.push_names(&names);
     let body_hash = mxkit_core::base64::encode(&body_hash);
     field.push(" ", &format!("bh={body_hash};"));
     field.push(" ", "b=");
 
     let signed_names: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
     let digest = message.header_hash(&signed_names, field.text.as_bytes(), options.header, None);
-    let signature = key
-        .sign_pkcs1_v15(HashAlg::Sha256, &digest)
-        .map_err(|_| SignError::Key)?;
-    let encoded = mxkit_core::base64::encode(&signature);
-    let mut rest = encoded.as_str();
-    while !rest.is_empty() {
-        if field.column >= WIDTH {
-            field.fold();
-        }
-        // Base64 is ASCII, so any index is a character boundary.
-        let (piece, after) = rest.split_at(rest.len().min(WIDTH - field.column));
-        field.push("", piece);
-        rest = after;
-    }
-    field.text.push_str("\r\n");
-    Ok(field.text)
+    field.sign(key, &digest)
 }

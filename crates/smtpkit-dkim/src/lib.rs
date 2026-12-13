@@ -10,6 +10,8 @@
 //! [`verify`] takes `rsa-sha256` and `ed25519-sha256` (RFC 8463); [`sign`] makes `rsa-sha256` only. `rsa-sha1`
 //! never verifies and RSA keys under 1024 bits are refused (RFC 8301).
 //!
+//! [`arc`] validates and makes the Authenticated Received Chain of RFC 8617 (experimental).
+//!
 //! A passing signature says nothing about header fields it does not cover, nor that the message has only one `From`
 //! field (RFC 6376 section 8.15); a consumer that shows or aligns on `From` must check that itself.
 //!
@@ -22,6 +24,7 @@
 
 extern crate alloc;
 
+pub mod arc;
 mod key;
 mod message;
 mod sign;
