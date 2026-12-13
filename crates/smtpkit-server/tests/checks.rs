@@ -1,4 +1,4 @@
-//! SPF, DKIM and DMARC on arriving mail, over loopback: a server, a DNS server made with dnskit and a client.
+//! SPF, DKIM, DMARC and ARC on arriving mail, over loopback: a server, a DNS server made with dnskit and a client.
 
 #[path = "../../smtpkit-resolver/tests/common/mod.rs"]
 mod dns;
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use cryptokit::rsa::RsaPrivateKey;
 use dnskit::wire::{Rcode, Rdata, Record};
+use smtpkit_dkim::arc::{ChainStatus, SealOptions, seal};
 use smtpkit_dkim::{SignOptions, sign};
 use smtpkit_server::driver::{Host, StopHandle};
 use smtpkit_server::policy::{Problem, Settings};
@@ -35,8 +36,20 @@ fn octets(name: &str) -> Vec<u8> {
         .collect()
 }
 
+fn key() -> RsaPrivateKey {
+    RsaPrivateKey::from_be_bytes(&octets("n"), &octets("e"), &octets("d")).unwrap()
+}
+
+/// `letter` with an ARC set of `lab.test` in front, as a forwarder that found no chain on it would add.
+fn sealed(letter: &str) -> String {
+    let results = "forwarder.lab.test; dmarc=pass header.from=other.test";
+    let options = SealOptions::new("lab.test", "sel", results, ChainStatus::None);
+    let set = seal(letter.as_bytes(), &key(), &options).unwrap();
+    format!("{set}{letter}")
+}
+
 fn signed(letter: &str) -> String {
-    let key = RsaPrivateKey::from_be_bytes(&octets("n"), &octets("e"), &octets("d")).unwrap();
+    let key = key();
     let field = sign(
         letter.as_bytes(),
         &key,
@@ -192,7 +205,8 @@ fn arriving_mail_is_checked_and_the_results_stand_above_the_trace_field() {
             "Authentication-Results: mx.example.org; spf=none smtp.helo=mail.lab.test; \
           spf=pass smtp.mailfrom=lab.test; \
           dkim=pass header.d=lab.test header.s=sel header.a=rsa-sha256; \
-          dmarc=pass header.from=lab.test"
+          dmarc=pass header.from=lab.test; \
+          arc=none"
         ]
     );
     let at = |name| message.find(name).unwrap();
@@ -230,6 +244,41 @@ fn a_dmarc_failure_is_recorded_and_the_mail_kept_unless_the_settings_say_reject(
         refuses
             .send("a@lab.test", &signed(LETTER))
             .starts_with("250")
+    );
+}
+
+#[test]
+fn an_arc_chain_is_recorded_and_does_not_override_dmarc() {
+    let letter = sealed("From: <a@other.test>\r\nSubject: s\r\n\r\nHi.\r\n");
+    let dns = zones();
+
+    let records = Running::start(&format!("resolver {}\n", dns.address));
+    assert!(records.send("a@other.test", &letter).starts_with("250"));
+    let found = results(&records.only());
+    assert!(found[0].contains("dmarc=fail (p=reject)"), "{found:?}");
+    assert!(
+        found[0].ends_with("; arc=pass smtp.remote-ip=127.0.0.1 header.oldest-pass=0"),
+        "{found:?}"
+    );
+
+    // A passing chain is not a reason to take what the author domain says to refuse.
+    let refuses = Running::start(&format!("resolver {}\ndmarc reject\n", dns.address));
+    assert!(
+        refuses
+            .send("a@other.test", &letter)
+            .starts_with("550 5.7.1")
+    );
+    assert_eq!(refuses.delivered(), Vec::<String>::new());
+
+    // A chain that fails is recorded, and is no reason to refuse either.
+    let broken = sealed(&signed(LETTER)).replace("Hi.", "Ho.");
+    assert!(records.send("a@other.test", &broken).starts_with("250"));
+    assert!(
+        records.delivered().iter().any(|m| results(m)[0].ends_with(
+            "; arc=fail (message signature: body hash did not verify) smtp.remote-ip=127.0.0.1"
+        )),
+        "{:?}",
+        records.delivered()
     );
 }
 

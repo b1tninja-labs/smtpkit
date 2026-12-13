@@ -1,13 +1,18 @@
-//! SPF, DKIM and DMARC on mail that arrives from elsewhere, written as `Authentication-Results` (RFC 8601), and the
-//! removal of fields that claim to be this host's own (RFC 8601 section 5).
+//! SPF, DKIM, DMARC and ARC on mail that arrives from elsewhere, written as `Authentication-Results` (RFC 8601), and
+//! the removal of fields that claim to be this host's own (RFC 8601 section 5).
+//!
+//! The ARC result is recorded and nothing else: a chain that passes is no reason here to accept what DMARC would have
+//! refused, since that takes trusting its sealers (RFC 8617 section 7.2.1) and there is no list of them.
 //!
 //! Everything written into the field that came from the message or the DNS is first held to a small alphabet, and
 //! left out when it does not fit.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use smtpkit_dkim::arc::{ChainStatus, ValidateOptions};
 use smtpkit_dkim::{PermFail, SignatureResult, Verdict, VerifyOptions};
 use smtpkit_dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
 use smtpkit_lookup::{Lookup, LookupError};
@@ -164,6 +169,8 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
         comment,
         &[("header.from", evaluation.author_domain.as_deref())],
     ));
+    // Last, so that a long chain cannot use up the time the other checks have. It does not feed the decision below.
+    results.extend(arc(lookup, client.timestamp, subject));
 
     // A message without one author is the way round DMARC that RFC 9989 section 11.5 warns of.
     let several_authors = matches!(
@@ -236,6 +243,30 @@ fn dkim<L: Lookup>(
         .filter_map(|s| s.domain.clone())
         .collect();
     (passed, unchecked)
+}
+
+/// The `arc` result (RFC 8617 section 6); none when the message cannot be split into fields, so that it is not
+/// known whether it has a chain.
+fn arc<L: Lookup>(lookup: &mut L, now: u64, subject: &Subject<'_>) -> Option<String> {
+    let options = ValidateOptions::default();
+    let found = smtpkit_dkim::arc::validate(subject.content, now, &options, lookup).ok()?;
+    let comment = match found.failure {
+        Some(why) => format!(" ({why})"),
+        None if found.testing => " (test key)".to_owned(),
+        None => String::new(),
+    };
+    let mut out = format!("arc={}{comment}", found.status.as_str());
+    if found.status != ChainStatus::None {
+        // An IPv6 address holds colons, which a value may only do inside quotes (RFC 2045 section 5.1).
+        let peer = subject.peer.to_canonical();
+        let quote = if peer.is_ipv6() { "\"" } else { "" };
+        // Writing to a String cannot fail.
+        let _ = write!(out, "\r\n\t smtp.remote-ip={quote}{peer}{quote}");
+    }
+    if let Some(oldest) = found.oldest_pass {
+        let _ = write!(out, "\r\n\t header.oldest-pass={oldest}");
+    }
+    Some(out)
 }
 
 /// The result codes of RFC 8601 section 2.7.1.
@@ -465,6 +496,30 @@ mod tests {
             ],
         );
         assert_eq!(info, "spf=none\r\n\t header.d=good.test");
+    }
+
+    #[test]
+    fn an_ipv6_peer_is_quoted_in_the_arc_result() {
+        let subject = |content| Subject {
+            hostname: "mx.example.org",
+            peer: "2001:db8::1".parse().unwrap(),
+            helo: "a.test",
+            mail_from: None,
+            mail_from_domain: None,
+            content,
+            now: UNIX_EPOCH,
+        };
+        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        assert_eq!(
+            arc(&mut dns, 0, &subject(b"From: a@b.test\r\n\r\n")).as_deref(),
+            Some("arc=none")
+        );
+        assert_eq!(
+            arc(&mut dns, 0, &subject(b"ARC-Seal: i=1; a=x\r\n\r\n")).as_deref(),
+            Some("arc=fail (incomplete or repeated ARC set)\r\n\t smtp.remote-ip=\"2001:db8::1\"")
+        );
+        // What cannot be split into fields may or may not have a chain.
+        assert_eq!(arc(&mut dns, 0, &subject(b"not a field\r\n")), None);
     }
 
     #[test]

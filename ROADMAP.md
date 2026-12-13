@@ -124,9 +124,10 @@ The first use is hosting a server that receives mail, so the order is server fir
 
 Asked for by the owner on 2026-12-12. SPF (`smtpkit-spf`), DKIM with RSA (`smtpkit-dkim`) and DMARC
 (`smtpkit-dmarc`) are built as libraries with no I/O, asking their DNS questions through `smtpkit-lookup`;
-`smtpkit-resolver` answers them with `dnskit`. The server runs them on arriving mail when a `resolver` is configured
-(`docs/config.md`). Status of each RFC was read with `rfc_info`; for an open row a section number is where to start
-reading, and the text and errata are to be read before it is built. Next: ARC and reports.
+`smtpkit-resolver` answers them with `dnskit`. ARC validation and sealing are in `smtpkit-dkim` (`arc`); no chain
+made by another implementation has been tried against either. The server runs the checks on arriving mail when a
+`resolver` is configured (`docs/config.md`). Status of each RFC was read with `rfc_info`; for an open row a section
+number is where to start reading, and the text and errata are to be read before it is built. Next: reports.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
@@ -144,8 +145,10 @@ reading, and the text and errata are to be read before it is built. Next: ARC an
 | [ok] | `mail.host.sign`: what a submitter sends is signed with the key of its `From` domain, when `From` is their own address; the signature survives the smarthost. | RFC 6376 §5 | `crates/smtpkit-server/tests/relay.rs::mail_for_elsewhere_goes_through_the_smarthost_inside_tls` |
 | [open] | `mail.dmarc.aggregate`: aggregate reports are produced and sent to the addresses a domain publishes. | RFC 9990 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_aggregate` |
 | [open] | `mail.dmarc.failure`: failure reports are produced, if the owner wants them at all: they carry message data. | RFC 9991; RFC 9989 §10.2 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_failure` |
-| [open] | `mail.arc.verify`: an ARC chain on a received message is validated and recorded. | RFC 8617 §5 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_arc_verify` |
-| [open] | `mail.arc.seal`: a message this host passes on is sealed with its assessment. | RFC 8617 §5 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_arc_seal` |
+| [ok] | `mail.arc.verify`: an ARC chain is validated with no I/O, within 50 sets, a bounded header block and at most 100 key lookups. | RFC 8617 §4, §5.2 (experimental) | `crates/smtpkit-dkim/tests/arc.rs::a_change_to_any_earlier_field_breaks_a_seal` |
+| [ok] | `mail.arc.seal`: the library adds an ARC set holding the caller's assessment and chain status; the server does not call it. | RFC 8617 §5.1 (experimental) | `crates/smtpkit-dkim/tests/arc.rs::what_is_sealed_validates_hop_after_hop` |
+| [ok] | `mail.host.arc`: the ARC result of arriving mail is recorded in `Authentication-Results` where checks are configured, and changes nothing about what DMARC refuses. | RFC 8617 §6, §7.2.1 (experimental) | `crates/smtpkit-server/tests/checks.rs::an_arc_chain_is_recorded_and_does_not_override_dmarc` |
+| [open] | `mail.host.arc.seal`: a message this host passes on is sealed with its assessment. It passes on submitted mail only, which is not checked today. | RFC 8617 §5.1, §7.1 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_host_arc_seal` |
 | [open] | `mail.eai`: SPF, DKIM and DMARC use the right form of internationalized domain names. | RFC 8616 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_eai` |
 | [open] | `mail.mtasts`: a recipient domain's MTA-STS policy is honoured when sending. | RFC 8461 (text read only in §1) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_mtasts` |
 | [open] | `mail.dane`: DANE TLSA records are honoured when sending, from validated DNSSEC answers only. | RFC 7672 (text read only in §1) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dane` |

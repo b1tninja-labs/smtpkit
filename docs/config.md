@@ -131,8 +131,8 @@ accounts to people you would trust with that.
 
 ## Checking senders
 
-With one or more `resolver` lines, mail that arrives on `listen` and `listen-tls` is checked with SPF, DKIM and DMARC,
-and the outcome is written above the `Received` field:
+With one or more `resolver` lines, mail that arrives on `listen` and `listen-tls` is checked with SPF, DKIM, DMARC
+and ARC, and the outcome is written above the `Received` field:
 
 ```text
 Authentication-Results: mx.example.org;
@@ -145,8 +145,15 @@ Authentication-Results: mx.example.org;
 	 header.s=2026
 	 header.a=rsa-sha256;
 	dmarc=pass
-	 header.from=example.net
+	 header.from=example.net;
+	arc=none
 ```
+
+For a message that carries an ARC chain (RFC 8617, experimental) the last result reads, for example, `arc=pass
+smtp.remote-ip=192.0.2.1 header.oldest-pass=0`, or `arc=fail` with the reason in a comment. It is recorded and nothing
+more: a chain that passes does not rescue a message `dmarc reject` refuses, since there is no setting that names
+sealers to trust, and a chain that fails is treated as no chain. A chain has at most 50 sets and can cost up to 100
+key lookups, within the minute allowed for one message. The server adds no ARC fields of its own.
 
 A resolver is an address and port, `resolver 127.0.0.1:53`, at most eight. Its answers are not DNSSEC validated, so it
 should run on this host or on a network you control. Submitted mail is not checked: its sender has authenticated.

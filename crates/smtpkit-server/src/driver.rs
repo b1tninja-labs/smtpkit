@@ -858,8 +858,8 @@ impl Connection<'_> {
         names
     }
 
-    /// Check SPF, DKIM and DMARC, for mail from elsewhere when resolvers are configured. A submitter has been
-    /// authenticated already.
+    /// Check SPF, DKIM, DMARC and ARC, for mail from elsewhere when resolvers are configured. A submitter has
+    /// been authenticated already.
     fn assess_sender(
         &self,
         message: &Message,

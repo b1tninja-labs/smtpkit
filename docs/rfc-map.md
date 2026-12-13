@@ -103,3 +103,21 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 9989 | `smtpkit-server`, what to do on a failure | §5.4 | |
 | 6376 | `smtpkit-server`, what is signed on submission | §5 | |
 | 9520, 7686, 6761, 6762 | `smtpkit-resolver`, through dnskit's stub resolver | 9520 §3.1, §3.2; 7686 §2; 6761 §6.3, §6.4; 6762 §3 | |
+
+## Read for ARC (2026-12-13)
+
+RFC 8617, The Authenticated Received Chain (ARC) Protocol: Experimental, current. No verified errata; two reported
+(7910: `FWS` for `CFWS` before the message signature's instance, not followed, comments are read; 8357: a missing
+reference).
+
+| RFC | For | Sections read | What it decided |
+|---|---|---|---|
+| 8617 | `smtpkit-dkim`, `arc` | §3, §4, §5, §9, §11, appendix B | the three fields, instances 1 to 50, the validator's steps, what each seal covers, `cv=fail` |
+| 8617 | `smtpkit-server` | §6, §7.2, §10 | the `arc` method, `smtp.remote-ip`, `header.oldest-pass`; no override of DMARC |
+| 5322 | `smtpkit-dkim`, `arc` | §3.2.2 (no errata) | comments around the instance tag |
+| 8601, 2045 | `smtpkit-server` | 8601 §2.2; 2045 §5.1, `tspecials` by grep | an IPv6 address is a quoted value |
+
+Choices where the text leaves room: `ed25519-sha256` is accepted as in DKIM, though RFC 8617 does not mention it; a
+message signature with unsigned body under `l=` does not verify; one naming an ARC field in `h=` does not either; the
+instance tag must come first, as the ABNF has it. No ARC chain from another implementation has been tested, and the
+example of appendix B cannot be, having no keys.

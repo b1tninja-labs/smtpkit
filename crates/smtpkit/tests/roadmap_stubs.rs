@@ -114,15 +114,11 @@ fn mail_dmarc_failure() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "mail.arc.verify"]
-fn mail_arc_verify() {
-    unimplemented!();
-}
+// mail.arc.verify, mail.arc.seal, mail.host.arc: built, see ROADMAP.md.
 
 #[test]
-#[ignore = "mail.arc.seal"]
-fn mail_arc_seal() {
+#[ignore = "mail.host.arc.seal"]
+fn mail_host_arc_seal() {
     unimplemented!();
 }
 

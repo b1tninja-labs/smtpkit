@@ -17,8 +17,8 @@ With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port. 
 submissions on ports 587 and 465, and with a smarthost configured it queues what they send elsewhere and passes it
 on over verified TLS.
 
-**Not ready to be trusted on the public internet.** There is no spam filtering, the SPF, DKIM and DMARC checks
-are new and have met only a loopback DNS server, and the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
+**Not ready to be trusted on the public internet.** There is no spam filtering, the SPF, DKIM, DMARC and ARC
+checks are new and have met only a loopback DNS server, and the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
 on loopback only; sending on was tried against a Python `ssl` (OpenSSL) peer over TLS 1.3 and 1.2, and against no real
 smarthost. It expects `../mxkit`, `../cryptokit`, `../certpath`, `../dnskit` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
 
@@ -56,12 +56,14 @@ only inside TLS.
 With a `dkim` key configured, what your users submit from that domain is signed.
 
 With a `resolver` configured, the server checks arriving mail and writes `Authentication-Results`; it rejects on a
-DMARC policy only if told to (`docs/config.md`). The checks are libraries with no I/O:
+DMARC policy only if told to (`docs/config.md`). An ARC chain is validated and its result recorded; a passing chain
+does not soften DMARC. The checks are libraries with no I/O:
 
 | Crate | What it does | Not yet |
 |---|---|---|
 | `smtpkit-spf` | SPF evaluation (RFC 7208) | internationalized domains must already be A-labels |
 | `smtpkit-dkim` | DKIM verification with `rsa-sha256` and `ed25519-sha256`, signing with `rsa-sha256` | Ed25519 signing; RSA signing has no blinding |
+| `smtpkit-dkim`, `arc` | ARC validation and sealing (RFC 8617, experimental) | the server seals nothing; untried against other implementations |
 | `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports; full IDNA normalization |
 
 They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with

@@ -89,7 +89,7 @@ pub struct DkimSettings {
     pub key: PathBuf,
 }
 
-/// SPF, DKIM and DMARC on mail that arrives from elsewhere.
+/// SPF, DKIM, DMARC and ARC on mail that arrives from elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckSettings {
     /// The recursive resolvers to ask, in the order to try them.
