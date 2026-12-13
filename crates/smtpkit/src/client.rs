@@ -1,8 +1,12 @@
 //! The sending side of one mail transaction on one connection, as a sans-I/O state machine.
 //!
 //! Push what arrived with [`Client::receive`], call [`Client::poll`] until it returns `Ok(None)`, then send
-//! [`Client::take_output`]. Commands are sent one at a time; `PIPELINING` is not used yet. Timeouts are the
-//! caller's (RFC 5321 section 4.5.3.2).
+//! [`Client::take_output`]. Timeouts are the caller's (RFC 5321 section 4.5.3.2).
+//!
+//! Where the server offers `PIPELINING` (RFC 2920), `MAIL`, the `RCPT`s and `DATA` go out together, at most
+//! [`PIPELINE_WINDOW`] octets before their replies are waited for, so that a caller that writes all of it before
+//! reading cannot be held by a full window (section 3.1). Replies are matched by counting them. Everything else is
+//! sent one command at a time.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -19,6 +23,9 @@ use crate::dsn::{MailDsn, RcptDsn};
 use crate::ehlo::Extensions;
 use crate::param::Param;
 use crate::reply::{Reply, ReplyError, ReplyParser};
+
+/// Most octets of commands sent ahead of their replies.
+pub const PIPELINE_WINDOW: usize = 4096;
 
 /// What to do about TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +184,10 @@ enum State {
     Recipient,
     Data,
     Content,
+    /// `MAIL` was refused with commands behind it: this many of their replies are still to come.
+    Drain(usize),
+    /// A lone dot ended a `DATA` that should have been refused.
+    EmptyData,
     Quit,
     Done,
 }
@@ -200,7 +211,11 @@ pub struct Client {
     extensions: Extensions,
     utf8: bool,
     eight_bit: bool,
+    /// Recipients whose reply has been read.
     next: usize,
+    /// Envelope commands written: an `RCPT` for each recipient, then `DATA`.
+    written: usize,
+    mail_refused: Option<Reply>,
     accepted: Vec<Recipient>,
     refused: Vec<(Recipient, Reply)>,
     auth: Option<Authentication>,
@@ -248,6 +263,8 @@ impl Client {
             utf8,
             eight_bit,
             next: 0,
+            written: 0,
+            mail_refused: None,
             accepted: Vec::new(),
             refused: Vec::new(),
             auth: None,
@@ -399,9 +416,24 @@ impl Client {
             State::StartTls if self.config.tls == TlsPolicy::Opportunistic => self.ready()?,
             State::StartTls => return Err(self.abandon(refused(Stage::StartTls, reply))),
             State::Auth => self.auth_reply(reply)?,
-            State::Mail if reply.code() == 250 => self.recipient()?,
-            State::Mail => return Err(self.abandon(refused(Stage::Mail, reply))),
+            State::Mail if reply.code() == 250 => self.proceed()?,
+            State::Mail => self.mail_reply(reply)?,
             State::Recipient => return self.recipient_reply(reply),
+            State::Drain(left) => self.drain(left, &reply)?,
+            // Every recipient was refused and `DATA`, sent ahead, was not.
+            State::Data if self.accepted.is_empty() => {
+                if reply.code() == 354 {
+                    self.lone_dot();
+                } else {
+                    return self.all_refused().map(Some);
+                }
+            }
+            State::EmptyData => {
+                return match self.mail_refused.take() {
+                    Some(mail) => Err(self.abandon(refused(Stage::Mail, mail))),
+                    None => self.all_refused().map(Some),
+                };
+            }
             State::Data if reply.code() == 354 => {
                 write_data(&self.transaction.content, MAX_TEXT_LINE, &mut self.output)
                     .map_err(|e| self.fail(ClientError::Content(e)))?;
@@ -549,34 +581,133 @@ impl Client {
             }
         }
         let from = self.transaction.from.clone();
-        self.send(&Command::Mail { from, params }, State::Mail)
+        self.state = State::Mail;
+        self.group(Some(Command::Mail { from, params }))
     }
 
-    /// Ask for the next recipient, or go on to `DATA`.
-    fn recipient(&mut self) -> Result<(), ClientError> {
-        match self.transaction.recipients.get(self.next) {
-            Some(to) => {
-                let mut params = Vec::new();
-                if let Some(dsn) = self
-                    .recipient_dsn
-                    .get(self.next)
-                    .filter(|_| self.extensions.dsn)
-                {
-                    if let Some(notify) = dsn.notify {
-                        params.push(Param::new("NOTIFY", &notify.to_string()));
-                    }
-                    if let Some(orcpt) = &dsn.orcpt {
-                        params.push(Param::new("ORCPT", orcpt.as_str()));
-                    }
-                }
-                let command = Command::Rcpt {
-                    to: to.clone(),
-                    params,
-                };
-                self.send(&command, State::Recipient)
+    /// The `RCPT` of the recipient at `index`, or `DATA` past the last.
+    fn envelope_command(&self, index: usize) -> Command {
+        let Some(to) = self.transaction.recipients.get(index) else {
+            return Command::Data;
+        };
+        let mut params = Vec::new();
+        if let Some(dsn) = self
+            .recipient_dsn
+            .get(index)
+            .filter(|_| self.extensions.dsn)
+        {
+            if let Some(notify) = dsn.notify {
+                params.push(Param::new("NOTIFY", &notify.to_string()));
             }
-            None => self.send(&Command::Data, State::Data),
+            if let Some(orcpt) = &dsn.orcpt {
+                params.push(Param::new("ORCPT", orcpt.as_str()));
+            }
         }
+        Command::Rcpt {
+            to: to.clone(),
+            params,
+        }
+    }
+
+    /// Write `first`, or else the next envelope command not yet written; with `PIPELINING`, as many after it as
+    /// the window holds.
+    fn group(&mut self, first: Option<Command>) -> Result<(), ClientError> {
+        let start = self.output.len();
+        if let Some(command) = first {
+            command
+                .write(&mut self.output, self.utf8)
+                .map_err(|e| self.abandon(ClientError::Command(e)))?;
+            if !self.extensions.pipelining {
+                return Ok(());
+            }
+        }
+        while !self.data_written() {
+            let command = self.envelope_command(self.written);
+            let before = self.output.len();
+            command
+                .write(&mut self.output, self.utf8)
+                .map_err(|e| self.abandon(ClientError::Command(e)))?;
+            if before > start && self.output.len() - start > PIPELINE_WINDOW {
+                self.output.truncate(before);
+                break;
+            }
+            self.written += 1;
+            if !self.extensions.pipelining {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Await the next reply of the envelope, writing its command if that has not been done.
+    fn proceed(&mut self) -> Result<(), ClientError> {
+        self.state = if self.next < self.transaction.recipients.len() {
+            State::Recipient
+        } else {
+            State::Data
+        };
+        if self.next >= self.written {
+            self.group(None)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn data_written(&self) -> bool {
+        self.written > self.transaction.recipients.len()
+    }
+
+    /// `MAIL` was refused.
+    fn mail_reply(&mut self, reply: Reply) -> Result<(), ClientError> {
+        // After 421 the server says no more.
+        if self.written == 0 || reply.code() == 421 {
+            return Err(self.abandon(refused(Stage::Mail, reply)));
+        }
+        self.mail_refused = Some(reply);
+        self.state = State::Drain(self.written);
+        Ok(())
+    }
+
+    /// Read a reply to a command sent behind a refused `MAIL` (RFC 2920 section 3.1: all are checked).
+    fn drain(&mut self, left: usize, reply: &Reply) -> Result<(), ClientError> {
+        let Some(mail) = self.mail_refused.clone() else {
+            return Err(self.abandon(ClientError::State));
+        };
+        if reply.code() == 421 {
+            return Err(self.fail(refused(Stage::Mail, mail)));
+        }
+        let data = left == 1 && self.data_written();
+        if data && reply.code() == 354 {
+            if !self.accepted.is_empty() {
+                // Recipients without a sender: ending the data could send them something, so nothing more is said.
+                return Err(self.fail(refused(Stage::Mail, mail)));
+            }
+            self.lone_dot();
+            return Ok(());
+        }
+        if !data {
+            if let Some(to) = self.transaction.recipients.get(self.next) {
+                if reply.is_positive() {
+                    self.accepted.push(to.clone());
+                }
+                self.next += 1;
+            }
+        }
+        if left == 1 {
+            return Err(self.abandon(refused(Stage::Mail, mail)));
+        }
+        self.state = State::Drain(left - 1);
+        Ok(())
+    }
+
+    fn lone_dot(&mut self) {
+        self.output.extend_from_slice(b".\r\n");
+        self.state = State::EmptyData;
+    }
+
+    fn all_refused(&mut self) -> Result<ClientEvent, ClientError> {
+        self.send(&Command::Quit, State::Quit)?;
+        Ok(ClientEvent::AllRefused(core::mem::take(&mut self.refused)))
     }
 
     fn recipient_reply(&mut self, reply: Reply) -> Result<Option<ClientEvent>, ClientError> {
@@ -591,12 +722,14 @@ impl Client {
             }
         }
         self.next += 1;
-        if self.next == self.transaction.recipients.len() && self.accepted.is_empty() {
-            self.send(&Command::Quit, State::Quit)?;
-            let refused = core::mem::take(&mut self.refused);
-            return Ok(Some(ClientEvent::AllRefused(refused)));
+        // With `DATA` already on its way its reply has to be read first.
+        if self.next == self.transaction.recipients.len()
+            && self.accepted.is_empty()
+            && !self.data_written()
+        {
+            return self.all_refused().map(Some);
         }
-        self.recipient()?;
+        self.proceed()?;
         Ok(None)
     }
 }

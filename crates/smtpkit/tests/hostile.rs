@@ -137,6 +137,8 @@ fn garbage_never_panics() {
                 &b"220 x\r\n"[..],
                 b"250 x\r\n",
                 b"250-x\r\n250 STARTTLS\r\n",
+                b"250-x\r\n250 PIPELINING\r\n",
+                b"250 x\r\n250 x\r\n354 x\r\n",
                 b"354 x\r\n",
                 b"550 x\r\n",
             ];

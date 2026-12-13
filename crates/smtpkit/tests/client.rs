@@ -3,8 +3,8 @@
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
     Client, ClientConfig, ClientError, ClientEvent, Config, DataError, Domain, EnvelopeId, Event,
-    MailDsn, Mailbox, Notify, OriginalRecipient, Outcome, RcptDsn, Recipient, Return, Server,
-    Stage, TlsPolicy, Transaction,
+    MailDsn, Mailbox, Notify, OriginalRecipient, Outcome, PIPELINE_WINDOW, RcptDsn, Recipient,
+    Return, Server, Stage, TlsPolicy, Transaction,
 };
 
 fn transaction(recipients: &[&str], content: &[u8]) -> Transaction {
@@ -418,4 +418,138 @@ fn delivery_status_requests_are_sent_only_where_offered() {
         // Nothing was asked for the second.
         assert_eq!(step(&mut c, "250 OK\r\n"), "RCPT TO:<b@foo.com>\r\n");
     }
+}
+
+/// A client that has greeted a server offering `PIPELINING`, and what it sent then.
+fn pipelining(recipients: &[&str]) -> (Client, String) {
+    let mut c = plain(transaction(recipients, b"hi\r\n"));
+    step(&mut c, "220 ready\r\n");
+    let group = step(&mut c, "250-foo.com\r\n250 PIPELINING\r\n");
+    (c, group)
+}
+
+fn quit_and_close(c: &mut Client) {
+    assert_eq!(sent(c), "QUIT\r\n");
+    c.receive(b"221 bye\r\n");
+    assert_eq!(c.poll(), Ok(Some(ClientEvent::Closed)));
+}
+
+#[test]
+fn commands_are_grouped_and_every_reply_is_checked() {
+    let (mut c, group) = pipelining(&["a@foo.com", "b@foo.com", "c@foo.com"]);
+    assert_eq!(
+        group,
+        "MAIL FROM:<Smith@bar.com>\r\nRCPT TO:<a@foo.com>\r\nRCPT TO:<b@foo.com>\r\n\
+         RCPT TO:<c@foo.com>\r\nDATA\r\n"
+    );
+    // Counted, not matched by code or text: a multiline refusal is one reply.
+    assert_eq!(
+        step(
+            &mut c,
+            "250 OK\r\n250 OK\r\n550-no\r\n550 such\r\n250 OK\r\n"
+        ),
+        ""
+    );
+    assert_eq!(step(&mut c, "354 go\r\n"), "hi\r\n.\r\n");
+    c.receive(b"250 queued\r\n");
+    let Ok(Some(ClientEvent::Delivered(outcome))) = c.poll() else {
+        panic!("not delivered");
+    };
+    let to = |all: &[Recipient]| all.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(to(&outcome.accepted), ["a@foo.com", "c@foo.com"]);
+    assert_eq!(outcome.refused.len(), 1);
+    assert_eq!(outcome.refused[0].0.to_string(), "b@foo.com");
+}
+
+#[test]
+fn a_data_accepted_without_a_recipient_gets_a_lone_dot() {
+    for (answer, then) in [("554 no recipients\r\n", ""), ("354 go\r\n", ".\r\n")] {
+        let (mut c, _) = pipelining(&["a@foo.com", "b@foo.com"]);
+        c.receive(b"250 OK\r\n550 no\r\n550 no\r\n");
+        assert_eq!(c.poll(), Ok(None), "the reply to DATA is awaited");
+        assert_eq!(sent(&mut c), "");
+        c.receive(answer.as_bytes());
+        if !then.is_empty() {
+            assert_eq!(c.poll(), Ok(None));
+            assert_eq!(sent(&mut c), then);
+            c.receive(b"250 nothing sent\r\n");
+        }
+        let Ok(Some(ClientEvent::AllRefused(all))) = c.poll() else {
+            panic!("not refused");
+        };
+        assert_eq!(all.len(), 2);
+        quit_and_close(&mut c);
+    }
+}
+
+#[test]
+fn a_refused_sender_is_reported_after_the_whole_group_is_read() {
+    let refused = |c: &mut Client| {
+        matches!(
+            c.poll(),
+            Err(ClientError::Refused(Stage::Mail, reply)) if reply.code() == 550
+        )
+    };
+    let (mut c, _) = pipelining(&["a@foo.com", "b@foo.com"]);
+    c.receive(b"550 not you\r\n503 no\r\n503 no\r\n");
+    assert_eq!(c.poll(), Ok(None));
+    c.receive(b"503 no\r\n");
+    assert!(refused(&mut c));
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+
+    // A server that takes DATA all the same gets a lone dot when it took nobody.
+    let (mut c, _) = pipelining(&["a@foo.com"]);
+    c.receive(b"550 not you\r\n503 no\r\n354 go\r\n");
+    assert_eq!(c.poll(), Ok(None));
+    assert_eq!(sent(&mut c), ".\r\n");
+    c.receive(b"250 nothing\r\n");
+    assert!(refused(&mut c));
+
+    // And nothing at all when it says it took somebody.
+    let (mut c, _) = pipelining(&["a@foo.com"]);
+    c.receive(b"550 not you\r\n250 OK\r\n354 go\r\n");
+    assert!(refused(&mut c));
+    assert_eq!(sent(&mut c), "");
+}
+
+#[test]
+fn a_421_ends_a_group_at_once() {
+    for (replies, stage) in [
+        ("421 closing\r\n", Stage::Mail),
+        ("250 OK\r\n421 closing\r\n", Stage::Recipient),
+        ("250 OK\r\n250 OK\r\n250 OK\r\n421 closing\r\n", Stage::Data),
+    ] {
+        let (mut c, _) = pipelining(&["a@foo.com", "b@foo.com"]);
+        c.receive(replies.as_bytes());
+        assert!(
+            matches!(c.poll(), Err(ClientError::Refused(at, _)) if at == stage),
+            "{replies}"
+        );
+    }
+}
+
+#[test]
+fn a_group_fits_the_window() {
+    let names: Vec<String> = (0..300).map(|i| format!("user{i:04}@foo.com")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (mut c, mut group) = pipelining(&names);
+    let (mut recipients, mut groups, mut first) = (0, 0, true);
+    loop {
+        assert!(group.len() <= PIPELINE_WINDOW, "{}", group.len());
+        let commands = group.matches("\r\n").count();
+        recipients += group.matches("RCPT TO:").count();
+        groups += 1;
+        // Nothing more is sent until every reply of the group has been read.
+        c.receive("250 OK\r\n".repeat(commands - 1).as_bytes());
+        assert_eq!(c.poll(), Ok(None));
+        assert_eq!(sent(&mut c), "");
+        if group.ends_with("DATA\r\n") {
+            break;
+        }
+        first = false;
+        group = step(&mut c, "250 OK\r\n");
+    }
+    assert!(!first && groups > 1);
+    assert_eq!(recipients, 300);
+    assert_eq!(step(&mut c, "354 go\r\n"), "hi\r\n.\r\n");
 }

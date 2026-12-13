@@ -41,7 +41,8 @@ pub use address::{
     AddressError, Domain, MAX_DOMAIN, MAX_LABEL, MAX_LOCAL_PART, MAX_PATH, Mailbox, Recipient,
 };
 pub use client::{
-    Client, ClientConfig, ClientError, ClientEvent, Outcome, Stage, TlsPolicy, Transaction,
+    Client, ClientConfig, ClientError, ClientEvent, Outcome, PIPELINE_WINDOW, Stage, TlsPolicy,
+    Transaction,
 };
 pub use command::{
     Command, CommandError, MAX_AUTH_LINE, MAX_COMMAND_LINE, MAX_EXTENDED_COMMAND_LINE, MAX_PARAMS,

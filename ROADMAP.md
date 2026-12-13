@@ -12,7 +12,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 |---|---|---|
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
 | M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost with delivery reports; no streaming |
-| M3 | the sending client, one transaction | built except pipelining |
+| M3 | the sending client, one transaction | built |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | open |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
 | M6 | SPF, DKIM, DMARC, ARC, MTA-STS, DANE and the reports around them | open |
@@ -103,7 +103,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.client.requirements`: `SMTPUTF8`, `8BITMIME` and `SIZE` are checked before `MAIL`, `HELO` is the fallback, and content with bare CR or LF is never sent. | RFC 6531 §3.2; RFC 6152 §2; RFC 1870 §6; RFC 5321 §4.1.1.4 | `crates/smtpkit/tests/client.rs::client_requirements_and_fallback` |
 | [ok] | `smtp.client.refusals`: a refusal or a 421 at any stage ends the transaction with that stage and reply. | RFC 5321 §4.3.2 | `crates/smtpkit/tests/client.rs::server_refusals_end_the_transaction` |
 | [ok] | `smtp.client.auth`: `AUTH` with any `mxkit-sasl` mechanism, only inside TLS by default, and nothing is sent when it fails. | RFC 4954 §4 | `crates/smtpkit/tests/client.rs::authenticates_before_mail_inside_tls_only` |
-| [open] | `smtp.client.pipelining`: commands are grouped when offered, every reply checked. | RFC 2920 §3.1 | `crates/smtpkit/tests/roadmap_stubs.rs::client_pipelining` |
+| [ok] | `smtp.client.pipelining`: commands are grouped when offered, within a window, every reply checked. | RFC 2920 §3.1 | `crates/smtpkit/tests/client.rs::commands_are_grouped_and_every_reply_is_checked` |
 
 ## M4 further extensions
 

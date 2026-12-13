@@ -51,7 +51,7 @@ Anything you do not accept is refused. `STARTTLS` and `AUTH` are handed to you a
 `Client::new(ClientConfig { name, tls }, Transaction { from, recipients, content })`, then `receive`, `poll`,
 `take_output` until `ClientEvent::Closed`. `Client::authenticate` takes a mechanism from `smtpkit::sasl` and uses it
 only inside TLS. `Client::request_notifications` sends `RET`, `ENVID`, `NOTIFY` and `ORCPT` to a server that offers
-`DSN`; a `Server` offers it where `Config::dsn` is set.
+`DSN`; a `Server` offers it where `Config::dsn` is set. The client groups commands where the server offers `PIPELINING`.
 
 ## Sender authentication
 

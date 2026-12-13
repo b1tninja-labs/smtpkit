@@ -42,11 +42,7 @@ fn host_stream() {
 
 // smtp.client.auth: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.client.pipelining"]
-fn client_pipelining() {
-    unimplemented!();
-}
+// smtp.client.pipelining: built, see ROADMAP.md.
 
 // smtp.ext.dsn: built, see ROADMAP.md.
 

@@ -10,7 +10,7 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 1035 | Domain names | text not read beyond one line | | not checked | label limit of 63 octets (§2.3.4, by grep) | M1 |
 | 1870 | Message Size Declaration | Internet Standard 10, current | obsoletes 1653 | none | §3 to §6: `SIZE`, what counts, 452 and 552 | M1, M3 |
 | 6152 | 8-bit MIME Transport | Internet Standard 71, current | obsoletes 1652 | none verified (one rejected) | §2: `BODY=7BIT` and `8BITMIME` | M1, M3 |
-| 2920 | Command Pipelining | Internet Standard 60, current | obsoletes 2197 | none | §3: server ordering (M1), client grouping (open) | M1, M3 |
+| 2920 | Command Pipelining | Internet Standard 60, current | obsoletes 2197 | none | §3: server ordering, client grouping and its window | M1, M3 |
 | 2034 | Returning Enhanced Error Codes | Proposed Standard, current | | none | §4, §5: the code on every 2xx, 4xx, 5xx line except greeting and `EHLO`/`HELO` | M1 |
 | 3463 | Enhanced Mail System Status Codes | Draft Standard, current | obsoletes 1893; updated by 3886, 4468, 4865, 4954, 5248 | none verified (one held, a typo) | §2, §3: syntax and codes | M1 |
 | 5248 | Registry for enhanced status codes | BCP 138, current | updates 3463, 4468, 4954 | none verified (one on file); text not read | the registry; `5.6.7` is taken from RFC 6531 | M1 |
