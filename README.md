@@ -19,7 +19,8 @@ on over verified TLS.
 
 **Not ready to be trusted on the public internet.** No SPF, DKIM, DMARC or spam filtering;
 the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
-on loopback only. It expects `../mxkit`, `../cryptokit`, `../certpath` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
+on loopback only; sending on was tried against a Python `ssl` (OpenSSL) peer over TLS 1.3 and 1.2, and against no real
+smarthost. It expects `../mxkit`, `../cryptokit`, `../certpath` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
 
 ## Receiving, in your own program
 
