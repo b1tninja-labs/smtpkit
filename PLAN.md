@@ -39,7 +39,7 @@ The owner, 2026-12-12: "yes i think a python sibling / or optional feature using
 |---|---|
 | TLS server | `tlskit`, used; reviewed once, unaudited (D1) |
 | SASL for submission | `mxkit-sasl`, used: `PLAIN` in both directions |
-| MX lookup, DNS | only for sending and for SPF, DKIM, DMARC; later |
+| DNS | `smtpkit-resolver` over `dnskit`; `MX` delivery to other domains is later |
 | Message parsing | `mxkit-message`, not needed to receive and store |
 
 ## Not in scope
@@ -48,7 +48,7 @@ The owner, 2026-12-12: "yes i think a python sibling / or optional feature using
   one smarthost.
 - Delivery to each domain's `MX` hosts.
 - IMAP and POP3 access to stored mail (`imapkit`, `pop3kit`).
-- MTA-STS, DANE, TLS reporting, SPF, DKIM, DMARC, spam filtering (`docs/rfc-map.md`, D5).
+- In the protocol crate, SPF, DKIM and DMARC (their own crates, D5). MTA-STS, DANE, TLS reporting, spam filtering.
 - The obsolete `SEND`, `SOML`, `SAML` and `TURN`.
 
 ## Threats

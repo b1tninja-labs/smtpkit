@@ -28,6 +28,16 @@ name = "cryptokit"
 version = "0.1.0"
 
 [[package]]
+name = "cryptokit"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
+
+[[package]]
+name = "dnskit"
+version = "0.1.1"
+
+[[package]]
 name = "mxkit-core"
 version = "0.1.0"
 
@@ -42,7 +52,7 @@ dependencies = [
 name = "mxkit-sasl"
 version = "0.1.0"
 dependencies = [
- "cryptokit",
+ "cryptokit 0.1.0",
  "mxkit-core",
 ]
 
@@ -57,9 +67,43 @@ dependencies = [
 name = "smtpkit"
 version = "0.1.0"
 dependencies = [
- "cryptokit",
+ "cryptokit 0.1.0",
  "mxkit-core",
  "mxkit-sasl",
+]
+
+[[package]]
+name = "smtpkit-dkim"
+version = "0.1.0"
+dependencies = [
+ "cryptokit 0.1.0",
+ "mxkit-core",
+ "smtpkit-lookup",
+]
+
+[[package]]
+name = "smtpkit-dmarc"
+version = "0.1.0"
+dependencies = [
+ "smtpkit-lookup",
+]
+
+[[package]]
+name = "smtpkit-lookup"
+version = "0.1.0"
+
+[[package]]
+name = "smtpkit-resolver"
+version = "0.1.0"
+dependencies = [
+ "cryptokit 0.1.0",
+ "dnskit",
+ "smtpkit-dkim",
+ "smtpkit-dmarc",
+ "smtpkit-lookup",
+ "smtpkit-spf",
+ "tlskit",
+ "tlskit-io",
 ]
 
 [[package]]
@@ -76,8 +120,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "smtpkit-spf"
+version = "0.1.0"
+dependencies = [
+ "smtpkit-lookup",
+]
+
+[[package]]
 name = "tlskit"
 version = "0.2.0"
+dependencies = [
+ "cryptokit 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
 
 [[package]]
 name = "tlskit-io"

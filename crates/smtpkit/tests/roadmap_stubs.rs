@@ -94,27 +94,23 @@ fn mail_iprev() {
     unimplemented!();
 }
 
+// mail.spf: built, see ROADMAP.md.
+
+// mail.dkim.verify: built, see ROADMAP.md.
+
+// mail.dkim.sign: built, see ROADMAP.md.
+
 #[test]
-#[ignore = "mail.spf"]
-fn mail_spf() {
+#[ignore = "mail.host.sign"]
+fn mail_host_sign() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "mail.dkim.verify"]
-fn mail_dkim_verify() {
-    unimplemented!();
-}
+// mail.dmarc: built, see ROADMAP.md.
 
 #[test]
-#[ignore = "mail.dkim.sign"]
-fn mail_dkim_sign() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "mail.dmarc"]
-fn mail_dmarc() {
+#[ignore = "mail.host.checks"]
+fn mail_host_checks() {
     unimplemented!();
 }
 

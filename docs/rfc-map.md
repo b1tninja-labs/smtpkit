@@ -50,10 +50,7 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8461 | MTA-STS | Proposed Standard; no verified errata, four reported; §1 read | a sending MTA's policy, fetched over DNS and HTTPS: belongs in a delivery agent with a resolver and HTTP client, which then asks `Client` for `TlsPolicy::Required` and checks the certificate |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
 | 8460 | SMTP TLS Reporting | Proposed Standard; text not read | reporting by the sending MTA, later than both of the above |
-| 7208 | SPF | Proposed Standard; text not read | receipt policy needing DNS; a separate crate (ROADMAP D5) |
-| 6376 | DKIM | Internet Standard 76; text not read | message signatures needing DNS and crypto; separate (D5) |
-| 9989 | DMARC | Proposed Standard, obsoletes 7489 and 9091; text not read | built on SPF and DKIM; separate (D5) |
-| 8601 | Authentication-Results | Proposed Standard; text not read | written by whatever does the three above |
+| 8601 | Authentication-Results | Proposed Standard; text not read | written by the server when it runs the SPF, DKIM and DMARC checks (`mail.results`) |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
 
 ## Read for relaying (2026-12-12)
@@ -90,3 +87,16 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | RFC 5321 §6.3 | loop detection, at least 100 `Received` fields |
 | RFC 5321 §4.5.3.2, §7.8 | timeouts and limits |
 | RFC 4291 §2.5.1, §2.5.5.2 | grouping IPv6 peers, mapped IPv4 |
+
+## Read for sender authentication (2026-12-13)
+
+| RFC | For | Sections read | Errata that changed the code |
+|---|---|---|---|
+| 7208 | `smtpkit-spf` | §2 to §8, §11, §12, appendix A | 4001, 4453 (held), 6216, 4751 (reported) |
+| 8616 | `smtpkit-spf`, `smtpkit-dkim` | §4, §5 | |
+| 6376 | `smtpkit-dkim` | §2.8, §2.11, §3, §5.3 to §5.6, §6, §8 | 5252, 8998, 5070, 5839, 3017 (held) |
+| 8301 | `smtpkit-dkim` | §3 | |
+| 8463 | `smtpkit-dkim` | §3 to §6, appendix A | |
+| 8058 | `smtpkit-dkim`, the fields signed by default | §4 | |
+| 9989 | `smtpkit-dmarc` | §3.2, §4.4 to §4.10, §5.3, §5.4, §7 to §9, §11, appendices A and B | 9295 (held); 9235, 9236, 9237 (rejected) |
+| 1034, 1035, 2181, 2308, 3596, 5452, 6604, 6891, 7505, 7766 | `smtpkit-resolver` | 1034 §3.6.2; 1035 §3.5, §5.1; 2181 §9; 2308 §2; 3596 §2.5; 5452 §9; 6604 §3; 6891 §7; 7505 §3; 7766 §5 | |

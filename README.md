@@ -17,10 +17,10 @@ With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port. 
 submissions on ports 587 and 465, and with a smarthost configured it queues what they send elsewhere and passes it
 on over verified TLS.
 
-**Not ready to be trusted on the public internet.** No SPF, DKIM, DMARC or spam filtering;
+**Not ready to be trusted on the public internet.** The server runs no SPF, DKIM, DMARC or spam checks;
 the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
 on loopback only; sending on was tried against a Python `ssl` (OpenSSL) peer over TLS 1.3 and 1.2, and against no real
-smarthost. It expects `../mxkit`, `../cryptokit`, `../certpath` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
+smarthost. It expects `../mxkit`, `../cryptokit`, `../certpath`, `../dnskit` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
 
 ## Receiving, in your own program
 
@@ -50,6 +50,19 @@ Anything you do not accept is refused. `STARTTLS` and `AUTH` are handed to you a
 `Client::new(ClientConfig { name, tls }, Transaction { from, recipients, content })`, then `receive`, `poll`,
 `take_output` until `ClientEvent::Closed`. `Client::authenticate` takes a mechanism from `smtpkit::sasl` and uses it
 only inside TLS.
+
+## Sender authentication
+
+Libraries with no I/O, not yet called by the server:
+
+| Crate | What it does | Not yet |
+|---|---|---|
+| `smtpkit-spf` | SPF evaluation (RFC 7208) | internationalized domains must already be A-labels |
+| `smtpkit-dkim` | DKIM signing and verification with `rsa-sha256` | Ed25519; signing has no RSA blinding |
+| `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports; full IDNA normalization |
+
+They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
+`dnskit`, from resolvers you name; it does not validate DNSSEC.
 
 ## Documents
 

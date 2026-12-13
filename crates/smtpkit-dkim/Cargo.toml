@@ -1,0 +1,16 @@
+[package]
+name = "smtpkit-dkim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DKIM signing and verification (RFC 6376), with no I/O."
+publish = false
+
+[dependencies]
+cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["sha2", "rsa", "bignum"] }
+mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
+smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
+
+[lints]
+workspace = true

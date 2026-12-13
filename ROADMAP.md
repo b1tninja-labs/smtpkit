@@ -122,20 +122,25 @@ The first use is hosting a server that receives mail, so the order is server fir
 
 ## M6 sender authentication and reporting
 
-Asked for by the owner on 2026-12-12. None is built. Status of each RFC was read with `rfc_info` that day; a section
-number is where to start reading, and the text and errata are to be read before a row is built. These checks need a
-DNS resolver (`dnskit`) and signatures, so they go in a crate of their own (D5), fed by what the server hands over;
-the rows move there with their stubs. `cryptokit` has no Ed25519 yet, which `mail.dkim.verify` needs. Order:
-results, SPF, DKIM verify, DMARC, then signing before any mail is sent to other domains, then ARC and reports.
+Asked for by the owner on 2026-12-12. SPF (`smtpkit-spf`), DKIM with RSA (`smtpkit-dkim`) and DMARC
+(`smtpkit-dmarc`) are built as libraries with no I/O, asking their DNS questions through `smtpkit-lookup`;
+`smtpkit-resolver` answers them with `dnskit`. **The server calls none of them yet.** Status of each RFC was read with
+`rfc_info`; for an open row a section number is where to start reading, and the text and errata are to be read before
+it is built. `cryptokit` has no Ed25519 yet, which `mail.dkim.ed25519` needs. Order for the rest: results and the
+server's checks, then signing before any mail is sent to other domains, then ARC and reports.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [open] | `mail.results`: the outcome of each check is written as `Authentication-Results`, and incoming fields that claim this host's name are removed first. | RFC 8601 §2, §4, §5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_results` |
 | [open] | `mail.iprev`: the peer address is checked against its reverse and forward names. | RFC 8601 §3 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_iprev` |
-| [open] | `mail.spf`: SPF is evaluated for the `HELO` and `MAIL FROM` identities, within its lookup limits, and recorded. | RFC 7208 §4, §5, §8, §9 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_spf` |
-| [open] | `mail.dkim.verify`: DKIM signatures are verified, `rsa-sha1` and short RSA keys refused, `ed25519-sha256` included. | RFC 6376 §6; RFC 8301; RFC 8463 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dkim_verify` |
-| [open] | `mail.dkim.sign`: submitted and relayed mail is signed with the sending domain's key. | RFC 6376 §5; RFC 8301; RFC 8463 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dkim_sign` |
-| [open] | `mail.dmarc`: the policy of the author domain is found by the DNS tree walk, identifier alignment applied to SPF and DKIM, and the published handling honoured or recorded. | RFC 9989 §4.4, §4.10, §5.3, §5.4 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc` |
+| [ok] | `mail.resolver`: DNS questions go to configured resolvers over UDP, then TCP when truncated; replies that do not match the query are ignored; nothing is DNSSEC validated. | RFC 5452 §9; RFC 7766 §5 | `crates/smtpkit-resolver/tests/hostile.rs::wrong_id_is_ignored` |
+| [ok] | `mail.spf`: SPF is evaluated for the `HELO` and `MAIL FROM` identities, within its lookup limits. | RFC 7208 §4, §5, §8 | `crates/smtpkit-spf/tests/rules.rs::ten_terms_that_query_are_the_limit_across_recursion` |
+| [ok] | `mail.dkim.verify`: `rsa-sha256` signatures are verified; `rsa-sha1` and short RSA keys are refused. | RFC 6376 §6; RFC 8301 §3 | `crates/smtpkit-dkim/tests/vectors.rs::rfc_8463_rsa_signature_verifies_and_ed25519_is_unsupported` |
+| [open] | `mail.dkim.ed25519`: `ed25519-sha256` signatures are verified; today they are reported as unsupported. | RFC 8463 §3, §4 | `crates/smtpkit-dkim/tests/roadmap_stubs.rs::mail_dkim_ed25519` |
+| [ok] | `mail.dkim.sign`: a message is signed with a given RSA key, and verifies in every canonicalization. | RFC 6376 §5; RFC 8301 §3 | `crates/smtpkit-dkim/tests/sign.rs::round_trips_in_every_canonicalization` |
+| [ok] | `mail.dmarc`: the policy of the author domain is found by the DNS tree walk, identifier alignment applied to SPF and DKIM, and the published handling returned. | RFC 9989 §4.4, §4.10, §5.3 | `crates/smtpkit-dmarc/tests/tree_walk.rs::appendix_b_4_2_deep_example` |
+| [open] | `mail.host.checks`: the server checks SPF, DKIM and DMARC on what it receives, and records or honours the outcome. | RFC 9989 §5.3, §5.4 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_host_checks` |
+| [open] | `mail.host.sign`: submitted and relayed mail is signed with the sending domain's key. | RFC 6376 §5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_host_sign` |
 | [open] | `mail.dmarc.aggregate`: aggregate reports are produced and sent to the addresses a domain publishes. | RFC 9990 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_aggregate` |
 | [open] | `mail.dmarc.failure`: failure reports are produced, if the owner wants them at all: they carry message data. | RFC 9991; RFC 9989 §10.2 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dmarc_failure` |
 | [open] | `mail.arc.verify`: an ARC chain on a received message is validated and recorded. | RFC 8617 §5 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_arc_verify` |
@@ -153,10 +158,9 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
 ## Open owner decisions
 
 - **D1, TLS for a server on the internet.** `STARTTLS` and implicit TLS are built. `tlskit`'s server engines had one
-  hostile-input review on 2026-12-12; its fixes (denial of service before the handshake among them) are `ebd8cc9` on
-  `tlskit`'s local `main`, merged that day at the owner's approval and **not pushed**, so a fresh clone does not have
-  them. No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
-  Recommendation: push `tlskit` when ready, use an ECDSA key, and treat TLS here as opportunistic transport
+  hostile-input review on 2026-12-12; its fixes (denial of service before the handshake among them) are on
+  `tlskit`'s `main`, pushed (`3247377`). No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
+  Recommendation: use an ECDSA key, and treat TLS here as opportunistic transport
   encryption, not proof of anything.
 - **D10, outbound mail (smarthost built 2026-12-12, as approved).** Submitted mail for other domains goes through one
   configured smarthost, which needs no DNS lookups or signing here. Delivering directly to each domain's MX would need
@@ -172,11 +176,10 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
 - **D4, leniency for deployed clients.** Refused today: a space after `FROM:` or `TO:`, an underscore in the `EHLO`
   name. Both are common enough in the field that a hosted server may lose mail or users (not measured).
   Recommendation: stay strict until a real client is refused, then add one named switch.
-- **D5, where MX, SPF, DKIM and DMARC go.** None is in this library. MX lookup is only needed to send to other
-  domains (`dnskit`, later). Checking SPF (RFC 7208), DKIM (RFC 6376) and DMARC (RFC 9989) on receipt needs DNS
-  and signature verification and works on the message and the peer address the server already hands over.
-  Recommendation: a later, separate crate, needed before the hosted server is trusted with public mail; say so in
-  its documentation until then.
+- **D5, where MX, SPF, DKIM and DMARC go (built as recommended, 2026-12-13).** In crates beside this library:
+  `smtpkit-spf`, `smtpkit-dkim`, `smtpkit-dmarc`, `smtpkit-lookup` and `smtpkit-resolver`. The hosted server does not
+  call them yet (`mail.host.checks`), and should not be trusted with public mail until it does. MX lookup for sending
+  is still only needed to deliver to other domains (D10).
 - **D6, the web interface (decided by the owner, 2026-12-12).** A webmail in Python served through `rustgi`, a sibling
   project (`../mxweb`), after the server path. No crate here depends on Python. No administration interface is planned.
 - **D7, durability on Windows.** File contents are flushed; the rename and new directories are not, because the

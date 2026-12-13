@@ -1,0 +1,397 @@
+//! The Author Domain: the one domain of the `From` field (RFC 9989 §5.3.1), read with the syntax of RFC 5322 §3.4 and
+//! §4.4, the groups of RFC 6854 §2.1 and the UTF-8 of RFC 6532 §3.2.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::name;
+
+/// The longest `From` field body read, unfolded, in octets.
+pub const MAX_FROM: usize = 8192;
+
+/// Where the Author Domain comes from.
+#[derive(Clone, Copy, Debug)]
+pub enum Author<'a> {
+    /// The header section of the message, with CRLF line ends. Anything after the first empty line is not read.
+    Header(&'a [u8]),
+    /// The body of every `From` field of the message (what follows the colon), folded or not. All of them must be
+    /// given: a second one is an error.
+    Fields(&'a [&'a [u8]]),
+    /// A domain the caller has already extracted, for instance one of [`AuthorError::MultipleDomains`].
+    Domain(&'a str),
+}
+
+/// Why a message has no single Author Domain. RFC 9989 §5.3.1 ends DMARC processing for such a message, and §11.5
+/// warns that it is a way round DMARC which the receiver has to handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorError {
+    /// The header section has a bare CR or LF, or a line that is not a field.
+    MalformedHeader,
+    /// There is no `From` field.
+    MissingFrom,
+    /// There is more than one `From` field.
+    MultipleFromFields,
+    /// The `From` field body is longer than [`MAX_FROM`].
+    TooLong,
+    /// The `From` field body is not an address list.
+    Syntax,
+    /// The `From` field names no address: an empty group.
+    NoDomain,
+    /// An address has a domain literal, not a domain name.
+    DomainLiteral,
+    /// The domain of an address is not a domain name.
+    InvalidDomain,
+    /// The addresses have different domains, listed in order of first appearance. A receiver may evaluate each with
+    /// [`Author::Domain`] and apply the strictest policy among those that fail (RFC 9989 §11.5), limiting how many.
+    MultipleDomains(Vec<String>),
+}
+
+impl fmt::Display for AuthorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MalformedHeader => "malformed header section",
+            Self::MissingFrom => "no From field",
+            Self::MultipleFromFields => "more than one From field",
+            Self::TooLong => "From field too long",
+            Self::Syntax => "malformed From field",
+            Self::NoDomain => "From field without an address",
+            Self::DomainLiteral => "From address with a domain literal",
+            Self::InvalidDomain => "From address with an invalid domain",
+            Self::MultipleDomains(_) => "From field with more than one domain",
+        })
+    }
+}
+
+impl core::error::Error for AuthorError {}
+
+/// The Author Domain, as lower-case A-labels.
+///
+/// # Errors
+///
+/// See [`AuthorError`].
+pub fn author_domain(author: Author<'_>) -> Result<String, AuthorError> {
+    match author {
+        Author::Header(header) => from_value(&from_field(header)?),
+        Author::Fields([]) => Err(AuthorError::MissingFrom),
+        Author::Fields([value]) => from_value(&unfold(value)?),
+        Author::Fields(_) => Err(AuthorError::MultipleFromFields),
+        Author::Domain(domain) => name::normalize(domain).ok_or(AuthorError::InvalidDomain),
+    }
+}
+
+/// The unfolded body of the only `From` field of a header section.
+fn from_field(header: &[u8]) -> Result<Vec<u8>, AuthorError> {
+    let mut rest = header;
+    let mut from: Option<Vec<u8>> = None;
+    let mut in_from = false;
+    let mut any = false;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|&b| b == b'\r' || b == b'\n');
+        let line = &rest[..end.unwrap_or(rest.len())];
+        rest = match end {
+            None => &[],
+            Some(at) if rest[at..].starts_with(b"\r\n") => &rest[at + 2..],
+            Some(_) => return Err(AuthorError::MalformedHeader),
+        };
+        if line.is_empty() {
+            break;
+        }
+        let body = if matches!(line[0], b' ' | b'\t') {
+            if !any {
+                return Err(AuthorError::MalformedHeader);
+            }
+            line
+        } else {
+            let colon = line
+                .iter()
+                .position(|&b| b == b':')
+                .ok_or(AuthorError::MalformedHeader)?;
+            // The obsolete syntax allows white space before the colon (RFC 5322 §4.5), and such a field still counts.
+            let mut field = &line[..colon];
+            while let [head @ .., b' ' | b'\t'] = field {
+                field = head;
+            }
+            if field.is_empty() || !field.iter().all(u8::is_ascii_graphic) {
+                return Err(AuthorError::MalformedHeader);
+            }
+            any = true;
+            in_from = field.eq_ignore_ascii_case(b"from");
+            if in_from {
+                if from.is_some() {
+                    return Err(AuthorError::MultipleFromFields);
+                }
+                from = Some(Vec::new());
+            }
+            &line[colon + 1..]
+        };
+        if let (true, Some(value)) = (in_from, from.as_mut()) {
+            if value.len() + body.len() > MAX_FROM {
+                return Err(AuthorError::TooLong);
+            }
+            value.extend_from_slice(body);
+        }
+    }
+    from.ok_or(AuthorError::MissingFrom)
+}
+
+/// Remove the folding from one field body, and its final CRLF if it has one.
+fn unfold(value: &[u8]) -> Result<Vec<u8>, AuthorError> {
+    let mut rest = value.strip_suffix(b"\r\n").unwrap_or(value);
+    // Folding adds two octets a line, each with at least one octet of white space.
+    if rest.len() > MAX_FROM * 3 {
+        return Err(AuthorError::TooLong);
+    }
+    let mut out = Vec::new();
+    while let Some((&byte, tail)) = rest.split_first() {
+        match byte {
+            b'\r' if matches!(tail, [b'\n', b' ' | b'\t', ..]) => rest = &tail[1..],
+            b'\r' | b'\n' => return Err(AuthorError::Syntax),
+            _ => {
+                out.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    if out.len() > MAX_FROM {
+        return Err(AuthorError::TooLong);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Atom(&'a str),
+    Quoted,
+    Literal,
+    Special(char),
+}
+
+fn is_atext(c: char) -> bool {
+    !c.is_ascii() && !c.is_control()
+        || c.is_ascii_alphanumeric()
+        || "!#$%&'*+-/=?^_`{|}~".contains(c)
+}
+
+/// The tokens of an unfolded structured field body, with white space and comments dropped.
+fn tokens(text: &str) -> Result<Vec<Token<'_>>, AuthorError> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            ' ' | '\t' => {}
+            '(' => {
+                let mut depth = 1_usize;
+                while depth > 0 {
+                    match chars.next().ok_or(AuthorError::Syntax)?.1 {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        '\\' => {
+                            chars.next().ok_or(AuthorError::Syntax)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            '"' => {
+                loop {
+                    match chars.next().ok_or(AuthorError::Syntax)?.1 {
+                        '"' => break,
+                        '\\' => {
+                            chars.next().ok_or(AuthorError::Syntax)?;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(Token::Quoted);
+            }
+            '[' => {
+                loop {
+                    match chars.next().ok_or(AuthorError::Syntax)?.1 {
+                        ']' => break,
+                        '[' => return Err(AuthorError::Syntax),
+                        '\\' => {
+                            chars.next().ok_or(AuthorError::Syntax)?;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(Token::Literal);
+            }
+            '<' | '>' | '@' | ',' | ';' | ':' | '.' => out.push(Token::Special(c)),
+            c if is_atext(c) => {
+                let mut end = at + c.len_utf8();
+                while let Some((next, c)) = chars.next_if(|&(_, c)| is_atext(c)) {
+                    end = next + c.len_utf8();
+                }
+                out.push(Token::Atom(&text[at..end]));
+            }
+            _ => return Err(AuthorError::Syntax),
+        }
+    }
+    Ok(out)
+}
+
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
+    at: usize,
+    domains: Vec<String>,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<Token<'a>> {
+        self.tokens.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        let token = self.peek();
+        self.at += 1;
+        token
+    }
+
+    fn eat(&mut self, special: char) -> bool {
+        let found = self.peek() == Some(Token::Special(special));
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    fn expect(&mut self, special: char) -> Result<(), AuthorError> {
+        if self.eat(special) {
+            Ok(())
+        } else {
+            Err(AuthorError::Syntax)
+        }
+    }
+
+    /// A `mailbox`, or a `group` if `groups` allows one.
+    fn address(&mut self, groups: bool) -> Result<(), AuthorError> {
+        let start = self.at;
+        while matches!(
+            self.peek(),
+            Some(Token::Atom(_) | Token::Quoted | Token::Special('.'))
+        ) {
+            self.at += 1;
+        }
+        let words = &self.tokens[start..self.at];
+        let phrase = !matches!(words.first(), Some(Token::Special(_)));
+        // local-part = word *("." word)
+        let local = words.len() % 2 == 1
+            && words
+                .iter()
+                .enumerate()
+                .all(|(i, t)| (*t == Token::Special('.')) == (i % 2 == 1));
+        let empty = words.is_empty();
+        match self.next() {
+            Some(Token::Special('<')) if phrase => self.angle(),
+            Some(Token::Special('@')) if local => self.domain(true),
+            Some(Token::Special(':')) if groups && phrase && !empty => self.group(),
+            _ => Err(AuthorError::Syntax),
+        }
+    }
+
+    /// What follows `<`, with the obsolete route that is to be ignored.
+    fn angle(&mut self) -> Result<(), AuthorError> {
+        if matches!(self.peek(), Some(Token::Special('@' | ','))) {
+            while self.eat(',') {}
+            self.expect('@')?;
+            self.domain(false)?;
+            while self.eat(',') {
+                if self.eat('@') {
+                    self.domain(false)?;
+                }
+            }
+            self.expect(':')?;
+        }
+        let mut word = false;
+        loop {
+            match self.next() {
+                Some(Token::Atom(_) | Token::Quoted) if !word => word = true,
+                Some(Token::Special('.')) if word => word = false,
+                Some(Token::Special('@')) if word => break,
+                _ => return Err(AuthorError::Syntax),
+            }
+        }
+        self.domain(true)?;
+        self.expect('>')
+    }
+
+    /// A `domain`; `keep` is false for those of a route.
+    fn domain(&mut self, keep: bool) -> Result<(), AuthorError> {
+        let mut text = String::new();
+        match self.next() {
+            Some(Token::Atom(atom)) => text.push_str(atom),
+            Some(Token::Literal) if keep => return Err(AuthorError::DomainLiteral),
+            Some(Token::Literal) => return Ok(()),
+            _ => return Err(AuthorError::Syntax),
+        }
+        while self.eat('.') {
+            let Some(Token::Atom(atom)) = self.next() else {
+                return Err(AuthorError::Syntax);
+            };
+            text.push('.');
+            text.push_str(atom);
+        }
+        if keep {
+            let domain = name::normalize(&text).ok_or(AuthorError::InvalidDomain)?;
+            if !self.domains.contains(&domain) {
+                self.domains.push(domain);
+            }
+        }
+        Ok(())
+    }
+
+    fn group(&mut self) -> Result<(), AuthorError> {
+        loop {
+            while self.eat(',') {}
+            if self.eat(';') {
+                return Ok(());
+            }
+            self.address(false)?;
+            if !self.eat(',') {
+                return self.expect(';');
+            }
+        }
+    }
+
+    fn address_list(&mut self) -> Result<(), AuthorError> {
+        let mut any = false;
+        loop {
+            while self.eat(',') {}
+            if self.peek().is_none() {
+                return if any {
+                    Ok(())
+                } else {
+                    Err(AuthorError::Syntax)
+                };
+            }
+            self.address(true)?;
+            any = true;
+            if self.peek().is_some() {
+                self.expect(',')?;
+            }
+        }
+    }
+}
+
+fn from_value(value: &[u8]) -> Result<String, AuthorError> {
+    if value.len() > MAX_FROM {
+        return Err(AuthorError::TooLong);
+    }
+    let text = core::str::from_utf8(value).map_err(|_| AuthorError::Syntax)?;
+    if text.contains(['\0', '\r', '\n']) {
+        return Err(AuthorError::Syntax);
+    }
+    let mut parser = Parser {
+        tokens: tokens(text)?,
+        at: 0,
+        domains: Vec::new(),
+    };
+    parser.address_list()?;
+    match parser.domains.len() {
+        0 => Err(AuthorError::NoDomain),
+        1 => parser.domains.pop().ok_or(AuthorError::NoDomain),
+        _ => Err(AuthorError::MultipleDomains(parser.domains)),
+    }
+}

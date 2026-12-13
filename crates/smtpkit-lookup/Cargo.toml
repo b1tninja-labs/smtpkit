@@ -1,0 +1,14 @@
+[package]
+name = "smtpkit-lookup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The DNS questions mail authentication asks, as a trait, with no I/O."
+publish = false
+
+[dependencies]
+
+
+[lints]
+workspace = true

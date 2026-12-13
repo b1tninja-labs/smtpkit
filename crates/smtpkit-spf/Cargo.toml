@@ -1,0 +1,14 @@
+[package]
+name = "smtpkit-spf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sender Policy Framework evaluation (RFC 7208), with no I/O."
+publish = false
+
+[dependencies]
+smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
+
+[lints]
+workspace = true
