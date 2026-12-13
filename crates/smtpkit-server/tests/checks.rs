@@ -1,10 +1,10 @@
-//! SPF, DKIM, DMARC and ARC on arriving mail, over loopback: a server, a DNS server made with dnskit and a client.
+//! SPF, DKIM, DMARC, ARC and `iprev` on arriving mail, over loopback: a server, a DNS server made with dnskit and a client.
 
 #[path = "../../smtpkit-resolver/tests/common/mod.rs"]
 mod dns;
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,19 +64,27 @@ fn txt(owner: &str, text: &str) -> Record {
     dns::record(owner, Rdata::Txt(strings))
 }
 
-/// `lab.test` lists the loopback address and signs; `other.test` lists somewhere else. Both publish `p=reject`.
+/// `lab.test` lists the loopback address and signs; `other.test` lists somewhere else. Both publish `p=reject`. The
+/// loopback address and `mail.lab.test` name each other.
 fn zones() -> dns::Server {
     let key = format!("v=DKIM1; k=rsa; p={}", value("spki"));
-    dns::Server::zones(vec![dns::zone(
+    let back = dns::record(
+        "1.0.0.127.in-addr.arpa",
+        Rdata::Ptr(dns::name("mail.lab.test")),
+    );
+    let reverse = dns::zone("127.in-addr.arpa", &[back]);
+    let forward = dns::zone(
         "test",
         &[
+            dns::record("mail.lab.test", Rdata::A(Ipv4Addr::LOCALHOST)),
             txt("lab.test", "v=spf1 ip4:127.0.0.1 -all"),
             txt("sel._domainkey.lab.test", &key),
             txt("_dmarc.lab.test", "v=DMARC1; p=reject"),
             txt("other.test", "v=spf1 ip4:192.0.2.1 -all"),
             txt("_dmarc.other.test", "v=DMARC1; p=reject"),
         ],
-    )])
+    );
+    dns::Server::zones(vec![forward, reverse])
 }
 
 struct Running {
@@ -206,7 +214,8 @@ fn arriving_mail_is_checked_and_the_results_stand_above_the_trace_field() {
           spf=pass smtp.mailfrom=lab.test; \
           dkim=pass header.d=lab.test header.s=sel header.a=rsa-sha256; \
           dmarc=pass header.from=lab.test; \
-          arc=none"
+          arc=none; \
+          iprev=pass policy.iprev=127.0.0.1"
         ]
     );
     let at = |name| message.find(name).unwrap();
@@ -257,7 +266,7 @@ fn an_arc_chain_is_recorded_and_does_not_override_dmarc() {
     let found = results(&records.only());
     assert!(found[0].contains("dmarc=fail (p=reject)"), "{found:?}");
     assert!(
-        found[0].ends_with("; arc=pass smtp.remote-ip=127.0.0.1 header.oldest-pass=0"),
+        found[0].contains("; arc=pass smtp.remote-ip=127.0.0.1 header.oldest-pass=0; iprev=pass "),
         "{found:?}"
     );
 
@@ -274,8 +283,8 @@ fn an_arc_chain_is_recorded_and_does_not_override_dmarc() {
     let broken = sealed(&signed(LETTER)).replace("Hi.", "Ho.");
     assert!(records.send("a@other.test", &broken).starts_with("250"));
     assert!(
-        records.delivered().iter().any(|m| results(m)[0].ends_with(
-            "; arc=fail (message signature: body hash did not verify) smtp.remote-ip=127.0.0.1"
+        records.delivered().iter().any(|m| results(m)[0].contains(
+            "; arc=fail (message signature: body hash did not verify) smtp.remote-ip=127.0.0.1; iprev="
         )),
         "{:?}",
         records.delivered()

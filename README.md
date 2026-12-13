@@ -58,7 +58,7 @@ only inside TLS. `Client::request_notifications` sends `RET`, `ENVID`, `NOTIFY` 
 With a `dkim` key configured, what your users submit from that domain is signed.
 
 With a `resolver` configured, the server checks arriving mail and writes `Authentication-Results`; it rejects on a
-DMARC policy only if told to (`docs/config.md`). An ARC chain is validated and its result recorded; a passing chain
+DMARC policy only if told to (`docs/config.md`). An ARC chain is validated and its result recorded, as is whether the peer's reverse name leads back to it (`iprev`); a passing chain
 does not soften DMARC. The checks are libraries with no I/O:
 
 | Crate | What it does | Not yet |

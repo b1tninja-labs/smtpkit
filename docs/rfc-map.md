@@ -100,7 +100,7 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8058 | `smtpkit-dkim`, the fields signed by default | §4 | |
 | 9989 | `smtpkit-dmarc` | §3.2, §4.4 to §4.10, §5.3, §5.4, §7 to §9, §11, appendices A and B | 9295 (held); 9235, 9236, 9237 (rejected) |
 | 1034, 1035, 2181, 2308, 3596, 5452, 6604, 6891, 7505, 7766 | `smtpkit-resolver` | 1034 §3.6.2; 1035 §3.5, §5.1; 2181 §9; 2308 §2; 3596 §2.5; 5452 §9; 6604 §3; 6891 §7; 7505 §3; 7766 §5 | |
-| 8601 | `smtpkit-server`, the results field and the removal of forged ones | §2.2, §2.5, §2.7.1, §2.7.2, §4, §5 | 6026 (reported) |
+| 8601 | `smtpkit-server`, the results field and the removal of forged ones | §2.2, §2.5, §2.7.1 to §2.7.3, §3, §4, §5, appendix B.4 by grep | 6026, 6027, 6790 (reported); none verified |
 | 9989 | `smtpkit-server`, what to do on a failure | §5.4 | |
 | 6376 | `smtpkit-server`, what is signed on submission | §5 | |
 | 9520, 7686, 6761, 6762 | `smtpkit-resolver`, through dnskit's stub resolver | 9520 §3.1, §3.2; 7686 §2; 6761 §6.3, §6.4; 6762 §3 | |

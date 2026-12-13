@@ -132,7 +132,7 @@ number is where to start reading, and the text and errata are to be read before 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | `mail.results`: on a host with resolvers, the outcome of each check on arriving mail is written as `Authentication-Results`, and incoming fields that claim this host's name are removed. | RFC 8601 §2, §4, §5 | `crates/smtpkit-server/tests/checks.rs::arriving_mail_is_checked_and_the_results_stand_above_the_trace_field` |
-| [open] | `mail.iprev`: the peer address is checked against its reverse and forward names. | RFC 8601 §3 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_iprev` |
+| [ok] | `mail.iprev`: the peer address is checked against its reverse and forward names, at most ten of them, and the result recorded. | RFC 8601 §2.7.3, §3 | `crates/smtpkit-server/src/checks.rs::mail_iprev` |
 | [ok] | `mail.resolver`: DNS questions go to configured resolvers over UDP, then TCP when truncated; replies that do not match the query are ignored; nothing is DNSSEC validated. | RFC 5452 §9; RFC 7766 §5 | `crates/smtpkit-resolver/tests/hostile.rs::wrong_id_is_ignored` |
 | [ok] | `mail.resolver.failures`: a question that failed is not sent again for five seconds, doubling to five minutes, and no query goes to a server more than three times over one transport. | RFC 9520 §3.1, §3.2 | `crates/smtpkit-resolver/tests/hostile.rs::a_failure_is_remembered_and_shared_by_clones` |
 | [ok] | `mail.resolver.special`: `.onion`, `.invalid`, `.local` and `localhost` names are answered here and never sent. | RFC 7686 §2; RFC 6761 §6.3, §6.4; RFC 6762 §3 | `crates/smtpkit-resolver/tests/hostile.rs::special_names_are_not_sent` |

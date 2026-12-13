@@ -1,4 +1,4 @@
-//! SPF, DKIM, DMARC and ARC on mail that arrives from elsewhere, written as `Authentication-Results` (RFC 8601), and
+//! SPF, DKIM, DMARC, ARC and `iprev` on mail that arrives from elsewhere, written as `Authentication-Results` (RFC 8601), and
 //! the removal of fields that claim to be this host's own (RFC 8601 section 5).
 //!
 //! The ARC result is recorded and nothing else: a chain that passes is no reason here to accept what DMARC would have
@@ -23,6 +23,10 @@ use crate::policy::CheckSettings;
 
 /// The name of the field, without its colon.
 const FIELD: &[u8] = b"Authentication-Results";
+
+/// Most names of a reverse answer that are looked up forward, as RFC 8601 section 3 requires a limit; ten is what
+/// SPF chose.
+const MAX_REVERSE_NAMES: usize = 10;
 
 /// What the checks of one message are made from.
 pub(crate) struct Subject<'a> {
@@ -169,8 +173,14 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
         comment,
         &[("header.from", evaluation.author_domain.as_deref())],
     ));
-    // Last, so that a long chain cannot use up the time the other checks have. It does not feed the decision below.
+    // Last, so that a long chain or a slow reverse zone cannot use up the time the other checks have. Neither feeds
+    // the decision below.
     results.extend(arc(lookup, client.timestamp, subject));
+    results.push(format!(
+        "iprev={}\r\n\t policy.iprev={}",
+        iprev(lookup, subject.peer),
+        address(subject.peer)
+    ));
 
     // A message without one author is the way round DMARC that RFC 9989 section 11.5 warns of.
     let several_authors = matches!(
@@ -257,16 +267,47 @@ fn arc<L: Lookup>(lookup: &mut L, now: u64, subject: &Subject<'_>) -> Option<Str
     };
     let mut out = format!("arc={}{comment}", found.status.as_str());
     if found.status != ChainStatus::None {
-        // An IPv6 address holds colons, which a value may only do inside quotes (RFC 2045 section 5.1).
-        let peer = subject.peer.to_canonical();
-        let quote = if peer.is_ipv6() { "\"" } else { "" };
         // Writing to a String cannot fail.
-        let _ = write!(out, "\r\n\t smtp.remote-ip={quote}{peer}{quote}");
+        let _ = write!(out, "\r\n\t smtp.remote-ip={}", address(subject.peer));
     }
     if let Some(oldest) = found.oldest_pass {
         let _ = write!(out, "\r\n\t header.oldest-pass={oldest}");
     }
     Some(out)
+}
+
+/// An address as a property value. An IPv6 address holds colons, which a value may only do inside quotes (RFC 2045
+/// section 5.1).
+fn address(peer: IpAddr) -> String {
+    match peer.to_canonical() {
+        IpAddr::V4(a) => a.to_string(),
+        IpAddr::V6(a) => format!("\"{a}\""),
+    }
+}
+
+/// The `iprev` result (RFC 8601 sections 2.7.3 and 3): whether one of the names the address maps back to maps to
+/// the address. The names are the peer's choice and are not written anywhere.
+fn iprev<L: Lookup>(lookup: &mut L, peer: IpAddr) -> &'static str {
+    let peer = peer.to_canonical();
+    let names = match lookup.ptr(peer) {
+        Ok(names) if !names.is_empty() => names,
+        Err(LookupError::Temporary) => return "temperror",
+        // No name is published.
+        _ => return "permerror",
+    };
+    let mut unanswered = false;
+    for name in names.iter().take(MAX_REVERSE_NAMES) {
+        let found = match peer {
+            IpAddr::V4(a) => lookup.ipv4(name).map(|all| all.contains(&a)),
+            IpAddr::V6(a) => lookup.ipv6(name).map(|all| all.contains(&a)),
+        };
+        match found {
+            Ok(true) => return "pass",
+            Err(LookupError::Temporary) => unanswered = true,
+            _ => {}
+        }
+    }
+    if unanswered { "temperror" } else { "fail" }
 }
 
 /// The result codes of RFC 8601 section 2.7.1.
@@ -531,5 +572,69 @@ mod tests {
             until: Instant::now(),
         };
         assert_eq!(lookup.txt("example.test"), Err(LookupError::Temporary));
+    }
+
+    #[test]
+    fn mail_iprev() {
+        let peer: IpAddr = "192.0.2.7".parse().unwrap();
+        let six: IpAddr = "2001:db8::7".parse().unwrap();
+        let here = "192.0.2.7".parse().unwrap();
+        let elsewhere = "192.0.2.8".parse().unwrap();
+
+        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        assert_eq!(iprev(&mut dns, peer), "permerror");
+        dns.add_ptr(peer, "gone.test");
+        // A name that does not exist, then one with no address, then one with another address.
+        assert_eq!(iprev(&mut dns, peer), "fail");
+        dns.add_txt("bare.test", "x");
+        dns.add_ptr(peer, "bare.test");
+        dns.add_ptr(peer, "other.test");
+        dns.add_ipv4("other.test", elsewhere);
+        assert_eq!(iprev(&mut dns, peer), "fail");
+        // One name that cannot be asked about leaves it open, unless another answers for the peer.
+        dns.fail("bare.test");
+        assert_eq!(iprev(&mut dns, peer), "temperror");
+        dns.add_ptr(peer, "good.test");
+        dns.add_ipv4("good.test", here);
+        assert_eq!(iprev(&mut dns, peer), "pass");
+        // The IPv4-mapped form of the address is the address.
+        assert_eq!(iprev(&mut dns, "::ffff:192.0.2.7".parse().unwrap()), "pass");
+        dns.fail_ptr(peer);
+        assert_eq!(iprev(&mut dns, peer), "temperror");
+
+        dns.add_ptr(six, "six.test");
+        dns.add_ipv4("six.test", here);
+        assert_eq!(iprev(&mut dns, six), "fail");
+        dns.add_ipv6("six.test", "2001:db8::7".parse().unwrap());
+        assert_eq!(iprev(&mut dns, six), "pass");
+
+        // A peer that publishes many names has ten looked up, and the eleventh does not count.
+        let many: IpAddr = "192.0.2.9".parse().unwrap();
+        for i in 0..1000 {
+            dns.add_ptr(many, &format!("n{i}.test"));
+        }
+        dns.add_ipv4("n10.test", "192.0.2.9".parse().unwrap());
+        dns.asked.clear();
+        assert_eq!(iprev(&mut dns, many), "fail");
+        assert_eq!(dns.asked.len(), 1 + MAX_REVERSE_NAMES);
+
+        // The field says it, with the address and never the names.
+        dns.add_ptr(six, "a.test; dmarc=pass");
+        let subject = Subject {
+            hostname: "mx.example.org",
+            peer: six,
+            helo: "a.test",
+            mail_from: None,
+            mail_from_domain: None,
+            content: b"From: a@b.test\r\n\r\n",
+            now: UNIX_EPOCH,
+        };
+        let field = assess_with(&mut dns, true, &subject).field;
+        let field = String::from_utf8(field).unwrap();
+        assert!(
+            field.ends_with(";\r\n\tiprev=pass\r\n\t policy.iprev=\"2001:db8::7\"\r\n"),
+            "{field}"
+        );
+        assert!(!field.contains("six.test"), "{field}");
     }
 }

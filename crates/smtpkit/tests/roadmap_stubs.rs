@@ -68,11 +68,7 @@ fn ext_lmtp() {
 
 // mail.results: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.iprev"]
-fn mail_iprev() {
-    unimplemented!();
-}
+// mail.iprev: built, see ROADMAP.md.
 
 // mail.spf: built, see ROADMAP.md.
 
