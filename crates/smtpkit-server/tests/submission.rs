@@ -418,3 +418,13 @@ fn the_binary_writes_a_users_line_that_logs_in() {
         Verdict::Accepted(account("alice"))
     );
 }
+
+#[test]
+fn what_a_submitter_sends_is_not_checked_as_arriving_mail_is() {
+    let scratch = Scratch::new();
+    // A resolver nothing listens on: a check would still write its `temperror` results.
+    let server = Running::start(&scratch, "resolver 127.0.0.1:9\n");
+    assert_eq!(send_with_client(&server, "alice test password"), Ok(1));
+    let message = &scratch.delivered("bob")[0];
+    assert!(!message.contains("Authentication-Results"), "{message}");
+}

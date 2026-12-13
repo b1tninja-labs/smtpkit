@@ -11,6 +11,7 @@ use smtpkit::{Config, ConfigError, Event, Mailbox, Message, Recipient, Reply, Se
 
 use crate::Account;
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
+use crate::checks::{Assessment, Subject, assess, strip_claimed};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
 use crate::queue::{Envelope, Staged};
@@ -745,25 +746,38 @@ impl Connection<'_> {
             recipient: recipient.as_deref(),
             now,
         };
-        let trace = trace_fields(&info);
         let added = self
             .role
             .submission
             .then(|| missing_message_id(&message.content, &id, shared.settings.hostname.as_str()))
             .flatten()
             .unwrap_or_default();
+        let assessment = self.assess_sender(message, &helo, return_path.as_deref(), now);
+        if let Some(why) = assessment.as_ref().and_then(|a| a.refuse) {
+            eprintln!("refused {id} from {peer}: {why}");
+            return Err((550, why));
+        }
+        let dmarc = assessment.as_ref().map_or("unchecked", |a| a.dmarc);
+        let results = assessment.map_or_else(Vec::new, |a| a.field);
+        // Nobody else may have written results in this host's name (RFC 8601 section 5).
+        let content = strip_claimed(&message.content, &self.own_names());
+        // The results stand above the other trace fields (RFC 8601 section 4).
+        let received = received_field(&info);
+        let mut trace = trace_fields(&info);
+        let at = trace.len() - received.len();
+        trace.splice(at..at, results);
         let failed = |e: &dyn std::fmt::Display| {
             eprintln!("could not store {id} from {peer}: {e}");
             (451, "4.3.0 Message not stored, try later")
         };
         // The queued copy is written first and committed last, so that a failure leaves nothing to be sent.
         let queued = self
-            .stage(&id, &info, added.as_bytes(), &message.content)
+            .stage(&id, &info, added.as_bytes(), &content)
             .map_err(|e| failed(&e))?;
         if !accounts.is_empty() {
             shared
                 .delivery
-                .deliver(accounts, &[&trace, added.as_bytes(), &message.content], now)
+                .deliver(accounts, &[&trace, added.as_bytes(), &content], now)
                 .map_err(|e| failed(&e))?;
         }
         if let Some((staged, envelope)) = queued {
@@ -773,12 +787,48 @@ impl Connection<'_> {
             }
         }
         eprintln!(
-            "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on",
+            "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on, dmarc {dmarc}",
             message.content.len(),
             accounts.len(),
             self.remote.len()
         );
         Ok(())
+    }
+
+    /// The names under which only this host may report authentication results.
+    fn own_names(&self) -> Vec<String> {
+        let settings = &self.shared.settings;
+        let mut names = vec![settings.hostname.as_str().to_ascii_lowercase()];
+        names.extend(settings.policy.domains().map(str::to_owned));
+        names
+    }
+
+    /// Check SPF, DKIM and DMARC, for mail from elsewhere when resolvers are configured. A submitter has been
+    /// authenticated already.
+    fn assess_sender(
+        &self,
+        message: &Message,
+        helo: &str,
+        mail_from: Option<&str>,
+        now: SystemTime,
+    ) -> Option<Assessment> {
+        let checks = self.shared.settings.checks.as_ref()?;
+        if self.role.submission {
+            return None;
+        }
+        let domain = message.mail.from.as_ref().map(|m| m.domain().as_str());
+        assess(
+            checks,
+            &Subject {
+                hostname: self.shared.settings.hostname.as_str(),
+                peer: self.peer,
+                helo,
+                mail_from,
+                mail_from_domain: domain,
+                content: &message.content,
+                now,
+            },
+        )
     }
 
     /// Write the copy of a message that is to be sent on, if it has recipients elsewhere.

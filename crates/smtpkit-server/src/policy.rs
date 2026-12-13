@@ -24,6 +24,10 @@ use crate::limits::LimitsConfig;
 const MAX_CONFIG: usize = 1 << 20;
 /// Most `listen` lines.
 const MAX_LISTEN: usize = 64;
+/// Most `resolver` lines.
+const MAX_RESOLVERS: usize = 8;
+/// Well inside the ten minutes a client waits for the answer to the data (RFC 5321 section 4.5.3.2.6).
+const CHECK_BUDGET: Duration = Duration::from_secs(60);
 /// RFC 5321 section 4.5.3.1.7: a message of at least this many octets must be receivable.
 const MIN_MESSAGE_SIZE: u64 = 64 * 1024;
 /// A message is held in memory while it is received.
@@ -66,6 +70,19 @@ pub struct Settings {
     pub limits: LimitsConfig,
     /// Where submitted mail for other domains goes; without it, nothing is sent on.
     pub relay: Option<RelaySettings>,
+    /// How senders of arriving mail are checked; without it, they are not.
+    pub checks: Option<CheckSettings>,
+}
+
+/// SPF, DKIM and DMARC on mail that arrives from elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckSettings {
+    /// The recursive resolvers to ask, in the order to try them.
+    pub resolvers: Vec<SocketAddr>,
+    /// Refuse what a `p=reject` policy fails, and a message without one `From` domain, instead of only recording.
+    pub reject: bool,
+    /// The longest the checks of one message may take.
+    pub budget: Duration,
 }
 
 /// The one server that submitted mail for other domains is sent through.
@@ -101,6 +118,11 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// This host's own domains, lower case.
+    pub fn domains(&self) -> impl Iterator<Item = &str> {
+        self.domains.iter().map(String::as_str)
+    }
+
     /// Whether `domain` is one of this host's own.
     #[must_use]
     pub fn serves(&self, domain: &str) -> bool {
@@ -205,6 +227,8 @@ struct Draft {
     aliases: Vec<(usize, Account, Account)>,
     postmaster: Option<(usize, Account)>,
     relay: RelayDraft,
+    resolvers: Vec<SocketAddr>,
+    reject: Option<bool>,
 }
 
 /// The `relay-` keys and `queue`, as given.
@@ -294,6 +318,13 @@ impl Draft {
                 };
                 self.aliases.push((number, account(from)?, account(to)?));
             }
+            "resolver" => {
+                address(&mut self.resolvers, value)?;
+                let bad = |a: &SocketAddr| a.port() == 0 || a.ip().is_unspecified();
+                if self.resolvers.len() > MAX_RESOLVERS || self.resolvers.iter().any(bad) {
+                    return Err(Problem::BadValue);
+                }
+            }
             "listen" => address(&mut self.listen, value)?,
             "listen-tls" => address(&mut self.listen_tls, value)?,
             "listen-submission" => address(&mut self.listen_submission, value)?,
@@ -330,6 +361,13 @@ impl Draft {
             }
             "auth-failures-per-window" => {
                 limits.auth_failures_per_window = integer(value, 1, u32::MAX.into())?;
+            }
+            "dmarc" => {
+                self.reject = Some(match value {
+                    "record" => false,
+                    "reject" => true,
+                    _ => return Err(Problem::BadValue),
+                });
             }
             "queue" => self.relay.line(key, value)?,
             _ if key.starts_with("relay-") => self.relay.line(key, value)?,
@@ -384,6 +422,14 @@ impl Draft {
         if relay.is_some() && !submits {
             return Err(missing("listen-submission"));
         }
+        if self.reject.is_some() && self.resolvers.is_empty() {
+            return Err(missing("resolver"));
+        }
+        let checks = (!self.resolvers.is_empty()).then(|| CheckSettings {
+            resolvers: self.resolvers,
+            reject: self.reject.unwrap_or(false),
+            budget: CHECK_BUDGET,
+        });
         if self.domains.is_empty() {
             return Err(missing("domain"));
         }
@@ -432,6 +478,7 @@ impl Draft {
             },
             limits: self.limits,
             relay,
+            checks,
         })
     }
 }

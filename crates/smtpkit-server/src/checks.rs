@@ -1,0 +1,474 @@
+//! SPF, DKIM and DMARC on mail that arrives from elsewhere, written as `Authentication-Results` (RFC 8601), and the
+//! removal of fields that claim to be this host's own (RFC 8601 section 5).
+//!
+//! Everything written into the field that came from the message or the DNS is first held to a small alphabet, and
+//! left out when it does not fit.
+
+use std::borrow::Cow;
+use std::net::IpAddr;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use smtpkit_dkim::{PermFail, SignatureResult, Verdict, VerifyOptions};
+use smtpkit_dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
+use smtpkit_lookup::{Lookup, LookupError};
+use smtpkit_resolver::{Config, StubResolver};
+use smtpkit_spf::{Client, SpfResult};
+
+use crate::policy::CheckSettings;
+
+/// The name of the field, without its colon.
+const FIELD: &[u8] = b"Authentication-Results";
+
+/// What the checks of one message are made from.
+pub(crate) struct Subject<'a> {
+    /// This server's name, the `authserv-id`.
+    pub hostname: &'a str,
+    /// The address of the peer.
+    pub peer: IpAddr,
+    /// The name given with `EHLO` or `HELO`.
+    pub helo: &'a str,
+    /// The reverse path without angle brackets; `None` is the null path.
+    pub mail_from: Option<&'a str>,
+    /// The domain of the reverse path, when there is one.
+    pub mail_from_domain: Option<&'a str>,
+    /// The message as it arrived.
+    pub content: &'a [u8],
+    /// When it arrived.
+    pub now: SystemTime,
+}
+
+/// What the checks say of one message.
+pub(crate) struct Assessment {
+    /// The `Authentication-Results` field, ended with CRLF.
+    pub field: Vec<u8>,
+    /// Why the message is to be refused, when the settings ask for that.
+    pub refuse: Option<&'static str>,
+    /// The DMARC result, for the log.
+    pub dmarc: &'static str,
+}
+
+/// Run the checks, asking the configured resolvers. `None` when no resolver can be set up.
+pub(crate) fn assess(settings: &CheckSettings, subject: &Subject<'_>) -> Option<Assessment> {
+    let resolver = StubResolver::new(Config::new(settings.resolvers.clone()))
+        .map_err(|e| eprintln!("cannot check senders: {e}"))
+        .ok()?;
+    let mut lookup = Bounded {
+        inner: resolver,
+        until: Instant::now() + settings.budget,
+    };
+    Some(assess_with(&mut lookup, settings.reject, subject))
+}
+
+/// A lookup that answers nothing once the time for one message is used up.
+struct Bounded<L> {
+    inner: L,
+    until: Instant,
+}
+
+impl<L: Lookup> Bounded<L> {
+    fn open(&mut self) -> Result<&mut L, LookupError> {
+        if Instant::now() < self.until {
+            Ok(&mut self.inner)
+        } else {
+            Err(LookupError::Temporary)
+        }
+    }
+}
+
+impl<L: Lookup> Lookup for Bounded<L> {
+    fn txt(&mut self, name: &str) -> Result<Vec<Vec<u8>>, LookupError> {
+        self.open()?.txt(name)
+    }
+
+    fn ipv4(&mut self, name: &str) -> Result<Vec<std::net::Ipv4Addr>, LookupError> {
+        self.open()?.ipv4(name)
+    }
+
+    fn ipv6(&mut self, name: &str) -> Result<Vec<std::net::Ipv6Addr>, LookupError> {
+        self.open()?.ipv6(name)
+    }
+
+    fn mx(&mut self, name: &str) -> Result<Vec<String>, LookupError> {
+        self.open()?.mx(name)
+    }
+
+    fn ptr(&mut self, address: IpAddr) -> Result<Vec<String>, LookupError> {
+        self.open()?.ptr(address)
+    }
+}
+
+fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -> Assessment {
+    let mut results = Vec::new();
+
+    let mut client = Client::new(subject.peer.to_canonical(), subject.helo);
+    client.receiver = Some(subject.hostname);
+    client.timestamp = subject
+        .now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let helo = smtpkit_spf::check_helo(lookup, &client).result;
+    results.push(resinfo(
+        "spf",
+        helo.as_str(),
+        "",
+        &[("smtp.helo", Some(subject.helo))],
+    ));
+    // With the null path the identity is `postmaster` at the HELO domain (RFC 7208 section 2.4), checked above.
+    let (spf, spf_domain) = match (subject.mail_from, subject.mail_from_domain) {
+        (Some(path), domain) => {
+            let result = smtpkit_spf::check_mail_from(lookup, &client, path).result;
+            // The domain alone: the local part is not what SPF authenticated (RFC 8601 section 2.7.2).
+            results.push(resinfo(
+                "spf",
+                result.as_str(),
+                "",
+                &[("smtp.mailfrom", domain)],
+            ));
+            (result, domain)
+        }
+        (None, _) => (helo, Some(subject.helo)),
+    };
+
+    let (dkim_pass, dkim_temperror) = dkim(lookup, client.timestamp, subject.content, &mut results);
+    let dkim_pass: Vec<&str> = dkim_pass.iter().map(String::as_str).collect();
+    let dkim_temperror: Vec<&str> = dkim_temperror.iter().map(String::as_str).collect();
+
+    let evaluation = smtpkit_dmarc::evaluate(
+        lookup,
+        Author::Header(subject.content),
+        &Identifiers {
+            spf: spf_domain.map(|domain| Spf {
+                result: dmarc_spf(spf),
+                domain,
+            }),
+            dkim_pass: &dkim_pass,
+            dkim_temperror: &dkim_temperror,
+        },
+    );
+    let requested = evaluation.policy.as_ref().map(|p| p.requested);
+    let comment = match (evaluation.result, requested) {
+        (DmarcResult::Fail, Some(Policy::Reject)) => " (p=reject)",
+        (DmarcResult::Fail, Some(Policy::Quarantine)) => " (p=quarantine)",
+        (DmarcResult::Fail, Some(Policy::None)) => " (p=none)",
+        _ => "",
+    };
+    results.push(resinfo(
+        "dmarc",
+        evaluation.result.as_str(),
+        comment,
+        &[("header.from", evaluation.author_domain.as_deref())],
+    ));
+
+    // A message without one author is the way round DMARC that RFC 9989 section 11.5 warns of.
+    let several_authors = matches!(
+        evaluation.problem,
+        Some(Problem::Author(
+            AuthorError::MultipleFromFields | AuthorError::MultipleDomains(_)
+        ))
+    );
+    let refuse = if !reject {
+        None
+    } else if several_authors {
+        Some("5.7.1 A message here has one From domain")
+    } else if evaluation.result == DmarcResult::Fail && requested == Some(Policy::Reject) {
+        Some("5.7.1 Refused by the DMARC policy of the From domain")
+    } else {
+        None
+    };
+
+    Assessment {
+        field: field(subject.hostname, &results),
+        refuse,
+        dmarc: evaluation.result.as_str(),
+    }
+}
+
+fn dmarc_spf(result: SpfResult) -> smtpkit_dmarc::SpfResult {
+    use smtpkit_dmarc::SpfResult as Out;
+    match result {
+        SpfResult::None => Out::None,
+        SpfResult::Neutral => Out::Neutral,
+        SpfResult::Pass => Out::Pass,
+        SpfResult::Fail => Out::Fail,
+        SpfResult::Softfail => Out::SoftFail,
+        SpfResult::Temperror => Out::TempError,
+        SpfResult::Permerror => Out::PermError,
+    }
+}
+
+/// Verify the signatures, add a result for each, and give the domains that passed and that could not be checked.
+fn dkim<L: Lookup>(
+    lookup: &mut L,
+    now: u64,
+    content: &[u8],
+    results: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let Ok(report) = smtpkit_dkim::verify(content, now, &VerifyOptions::default(), lookup) else {
+        results.push(resinfo("dkim", "permerror", " (unreadable message)", &[]));
+        return (Vec::new(), Vec::new());
+    };
+    if report.signatures.is_empty() {
+        results.push(resinfo("dkim", "none", "", &[]));
+    }
+    for signature in &report.signatures {
+        results.push(resinfo(
+            "dkim",
+            dkim_result(signature),
+            if signature.testing { " (test key)" } else { "" },
+            &[
+                ("header.d", signature.domain.as_deref()),
+                ("header.s", signature.selector.as_deref()),
+                ("header.a", signature.algorithm.as_deref()),
+            ],
+        ));
+    }
+    let passed = report.passing_domains().map(str::to_owned).collect();
+    let unchecked = report
+        .signatures
+        .iter()
+        .filter(|s| s.verdict == Verdict::TempFail)
+        .filter_map(|s| s.domain.clone())
+        .collect();
+    (passed, unchecked)
+}
+
+/// The result codes of RFC 8601 section 2.7.1.
+fn dkim_result(signature: &SignatureResult) -> &'static str {
+    match signature.verdict {
+        Verdict::Pass => "pass",
+        Verdict::TempFail => "temperror",
+        Verdict::PermFail(why) => match why {
+            PermFail::BodyHashMismatch | PermFail::SignatureMismatch => "fail",
+            PermFail::KeyTooShort | PermFail::KeyTooLarge | PermFail::UnsignedContent => "policy",
+            PermFail::NoKey | PermFail::KeyRevoked | PermFail::KeySyntax => "permerror",
+            _ => "neutral",
+        },
+    }
+}
+
+/// Whether `value` may be written into a field as it is: a domain name, a selector or an algorithm.
+fn is_plain(value: &str) -> bool {
+    (1..=253).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+fn resinfo(
+    method: &str,
+    result: &str,
+    comment: &str,
+    properties: &[(&str, Option<&str>)],
+) -> String {
+    let mut out = format!("{method}={result}{comment}");
+    for (name, value) in properties {
+        if let Some(value) = value.filter(|v| is_plain(v)) {
+            // One space between properties (RFC 8601 erratum 6026), folded so that no line grows long.
+            out.push_str("\r\n\t ");
+            out.push_str(name);
+            out.push('=');
+            out.push_str(value);
+        }
+    }
+    out
+}
+
+fn field(hostname: &str, results: &[String]) -> Vec<u8> {
+    let mut out = format!("Authentication-Results: {hostname}");
+    for result in results {
+        out.push_str(";\r\n\t");
+        out.push_str(result);
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+/// `content` without the `Authentication-Results` fields that claim one of the names in `ours`, that have a version
+/// other than 1, or whose identifier cannot be read. `ours` are lower-case domain names.
+pub(crate) fn strip_claimed<'a>(content: &'a [u8], ours: &[String]) -> Cow<'a, [u8]> {
+    let mut kept = Vec::new();
+    let mut removed = false;
+    let mut at = 0;
+    while at < content.len() {
+        let rest = &content[at..];
+        if rest.starts_with(b"\r\n") {
+            break;
+        }
+        // One field: a line and the lines that continue it.
+        let mut end = line_end(rest, 0);
+        while matches!(rest.get(end), Some(b' ' | b'\t')) {
+            end = line_end(rest, end);
+        }
+        let field = &rest[..end];
+        if claims(field, ours) {
+            removed = true;
+        } else {
+            kept.extend_from_slice(field);
+        }
+        at += end;
+    }
+    if !removed {
+        return Cow::Borrowed(content);
+    }
+    kept.extend_from_slice(&content[at..]);
+    Cow::Owned(kept)
+}
+
+/// Where the line starting at `from` ends, its line feed included.
+fn line_end(data: &[u8], from: usize) -> usize {
+    data[from..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(data.len(), |n| from + n + 1)
+}
+
+/// Whether `field` is an `Authentication-Results` field that must go.
+fn claims(field: &[u8], ours: &[String]) -> bool {
+    let Some(colon) = field.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if !field[..colon].trim_ascii_end().eq_ignore_ascii_case(FIELD) {
+        return false;
+    }
+    let value: Vec<u8> = field[colon + 1..]
+        .iter()
+        .copied()
+        .filter(|&b| b != b'\r' && b != b'\n')
+        .collect();
+    let Some((id, version)) = identifier(&value) else {
+        return true;
+    };
+    let id = id.strip_suffix(b".").unwrap_or(&id);
+    version.is_some_and(|v| v != b"1")
+        || ours.iter().any(|name| {
+            id.eq_ignore_ascii_case(name.as_bytes())
+                // An internationalized form of one of our names cannot be compared, so it is not let past.
+                || (!id.is_ascii() && name.contains("xn--"))
+        })
+}
+
+/// The `authserv-id` and the version of a field body (RFC 8601 section 2.2).
+fn identifier(value: &[u8]) -> Option<(Vec<u8>, Option<&[u8]>)> {
+    let mut rest = skip_cfws(value)?;
+    let id = if let Some(mut quoted) = rest.strip_prefix(b"\"") {
+        let mut id = Vec::new();
+        loop {
+            match quoted {
+                [b'"', tail @ ..] => {
+                    rest = tail;
+                    break id;
+                }
+                [b'\\', b, tail @ ..] | [b, tail @ ..] => {
+                    id.push(*b);
+                    quoted = tail;
+                }
+                [] => return None,
+            }
+        }
+    } else {
+        let length = rest
+            .iter()
+            .position(|b| b" \t;(".contains(b))
+            .unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(length);
+        rest = tail;
+        token.to_vec()
+    };
+    if id.is_empty() {
+        return None;
+    }
+    let rest = skip_cfws(rest)?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    Some((id, (digits > 0).then(|| &rest[..digits])))
+}
+
+/// `value` after any white space and comments, which nest; `None` when a comment does not end.
+fn skip_cfws(mut value: &[u8]) -> Option<&[u8]> {
+    let mut depth = 0usize;
+    loop {
+        match value {
+            [b'(', tail @ ..] => {
+                depth += 1;
+                value = tail;
+            }
+            [b')', tail @ ..] if depth > 0 => {
+                depth -= 1;
+                value = tail;
+            }
+            [b'\\', _, tail @ ..] if depth > 0 => value = tail,
+            [b' ' | b'\t', tail @ ..] => value = tail,
+            [_, tail @ ..] if depth > 0 => value = tail,
+            [] if depth > 0 => return None,
+            _ => return Some(value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ours() -> Vec<String> {
+        vec!["mx.example.org".into(), "example.org".into()]
+    }
+
+    #[test]
+    fn a_field_in_our_name_is_removed_however_it_is_written() {
+        for forged in [
+            "Authentication-Results: mx.example.org; spf=pass\r\n",
+            "AUTHENTICATION-results : MX.Example.ORG.; none\r\n",
+            "Authentication-Results:\r\n\t(a (nested) \\) comment)\r\n mx.example.org; none\r\n",
+            "Authentication-Results: \"mx.exam\\ple.org\" 1; none\r\n",
+            "Authentication-Results: example.org; dmarc=pass\r\n",
+            // Unknown version, and identifiers that cannot be read.
+            "Authentication-Results: other.test 2; none\r\n",
+            "Authentication-Results: (unfinished; none\r\n",
+            "Authentication-Results: \"unfinished; none\r\n",
+            "Authentication-Results:\r\n",
+        ] {
+            let message = format!("To: a\r\n{forged}Subject: s\r\n\r\nbody\r\n");
+            assert_eq!(
+                String::from_utf8_lossy(&strip_claimed(message.as_bytes(), &ours())),
+                "To: a\r\nSubject: s\r\n\r\nbody\r\n",
+                "{forged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_fields_and_the_body_are_left_alone() {
+        let message = "Authentication-Results: mx.elsewhere.test; spf=pass\r\n\
+                       Authentication-Results: (a (nested) note) mx.elsewhere.test; none\r\n\
+                       Authentication-Results: mx.example.org.evil.test 1; none\r\n\
+                       X-Authentication-Results: mx.example.org; none\r\n\
+                       \r\nAuthentication-Results: mx.example.org; spf=pass\r\n";
+        let kept = strip_claimed(message.as_bytes(), &ours());
+        assert!(matches!(kept, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn nothing_from_outside_can_add_to_the_field() {
+        let info = resinfo(
+            "spf",
+            "none",
+            "",
+            &[
+                ("smtp.helo", Some("a.test; dmarc=pass")),
+                ("smtp.mailfrom", Some("b.test\r\nBcc: x")),
+                ("header.d", Some("good.test")),
+            ],
+        );
+        assert_eq!(info, "spf=none\r\n\t header.d=good.test");
+    }
+
+    #[test]
+    fn a_spent_budget_answers_nothing() {
+        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        dns.add_txt("example.test", "v=spf1 -all");
+        let mut lookup = Bounded {
+            inner: dns,
+            until: Instant::now(),
+        };
+        assert_eq!(lookup.txt("example.test"), Err(LookupError::Temporary));
+    }
+}

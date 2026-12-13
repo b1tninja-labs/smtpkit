@@ -82,11 +82,7 @@ fn ext_lmtp() {
 
 // smtp.web.store-contract: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.results"]
-fn mail_results() {
-    unimplemented!();
-}
+// mail.results: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "mail.iprev"]
@@ -108,11 +104,7 @@ fn mail_host_sign() {
 
 // mail.dmarc: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.host.checks"]
-fn mail_host_checks() {
-    unimplemented!();
-}
+// mail.host.checks: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "mail.dmarc.aggregate"]

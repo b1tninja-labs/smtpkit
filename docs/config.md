@@ -105,6 +105,38 @@ queue /var/spool/smtpkit
 - Mail sent from `<>` is never reported on. No notice of delay is sent.
 - The smarthost must accept the submitters' addresses as senders.
 
+## Checking senders
+
+With one or more `resolver` lines, mail that arrives on `listen` and `listen-tls` is checked with SPF, DKIM and DMARC,
+and the outcome is written above the `Received` field:
+
+```text
+Authentication-Results: mx.example.org;
+	spf=none
+	 smtp.helo=mail.example.net;
+	spf=pass
+	 smtp.mailfrom=example.net;
+	dkim=pass
+	 header.d=example.net
+	 header.s=2026
+	 header.a=rsa-sha256;
+	dmarc=pass
+	 header.from=example.net
+```
+
+A resolver is an address and port, `resolver 127.0.0.1:53`, at most eight. Its answers are not DNSSEC validated, so it
+should run on this host or on a network you control. Submitted mail is not checked: its sender has authenticated.
+
+`dmarc record`, the default, never refuses anything. `dmarc reject` answers `550` to a message that fails a domain's
+`p=reject` policy, and to one whose `From` does not name a single domain. RFC 9989 §5.4 asks receivers not to reject on
+`p=reject` alone, because mailing lists and forwarders break both checks: choose it knowing that legitimate mail can
+be lost. Nothing is done about `p=quarantine` or an SPF `fail` beyond recording it.
+
+When a resolver does not answer, the results say `temperror` and the message is **taken**, under `dmarc reject` too.
+The checks of one message take at most a minute. A field of arriving mail that claims this host's name, or the name of
+one of its domains, is removed whether or not anything is checked. Not checked: `ed25519-sha256` signatures (written
+as `neutral`) and the peer's reverse name.
+
 ## Keys
 
 | Key | Value | Occurs | Default |
@@ -126,6 +158,8 @@ queue /var/spool/smtpkit
 | `queue` | directory of the queue, the rest of the line | once, with `relay-host` | |
 | `relay-retry` | seconds before the second and third attempt, 1 to 2592000; later ones wait four times as long, at most three hours | once | 1800 |
 | `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
+| `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |
+| `dmarc` | `record` or `reject` | once; needs `resolver` | `record` |
 | `domain` | a local domain | one or more, required | |
 | `mailbox` | `local@domain` | any number | |
 | `alias` | `local@domain` and the mailbox it delivers to | any number | |

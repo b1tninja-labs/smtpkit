@@ -50,7 +50,6 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8461 | MTA-STS | Proposed Standard; no verified errata, four reported; §1 read | a sending MTA's policy, fetched over DNS and HTTPS: belongs in a delivery agent with a resolver and HTTP client, which then asks `Client` for `TlsPolicy::Required` and checks the certificate |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
 | 8460 | SMTP TLS Reporting | Proposed Standard; text not read | reporting by the sending MTA, later than both of the above |
-| 8601 | Authentication-Results | Proposed Standard; text not read | written by the server when it runs the SPF, DKIM and DMARC checks (`mail.results`) |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
 
 ## Read for relaying (2026-12-12)
@@ -100,3 +99,5 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8058 | `smtpkit-dkim`, the fields signed by default | §4 | |
 | 9989 | `smtpkit-dmarc` | §3.2, §4.4 to §4.10, §5.3, §5.4, §7 to §9, §11, appendices A and B | 9295 (held); 9235, 9236, 9237 (rejected) |
 | 1034, 1035, 2181, 2308, 3596, 5452, 6604, 6891, 7505, 7766 | `smtpkit-resolver` | 1034 §3.6.2; 1035 §3.5, §5.1; 2181 §9; 2308 §2; 3596 §2.5; 5452 §9; 6604 §3; 6891 §7; 7505 §3; 7766 §5 | |
+| 8601 | `smtpkit-server`, the results field and the removal of forged ones | §2.2, §2.5, §2.7.1, §2.7.2, §4, §5 | 6026 (reported) |
+| 9989 | `smtpkit-server`, what to do on a failure | §5.4 | |

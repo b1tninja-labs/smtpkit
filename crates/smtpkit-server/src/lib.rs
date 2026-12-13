@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod auth;
+mod checks;
 pub mod driver;
 pub mod limits;
 pub mod policy;
