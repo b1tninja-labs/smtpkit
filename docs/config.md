@@ -157,6 +157,8 @@ should run on this host or on a network you control. Submitted mail is not check
 be lost. Nothing is done about `p=quarantine` or an SPF `fail` beyond recording it.
 
 When a resolver does not answer, the results say `temperror` and the message is **taken**, under `dmarc reject` too.
+The failed question is then not asked again for five seconds, doubling to at most five minutes while it keeps failing
+(RFC 9520), so messages that arrive meanwhile get `temperror` at once. These times are not configurable.
 The checks of one message take at most a minute. A field of arriving mail that claims this host's name, or the name of
 one of its domains, is removed whether or not anything is checked. Both `rsa-sha256` and `ed25519-sha256` signatures are
 verified. The peer's reverse name is not checked.

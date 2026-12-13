@@ -102,3 +102,4 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8601 | `smtpkit-server`, the results field and the removal of forged ones | §2.2, §2.5, §2.7.1, §2.7.2, §4, §5 | 6026 (reported) |
 | 9989 | `smtpkit-server`, what to do on a failure | §5.4 | |
 | 6376 | `smtpkit-server`, what is signed on submission | §5 | |
+| 9520, 7686, 6761, 6762 | `smtpkit-resolver`, through dnskit's stub resolver | 9520 §3.1, §3.2; 7686 §2; 6761 §6.3, §6.4; 6762 §3 | |

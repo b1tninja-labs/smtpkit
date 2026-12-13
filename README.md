@@ -65,7 +65,8 @@ DMARC policy only if told to (`docs/config.md`). The checks are libraries with n
 | `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports; full IDNA normalization |
 
 They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
-`dnskit`, from resolvers you name; it does not validate DNSSEC.
+`dnskit`, from resolvers you name, using dnskit's stub resolver for retries and the memory of failures; it does not validate
+DNSSEC.
 
 ## Documents
 

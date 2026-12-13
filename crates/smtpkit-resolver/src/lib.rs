@@ -11,40 +11,42 @@
 //!
 //! # What a question costs
 //!
-//! Each server is asked in turn, and the whole list up to [`Config::attempts`] times, until one answers `NOERROR` or
-//! `NXDOMAIN`. [`Config::timeout`] bounds each wait and [`Config::deadline`] the whole question, the queries for a
-//! `CNAME` chain included. A truncated answer is asked for again over TCP. Nothing is cached: the recursive resolver
-//! does that.
+//! The policy of asking is dnskit's stub resolver, with its defaults: each server in turn, the list up to
+//! [`Config::attempts`] times with the wait doubling each time, until one answers `NOERROR` or `NXDOMAIN`; a truncated
+//! answer again over TCP; a server without EDNS asked again without it. [`Config::timeout`] is the first wait and
+//! [`Config::deadline`] bounds the whole question, the queries for a `CNAME` chain included.
+//!
+//! No answer is cached: the recursive resolver does that. A **failure** is (RFC 9520 3.2): the same question is not
+//! sent again for five seconds, doubling up to five minutes. A [`Clone`] of a resolver shares that memory, so make one
+//! and clone it, rather than a new one for each use.
+//!
+//! # Names that are not asked
+//!
+//! `.onion` and `.invalid` names do not exist here, `.local` names fail as [`LookupError::Temporary`] (they belong to
+//! multicast DNS), and `localhost` names are the loopback address. None of them is sent to a server.
 //!
 //! # What the answers mean
 //!
 //! * `NXDOMAIN`, for the name or for the end of its `CNAME` chain, is [`LookupError::NoSuchDomain`].
 //! * A name that exists without records of the type is an empty list.
-//! * Silence, `SERVFAIL`, `REFUSED`, any other response code, a referral, a `CNAME` loop and a chain longer than
-//!   [`MAX_CNAMES`] are [`LookupError::Temporary`].
+//! * Silence, `SERVFAIL`, `REFUSED`, any other response code, a referral, a `CNAME` loop, a chain longer than
+//!   [`MAX_CNAMES`] and a failure still remembered are [`LookupError::Temporary`].
 //! * A name that cannot be put on the wire is [`LookupError::BadName`] and nothing is sent. Names are read with the
 //!   `\.` and `\DDD` escapes of master files, and names in answers are written the same way. A non-ASCII name is
 //!   refused: pass A-labels.
 //!
 //! An answer is at most one DNS message, so no more than 65535 octets.
-//!
-//! # Where dnskit falls short
-//!
-//! * `Name::from_dotted` reads no escapes, so this crate has its own parser for them.
-//! * The matcher decodes a whole message before it looks at TC. A server that cuts a datagram in the middle of a
-//!   record, rather than between records, is ignored: the question times out instead of moving to TCP.
-//! * The matcher requires the question in every response, so a `FORMERR` that leaves it out is ignored too, and the
-//!   retry without EDNS does not happen for such a server.
 
 mod name;
 mod transport;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dnskit::client::{ChainStatus, Query, Response};
-use dnskit::wire::{Class, Name, Rcode, Rdata, Type};
+use dnskit::client::stub::{self, Policy, Step};
+use dnskit::wire::{Name, Rcode, Rdata, Type};
 use smtpkit_lookup::{Lookup, LookupError};
 
 pub use tlskit::tls::{Random, RandomError};
@@ -54,8 +56,8 @@ pub use tlskit_io::random::OsRandom as SystemRandom;
 /// The most `CNAME` records followed for one question, across all the queries it takes.
 pub const MAX_CNAMES: usize = 8;
 
-/// The UDP payload size stated with EDNS(0).
-const UDP_PAYLOAD: u16 = 1232;
+/// The most attempts a configuration may ask for (RFC 9520 3.1).
+pub const MAX_ATTEMPTS: u32 = 3;
 
 /// The longest deadline honoured; a longer one is cut to this.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(86_400);
@@ -65,9 +67,10 @@ const LONGEST_DEADLINE: Duration = Duration::from_secs(86_400);
 pub struct Config {
     /// The recursive resolvers, in the order to try them.
     pub servers: Vec<SocketAddr>,
-    /// The longest wait for one server over one transport.
+    /// The wait for one server over one transport on the first pass; later passes wait longer.
     pub timeout: Duration,
-    /// How many times the list of servers is gone through: one more than the number of retries.
+    /// How many times the list of servers is gone through: one more than the number of retries, at most
+    /// [`MAX_ATTEMPTS`].
     pub attempts: u32,
     /// The longest one question may take.
     pub deadline: Duration,
@@ -95,6 +98,8 @@ pub enum ConfigError {
     BadServer(SocketAddr),
     /// The timeout, the attempts or the deadline is zero.
     Zero,
+    /// More than [`MAX_ATTEMPTS`].
+    TooManyAttempts,
 }
 
 impl fmt::Display for ConfigError {
@@ -103,17 +108,23 @@ impl fmt::Display for ConfigError {
             Self::NoServers => f.write_str("no DNS server is configured"),
             Self::BadServer(server) => write!(f, "{server} is not a DNS server address"),
             Self::Zero => f.write_str("the timeout, attempts and deadline must not be zero"),
+            Self::TooManyAttempts => write!(f, "more than {MAX_ATTEMPTS} attempts"),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
 
-/// A blocking stub resolver. One question at a time: give each thread its own.
+/// A blocking stub resolver. One question at a time: give each thread its own clone, which shares the memory of
+/// failures and the source of query IDs.
+#[derive(Clone)]
 pub struct StubResolver {
     config: Config,
-    random: Box<dyn Random + Send>,
-    buffer: Vec<u8>,
+    /// dnskit's policy and remembered failures, held only while it is asked, never across a wait.
+    engine: Arc<Mutex<stub::StubResolver>>,
+    /// The fixed point the engine's clock counts from.
+    epoch: Instant,
+    random: Arc<Mutex<dyn Random + Send>>,
 }
 
 impl fmt::Debug for StubResolver {
@@ -122,6 +133,11 @@ impl fmt::Debug for StubResolver {
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
+}
+
+/// A lock whose holder panicked still guards usable state.
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl StubResolver {
@@ -144,9 +160,6 @@ impl StubResolver {
         config: Config,
         random: impl Random + Send + 'static,
     ) -> Result<Self, ConfigError> {
-        if config.servers.is_empty() {
-            return Err(ConfigError::NoServers);
-        }
         if let Some(&bad) = config
             .servers
             .iter()
@@ -154,123 +167,79 @@ impl StubResolver {
         {
             return Err(ConfigError::BadServer(bad));
         }
-        if config.timeout.is_zero() || config.attempts == 0 || config.deadline.is_zero() {
-            return Err(ConfigError::Zero);
+        if config.attempts > MAX_ATTEMPTS {
+            return Err(ConfigError::TooManyAttempts);
         }
+        let usual = Policy::default();
+        let policy = Policy {
+            attempts: config.attempts,
+            timeout: config.timeout,
+            max_timeout: usual.max_timeout.max(config.timeout),
+            deadline: config.deadline.min(LONGEST_DEADLINE),
+            max_cnames: MAX_CNAMES,
+            ..usual
+        };
+        let engine =
+            stub::StubResolver::new(policy, config.servers.len()).map_err(|e| match e {
+                stub::PolicyError::NoServers => ConfigError::NoServers,
+                _ => ConfigError::Zero,
+            })?;
         Ok(Self {
             config,
-            random: Box::new(random),
-            buffer: vec![0; dnskit::client::MAX_RESPONSE_LEN],
+            engine: Arc::new(Mutex::new(engine)),
+            epoch: Instant::now(),
+            random: Arc::new(Mutex::new(random)),
         })
     }
 
     /// The records of `qtype` at `name` or at the end of its `CNAME` chain.
     fn records(&mut self, name: Name, qtype: Type) -> Result<Vec<Rdata>, LookupError> {
-        let deadline = Instant::now() + self.config.deadline.min(LONGEST_DEADLINE);
-        let mut chain = vec![name];
-        loop {
-            let asked = chain.last().ok_or(LookupError::Temporary)?.clone();
-            let response = self.ask(&asked, qtype, deadline)?;
-            if response.chain != ChainStatus::Complete {
-                return Err(LookupError::Temporary);
-            }
-            for target in &response.cname_chain {
-                if chain.contains(target) || chain.len() > MAX_CNAMES {
-                    return Err(LookupError::Temporary);
-                }
-                chain.push(target.clone());
-            }
-            // With a chain, the response code is about its last name (RFC 6604 3).
-            if response.rcode == Rcode::NXDOMAIN {
-                return Err(LookupError::NoSuchDomain);
-            }
-            let owner = chain.last().ok_or(LookupError::Temporary)?;
-            let message = response.message;
-            let records: Vec<Rdata> = message
-                .answers
-                .into_iter()
-                .filter(|record| {
-                    record.class == Class::IN
-                        && record.name == *owner
-                        && record.rdata.rtype() == qtype
-                })
-                .map(|record| record.rdata)
-                .collect();
-            if !records.is_empty() {
-                return Ok(records);
-            }
-            let authority = |rtype| {
-                message
-                    .authority
-                    .iter()
-                    .any(|record| record.rdata.rtype() == rtype)
-            };
-            let negative = authority(Type::SOA);
-            // NS records and no SOA make a referral, not "no such records" (RFC 2308 2.2).
-            if !negative && authority(Type::NS) {
-                return Err(LookupError::Temporary);
-            }
-            if negative || response.cname_chain.is_empty() {
-                return Ok(Vec::new());
-            }
-            // The answer stopped part way down the chain: ask about where it stopped.
-        }
-    }
-
-    /// The first `NOERROR` or `NXDOMAIN` response any server gives.
-    fn ask(
-        &mut self,
-        name: &Name,
-        qtype: Type,
-        deadline: Instant,
-    ) -> Result<Response, LookupError> {
-        for _ in 0..self.config.attempts {
-            for index in 0..self.config.servers.len() {
-                let server = self.config.servers.get(index).copied();
-                let (Some(server), true) = (server, Instant::now() < deadline) else {
-                    return Err(LookupError::Temporary);
-                };
-                match self.ask_one(server, name, qtype, deadline) {
-                    Some(response)
-                        if matches!(response.rcode, Rcode::NOERROR | Rcode::NXDOMAIN) =>
-                    {
-                        return Ok(response);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Err(LookupError::Temporary)
-    }
-
-    fn ask_one(
-        &mut self,
-        server: SocketAddr,
-        name: &Name,
-        qtype: Type,
-        deadline: Instant,
-    ) -> Option<Response> {
-        let mut edns = true;
+        let mut question = lock(&self.engine)
+            .resolve(name, qtype, self.epoch.elapsed())
+            .map_err(|_| LookupError::BadName)?;
+        let mut buffer = Vec::new();
         loop {
             let mut id = [0; 2];
-            self.random.fill(&mut id).ok()?;
-            let mut query = Query::new(u16::from_be_bytes(id), name.clone(), qtype).ok()?;
-            if edns {
-                query = query.edns(UDP_PAYLOAD).ok()?;
+            lock(&self.random)
+                .fill(&mut id)
+                .map_err(|_| LookupError::Temporary)?;
+            let step = question.step(
+                &mut lock(&self.engine),
+                self.epoch.elapsed(),
+                u16::from_be_bytes(id),
+            );
+            match step {
+                Step::Done(Ok(answer)) if answer.rcode == Rcode::NXDOMAIN => {
+                    return Err(LookupError::NoSuchDomain);
+                }
+                Step::Done(Ok(answer)) => {
+                    return Ok(answer.records.into_iter().map(|r| r.rdata).collect());
+                }
+                Step::Done(Err(_)) => return Err(LookupError::Temporary),
+                Step::Send {
+                    server,
+                    transport,
+                    message,
+                    timeout,
+                } => {
+                    let Some(&address) = self.config.servers.get(server) else {
+                        return Err(LookupError::Temporary);
+                    };
+                    buffer.resize(dnskit::client::MAX_RESPONSE_LEN, 0);
+                    transport::exchange(
+                        address,
+                        transport,
+                        &message,
+                        timeout,
+                        &mut buffer,
+                        |bytes| {
+                            question
+                                .receive(&mut lock(&self.engine), self.epoch.elapsed(), bytes)
+                                .is_none()
+                        },
+                    );
+                }
             }
-            let response = transport::exchange(
-                server,
-                &query,
-                self.config.timeout,
-                deadline,
-                &mut self.buffer,
-            )?;
-            // A server without EDNS answers FORMERR with no OPT: ask it again without (RFC 6891 7).
-            if edns && response.rcode == Rcode::FORMERR && response.edns.is_none() {
-                edns = false;
-                continue;
-            }
-            return Some(response);
         }
     }
 }

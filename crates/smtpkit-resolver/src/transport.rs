@@ -1,11 +1,32 @@
-//! One query to one server: UDP, then TCP when the answer is truncated.
+//! The sockets: one message sent to one server, and what comes back handed to the caller until it takes one. What to
+//! send, to whom, over which transport and for how long is dnskit's stub resolver's business.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use dnskit::client::{Outcome, Pending, Query, Response, Transport};
+use dnskit::client::Transport;
 use dnskit::stream::{self, Reassembler};
+
+/// Send `message` to `server` and wait at most `timeout`. `taken` gets each message received from that server and
+/// says whether it was the answer. Returns when it was, or when there is nothing more to wait for.
+pub(crate) fn exchange(
+    server: SocketAddr,
+    transport: Transport,
+    message: &[u8],
+    timeout: Duration,
+    buffer: &mut [u8],
+    taken: impl FnMut(&[u8]) -> bool,
+) {
+    // The stub learns of a timeout or a broken connection by being asked what is next.
+    let Some(end) = Instant::now().checked_add(timeout) else {
+        return;
+    };
+    match transport {
+        Transport::Udp => over_udp(server, message, end, buffer, taken),
+        Transport::Tcp => over_tcp(server, message, end, buffer, taken),
+    };
+}
 
 /// The time left before `end`, or `None` when it has passed.
 fn remaining(end: Instant) -> Option<Duration> {
@@ -13,34 +34,23 @@ fn remaining(end: Instant) -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
-/// `timeout` from now, never past `deadline`.
-fn until(timeout: Duration, deadline: Instant) -> Instant {
-    Instant::now()
-        .checked_add(timeout)
-        .map_or(deadline, |end| end.min(deadline))
-}
-
-/// Send `query` to `server` and wait for the answer to it. `None` is every way of not getting one.
-pub(crate) fn exchange(
+fn over_udp(
     server: SocketAddr,
-    query: &Query,
-    timeout: Duration,
-    deadline: Instant,
+    message: &[u8],
+    end: Instant,
     buffer: &mut [u8],
-) -> Option<Response> {
-    let request = query.encode().ok()?;
+    mut taken: impl FnMut(&[u8]) -> bool,
+) -> Option<()> {
     let local: SocketAddr = if server.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    // A new socket for each query, so the operating system picks its source port; connected, so it hands over only
+    // A new socket for each send, so the operating system picks its source port; connected, so it hands over only
     // what comes from the server's address and port (RFC 5452 9.1, 9.2).
     let socket = UdpSocket::bind(local).ok()?;
     socket.connect(server).ok()?;
-    socket.send(&request).ok()?;
-    let pending = Pending::from_query(server, Transport::Udp, query);
-    let end = until(timeout, deadline);
+    socket.send(message).ok()?;
     loop {
         socket.set_read_timeout(Some(remaining(end)?)).ok()?;
         let length = match socket.recv(buffer) {
@@ -48,28 +58,22 @@ pub(crate) fn exchange(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return None,
         };
-        match pending.check(&server, Transport::Udp, buffer.get(..length)?) {
-            Outcome::Ignore(_) => {}
-            Outcome::Response(response) => return Some(*response),
-            Outcome::RetryOverTcp(_) => {
-                let end = until(timeout, deadline);
-                return over_tcp(server, query, &request, end, buffer);
-            }
+        if taken(buffer.get(..length)?) {
+            return Some(());
         }
     }
 }
 
 fn over_tcp(
     server: SocketAddr,
-    query: &Query,
-    request: &[u8],
+    message: &[u8],
     end: Instant,
     buffer: &mut [u8],
-) -> Option<Response> {
+    mut taken: impl FnMut(&[u8]) -> bool,
+) -> Option<()> {
     let mut connection = TcpStream::connect_timeout(&server, remaining(end)?).ok()?;
     connection.set_write_timeout(Some(remaining(end)?)).ok()?;
-    connection.write_all(&stream::frame(request).ok()?).ok()?;
-    let pending = Pending::from_query(server, Transport::Tcp, query);
+    connection.write_all(&stream::frame(message).ok()?).ok()?;
     let mut messages = Reassembler::default();
     loop {
         connection.set_read_timeout(Some(remaining(end)?)).ok()?;
@@ -81,9 +85,8 @@ fn over_tcp(
         };
         let mut input = buffer.get(..length)?;
         while let Some(message) = messages.next_message(&mut input).ok()? {
-            if let Outcome::Response(response) = pending.check(&server, Transport::Tcp, &message) {
-                // There is nothing larger than TCP to ask over, so a truncated answer here is no answer.
-                return (!response.truncated).then_some(*response);
+            if taken(&message) {
+                return Some(());
             }
         }
     }

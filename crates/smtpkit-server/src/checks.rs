@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use smtpkit_dkim::{PermFail, SignatureResult, Verdict, VerifyOptions};
 use smtpkit_dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
 use smtpkit_lookup::{Lookup, LookupError};
-use smtpkit_resolver::{Config, StubResolver};
+use smtpkit_resolver::{Config, ConfigError, StubResolver};
 use smtpkit_spf::{Client, SpfResult};
 
 use crate::policy::CheckSettings;
@@ -47,16 +47,22 @@ pub(crate) struct Assessment {
     pub dmarc: &'static str,
 }
 
-/// Run the checks, asking the configured resolvers. `None` when no resolver can be set up.
-pub(crate) fn assess(settings: &CheckSettings, subject: &Subject<'_>) -> Option<Assessment> {
-    let resolver = StubResolver::new(Config::new(settings.resolvers.clone()))
-        .map_err(|e| eprintln!("cannot check senders: {e}"))
-        .ok()?;
+/// The resolver that every message's checks clone, so that they share its memory of failed lookups.
+pub(crate) fn resolver(settings: &CheckSettings) -> Result<StubResolver, ConfigError> {
+    StubResolver::new(Config::new(settings.resolvers.clone()))
+}
+
+/// Run the checks, asking the configured resolvers through `resolver`.
+pub(crate) fn assess(
+    resolver: StubResolver,
+    settings: &CheckSettings,
+    subject: &Subject<'_>,
+) -> Assessment {
     let mut lookup = Bounded {
         inner: resolver,
         until: Instant::now() + settings.budget,
     };
-    Some(assess_with(&mut lookup, settings.reject, subject))
+    assess_with(&mut lookup, settings.reject, subject)
 }
 
 /// A lookup that answers nothing once the time for one message is used up.

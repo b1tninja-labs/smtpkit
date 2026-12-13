@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cryptokit::rsa::RsaPrivateKey;
-use dnskit::wire::{Rdata, Record};
+use dnskit::wire::{Rcode, Rdata, Record};
 use smtpkit_dkim::{SignOptions, sign};
 use smtpkit_server::driver::{Host, StopHandle};
 use smtpkit_server::policy::{Problem, Settings};
@@ -292,4 +292,18 @@ fn check_settings() {
         problem("resolver 127.0.0.1:53\ndmarc enforce\n"),
         Problem::BadValue
     );
+}
+
+#[test]
+fn a_lookup_that_failed_is_not_made_again_for_the_next_message() {
+    let broken = dns::Server::start(|query, _| {
+        let failed = dns::response(query, Rcode::SERVFAIL, Vec::new());
+        vec![dns::encode(&failed)]
+    });
+    let server = Running::start(&format!("resolver {}\n", broken.address));
+    assert!(server.send("a@lab.test", LETTER).starts_with("250"));
+    let asked = broken.seen().len();
+    assert!(asked > 0);
+    assert!(server.send("a@lab.test", LETTER).starts_with("250"));
+    assert_eq!(broken.seen().len(), asked);
 }

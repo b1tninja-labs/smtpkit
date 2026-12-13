@@ -11,7 +11,7 @@ use smtpkit::{Config, ConfigError, Event, Mailbox, Message, Recipient, Reply, Se
 
 use crate::Account;
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
-use crate::checks::{Assessment, Subject, assess, strip_claimed};
+use crate::checks::{self, Assessment, Subject, assess, strip_claimed};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
 use crate::queue::{Envelope, Staged};
@@ -20,6 +20,7 @@ use crate::signing::Signers;
 use crate::store::Delivery;
 use crate::tls::{Identity, Received, Session, TlsError};
 use crate::trace::{TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields};
+use smtpkit_resolver::StubResolver;
 
 /// How often a blocked read wakes to look at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(100);
@@ -47,6 +48,8 @@ pub enum StartError {
     Relay(String),
     /// A DKIM key could not be used. The text names no key material.
     Dkim(String),
+    /// The resolvers that senders are checked with could not be used.
+    Resolver(String),
 }
 
 impl std::fmt::Display for StartError {
@@ -60,6 +63,7 @@ impl std::fmt::Display for StartError {
             Self::Users(what) => f.write_str(what),
             Self::Relay(what) => write!(f, "cannot send mail on: {what}"),
             Self::Dkim(what) => write!(f, "cannot sign: {what}"),
+            Self::Resolver(what) => write!(f, "cannot check senders: {what}"),
         }
     }
 }
@@ -92,6 +96,8 @@ struct Shared {
     credentials: Option<Arc<dyn Credentials>>,
     relay: Option<Arc<Relay>>,
     signers: Signers,
+    /// Cloned for each message that is checked.
+    resolver: Option<StubResolver>,
 }
 
 /// What a listener is for.
@@ -185,6 +191,12 @@ impl Host {
             .map_err(StartError::Relay)?
             .map(Arc::new);
         let signers = Signers::load(&settings.dkim).map_err(StartError::Dkim)?;
+        let resolver = settings
+            .checks
+            .as_ref()
+            .map(checks::resolver)
+            .transpose()
+            .map_err(|e| StartError::Resolver(e.to_string()))?;
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -195,6 +207,7 @@ impl Host {
             credentials,
             relay,
             signers,
+            resolver,
         });
         let settings = &shared.settings;
         let kinds = [
@@ -859,7 +872,9 @@ impl Connection<'_> {
             return None;
         }
         let domain = message.mail.from.as_ref().map(|m| m.domain().as_str());
-        assess(
+        let resolver = self.shared.resolver.clone()?;
+        Some(assess(
+            resolver,
             checks,
             &Subject {
                 hostname: self.shared.settings.hostname.as_str(),
@@ -870,7 +885,7 @@ impl Connection<'_> {
                 content: &message.content,
                 now,
             },
-        )
+        ))
     }
 
     /// Write the copy of a message that is to be sent on, if it has recipients elsewhere.

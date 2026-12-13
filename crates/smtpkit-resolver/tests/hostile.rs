@@ -241,6 +241,13 @@ fn unusable_configurations_are_refused() {
             Some(ConfigError::BadServer(bad))
         );
     }
+    assert_eq!(
+        refused(Config {
+            attempts: 4,
+            ..Config::new([server])
+        }),
+        Some(ConfigError::TooManyAttempts)
+    );
     let base = Config::new([server]);
     for zero in [
         Config {
@@ -271,4 +278,33 @@ fn unbounded_waits_do_not_panic() {
     })
     .unwrap();
     assert_eq!(resolver.ipv4("host.lab.test"), Ok(vec![GOOD]));
+}
+
+#[test]
+fn a_failure_is_remembered_and_shared_by_clones() {
+    let server =
+        Server::start(|query, _| vec![encode(&response(query, Rcode::SERVFAIL, Vec::new()))]);
+    let mut resolver = server.resolver();
+    let failed = Err(LookupError::Temporary);
+    assert_eq!(resolver.ipv4("host.lab.test"), failed);
+    // The test resolver asks once.
+    assert_eq!(server.seen().len(), 1);
+    assert_eq!(resolver.ipv4("host.lab.test"), failed);
+    assert_eq!(resolver.clone().ipv4("HOST.lab.test"), failed);
+    assert_eq!(server.seen().len(), 1);
+    // Another question is another matter.
+    assert_eq!(resolver.ipv4("other.lab.test"), failed);
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[test]
+fn special_names_are_not_sent() {
+    let server = Server::start(|query, _| vec![good(query)]);
+    let mut resolver = server.resolver();
+    assert_eq!(resolver.txt("x.onion"), Err(LookupError::NoSuchDomain));
+    assert_eq!(resolver.txt("x.invalid."), Err(LookupError::NoSuchDomain));
+    assert_eq!(resolver.ipv4("printer.local"), Err(LookupError::Temporary));
+    assert_eq!(resolver.ipv4("localhost"), Ok(vec![Ipv4Addr::LOCALHOST]));
+    assert_eq!(resolver.mx("localhost"), Ok(Vec::new()));
+    assert_eq!(server.seen().len(), 0);
 }
