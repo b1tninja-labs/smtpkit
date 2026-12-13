@@ -1,5 +1,6 @@
 //! Verifier actions (RFC 6376 section 6).
 
+use crate::key::{Algorithm, PublicKey};
 use crate::message::{Canonicalization, Field, Message, MessageError, is_field_name};
 use crate::{MAX_SIGNED_NAMES, key, tags};
 use alloc::collections::BTreeMap;
@@ -7,6 +8,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+use cryptokit::ed25519;
 use cryptokit::rsa::HashAlg;
 use smtpkit_lookup::{Lookup, LookupError};
 
@@ -57,7 +59,7 @@ pub enum PermFail {
     Version,
     /// `a=rsa-sha1`, which RFC 8301 forbids.
     Sha1,
-    /// An algorithm this crate does not implement, `ed25519-sha256` among them.
+    /// An algorithm this crate does not implement.
     UnsupportedAlgorithm,
     /// An unknown `c=` algorithm.
     UnsupportedCanonicalization,
@@ -272,6 +274,7 @@ fn base64(value: &[u8]) -> Result<Vec<u8>, PermFail> {
 }
 
 struct Signature<'a> {
+    algorithm: Algorithm,
     header: Canonicalization,
     body: Canonicalization,
     domain: String,
@@ -307,11 +310,12 @@ fn read_signature<'a>(
     if required("v")? != b"1" {
         return Err(PermFail::Version);
     }
-    match required("a")? {
-        b"rsa-sha256" => {}
+    let algorithm = match required("a")? {
+        b"rsa-sha256" => Algorithm::Rsa,
+        b"ed25519-sha256" => Algorithm::Ed25519,
         b"rsa-sha1" => return Err(PermFail::Sha1),
         _ => return Err(PermFail::UnsupportedAlgorithm),
-    }
+    };
     let b = tags::find(&tags, "b").ok_or(PermFail::MissingTag)?;
     let signed = base64(b.value)?;
     let body_hash = base64(required("bh")?)?;
@@ -380,6 +384,7 @@ fn read_signature<'a>(
     unsigned.extend_from_slice(&field.raw[start + b.span.end..]);
 
     Ok(Signature {
+        algorithm,
         header,
         body,
         domain,
@@ -461,7 +466,7 @@ impl<L: Lookup + ?Sized> Verification<'_, '_, L> {
     ) -> Result<(), PermFail> {
         result.testing = false;
         result.unsigned_body = 0;
-        let record = key::parse(record)?;
+        let record = key::parse(record, signature.algorithm)?;
         result.testing = record.testing;
         let key = record.key?;
         if record.strict_identity && signature.identity_domain != signature.domain {
@@ -484,8 +489,20 @@ impl<L: Lookup + ?Sized> Verification<'_, '_, L> {
             signature.header,
             Some(index),
         );
-        key.verify_pkcs1_v15(HashAlg::Sha256, &digest, &signature.value)
-            .map_err(|_| PermFail::SignatureMismatch)?;
+        let good = match &key {
+            PublicKey::Rsa(key) => key
+                .verify_pkcs1_v15(HashAlg::Sha256, &digest, &signature.value)
+                .is_ok(),
+            // PureEdDSA over the SHA-256 hash (RFC 8463 section 3).
+            PublicKey::Ed25519(key) => signature
+                .value
+                .as_slice()
+                .try_into()
+                .is_ok_and(|value| ed25519::verify(key, &digest, value).is_ok()),
+        };
+        if !good {
+            return Err(PermFail::SignatureMismatch);
+        }
         result.unsigned_body = signature.length.map_or(0, |l| length - l);
         if result.unsigned_body > 0 && !self.options.allow_unsigned_body {
             return Err(PermFail::UnsignedContent);

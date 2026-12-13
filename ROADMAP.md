@@ -126,8 +126,7 @@ Asked for by the owner on 2026-12-12. SPF (`smtpkit-spf`), DKIM with RSA (`smtpk
 (`smtpkit-dmarc`) are built as libraries with no I/O, asking their DNS questions through `smtpkit-lookup`;
 `smtpkit-resolver` answers them with `dnskit`. The server runs them on arriving mail when a `resolver` is configured
 (`docs/config.md`). Status of each RFC was read with `rfc_info`; for an open row a section number is where to start
-reading, and the text and errata are to be read before it is built. `cryptokit` now has Ed25519, which
-`mail.dkim.ed25519` needs, so nothing outside blocks that row. After it: ARC and reports.
+reading, and the text and errata are to be read before it is built. Next: ARC and reports.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
@@ -135,8 +134,8 @@ reading, and the text and errata are to be read before it is built. `cryptokit` 
 | [open] | `mail.iprev`: the peer address is checked against its reverse and forward names. | RFC 8601 §3 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_iprev` |
 | [ok] | `mail.resolver`: DNS questions go to configured resolvers over UDP, then TCP when truncated; replies that do not match the query are ignored; nothing is DNSSEC validated. | RFC 5452 §9; RFC 7766 §5 | `crates/smtpkit-resolver/tests/hostile.rs::wrong_id_is_ignored` |
 | [ok] | `mail.spf`: SPF is evaluated for the `HELO` and `MAIL FROM` identities, within its lookup limits. | RFC 7208 §4, §5, §8 | `crates/smtpkit-spf/tests/rules.rs::ten_terms_that_query_are_the_limit_across_recursion` |
-| [ok] | `mail.dkim.verify`: `rsa-sha256` signatures are verified; `rsa-sha1` and short RSA keys are refused. | RFC 6376 §6; RFC 8301 §3 | `crates/smtpkit-dkim/tests/vectors.rs::rfc_8463_rsa_signature_verifies_and_ed25519_is_unsupported` |
-| [open] | `mail.dkim.ed25519`: `ed25519-sha256` signatures are verified; today they are reported as unsupported. | RFC 8463 §3, §4 | `crates/smtpkit-dkim/tests/roadmap_stubs.rs::mail_dkim_ed25519` |
+| [ok] | `mail.dkim.verify`: `rsa-sha256` signatures are verified; `rsa-sha1` and short RSA keys are refused. | RFC 6376 §6; RFC 8301 §3 | `crates/smtpkit-dkim/tests/vectors.rs::rfc_8463_both_signatures_verify` |
+| [ok] | `mail.dkim.ed25519`: `ed25519-sha256` signatures are verified. | RFC 8463 §3, §4 | `crates/smtpkit-dkim/tests/vectors.rs::rfc_8463_both_signatures_verify` |
 | [ok] | `mail.dkim.sign`: a message is signed with a given RSA key, and verifies in every canonicalization. | RFC 6376 §5; RFC 8301 §3 | `crates/smtpkit-dkim/tests/sign.rs::round_trips_in_every_canonicalization` |
 | [ok] | `mail.dmarc`: the policy of the author domain is found by the DNS tree walk, identifier alignment applied to SPF and DKIM, and the published handling returned. | RFC 9989 §4.4, §4.10, §5.3 | `crates/smtpkit-dmarc/tests/tree_walk.rs::appendix_b_4_2_deep_example` |
 | [ok] | `mail.host.checks`: SPF, DKIM and DMARC are checked on arriving mail and recorded; `p=reject` is honoured only where the settings ask for it. | RFC 9989 §5.3, §5.4 | `crates/smtpkit-server/tests/checks.rs::a_dmarc_failure_is_recorded_and_the_mail_kept_unless_the_settings_say_reject` |

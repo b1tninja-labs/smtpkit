@@ -61,7 +61,7 @@ DMARC policy only if told to (`docs/config.md`). The checks are libraries with n
 | Crate | What it does | Not yet |
 |---|---|---|
 | `smtpkit-spf` | SPF evaluation (RFC 7208) | internationalized domains must already be A-labels |
-| `smtpkit-dkim` | DKIM signing and verification with `rsa-sha256` | Ed25519; signing has no RSA blinding |
+| `smtpkit-dkim` | DKIM verification with `rsa-sha256` and `ed25519-sha256`, signing with `rsa-sha256` | Ed25519 signing; RSA signing has no blinding |
 | `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports; full IDNA normalization |
 
 They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with

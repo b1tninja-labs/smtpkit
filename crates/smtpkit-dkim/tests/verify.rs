@@ -37,7 +37,7 @@ fn rsa_sha1_never_verifies() {
 
 #[test]
 fn unknown_algorithms_are_ignored() {
-    for a in ["ed25519-sha256", "rsa-sha512", "RSA-SHA256"] {
+    for a in ["ed448-sha256", "rsa-sha512", "RSA-SHA256"] {
         fails(
             &message(&tags().replace("rsa-sha256", a)),
             PermFail::UnsupportedAlgorithm,

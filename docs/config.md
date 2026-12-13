@@ -158,8 +158,8 @@ be lost. Nothing is done about `p=quarantine` or an SPF `fail` beyond recording 
 
 When a resolver does not answer, the results say `temperror` and the message is **taken**, under `dmarc reject` too.
 The checks of one message take at most a minute. A field of arriving mail that claims this host's name, or the name of
-one of its domains, is removed whether or not anything is checked. Not checked: `ed25519-sha256` signatures (written
-as `neutral`) and the peer's reverse name.
+one of its domains, is removed whether or not anything is checked. Both `rsa-sha256` and `ed25519-sha256` signatures are
+verified. The peer's reverse name is not checked.
 
 ## Keys
 

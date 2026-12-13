@@ -8,7 +8,7 @@ description = "DKIM signing and verification (RFC 6376), with no I/O."
 publish = false
 
 [dependencies]
-cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["sha2", "rsa", "bignum"] }
+cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["sha2", "rsa", "bignum", "ed25519"] }
 mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
 smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
 

@@ -54,16 +54,14 @@ fn rfc8463_dns() -> MemoryLookup {
 }
 
 #[test]
-fn rfc_8463_rsa_signature_verifies_and_ed25519_is_unsupported() {
+fn rfc_8463_both_signatures_verify() {
     let mut lookup = rfc8463_dns();
     let report = run(RFC8463, &mut lookup);
     let [ed, rsa] = &report.signatures[..] else {
         panic!("two signatures");
     };
-    assert_eq!(
-        ed.verdict,
-        Verdict::PermFail(PermFail::UnsupportedAlgorithm)
-    );
+    assert_eq!(ed.verdict, Verdict::Pass);
+    assert_eq!(ed.algorithm.as_deref(), Some("ed25519-sha256"));
     assert_eq!(ed.selector.as_deref(), Some("brisbane"));
     assert_eq!(rsa.verdict, Verdict::Pass);
     assert_eq!(rsa.domain.as_deref(), Some("football.example.com"));
@@ -73,22 +71,61 @@ fn rfc_8463_rsa_signature_verifies_and_ed25519_is_unsupported() {
     assert_eq!(rsa.signed_fields.len(), 8);
     assert_eq!(
         report.passing_domains().collect::<Vec<_>>(),
-        ["football.example.com"]
+        ["football.example.com", "football.example.com"]
     );
-    // No key is fetched for a signature that cannot be checked.
-    assert_eq!(lookup.asked, ["test._domainkey.football.example.com"]);
+    assert_eq!(
+        lookup.asked,
+        [
+            "brisbane._domainkey.football.example.com",
+            "test._domainkey.football.example.com"
+        ]
+    );
 }
 
 #[test]
 fn rfc_8463_message_altered_does_not_verify() {
-    let second = |message: &str| run(message, &mut rfc8463_dns()).signatures[1].verdict;
+    let both = |message: &str| {
+        let report = run(message, &mut rfc8463_dns());
+        [report.signatures[0].verdict, report.signatures[1].verdict]
+    };
     assert_eq!(
-        second(&RFC8463.replace("hungry", "Hungry")),
-        Verdict::PermFail(PermFail::BodyHashMismatch)
+        both(&RFC8463.replace("hungry", "Hungry")),
+        [Verdict::PermFail(PermFail::BodyHashMismatch); 2]
     );
     assert_eq!(
-        second(&RFC8463.replace("Is dinner", "Is supper")),
-        Verdict::PermFail(PermFail::SignatureMismatch)
+        both(&RFC8463.replace("Is dinner", "Is supper")),
+        [Verdict::PermFail(PermFail::SignatureMismatch); 2]
+    );
+}
+
+/// The Ed25519 key record of appendix A.2 put to other uses.
+#[test]
+fn rfc_8463_ed25519_key_and_signature_are_checked() {
+    const KEY: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+    let first = |message: &str, record: &str| {
+        let mut lookup = MemoryLookup::default();
+        lookup.add_txt("brisbane._domainkey.football.example.com", record);
+        run(message, &mut lookup).signatures[0].verdict
+    };
+    let fail = Verdict::PermFail;
+    let ed = |p: &str| first(RFC8463, &format!("v=DKIM1; k=ed25519; p={p}"));
+    assert_eq!(ed(KEY), Verdict::Pass);
+    assert_eq!(ed(""), fail(PermFail::KeyRevoked));
+    // 31 and 33 octets.
+    assert_eq!(ed(&"A".repeat(42)), fail(PermFail::KeySyntax));
+    assert_eq!(ed(&"A".repeat(44)), fail(PermFail::KeySyntax));
+    // Another key: RFC 8032 section 7.1, test 2.
+    assert_eq!(
+        ed("PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="),
+        fail(PermFail::SignatureMismatch)
+    );
+    // A record without `k=` holds an RSA key.
+    assert_eq!(first(RFC8463, &format!("p={KEY}")), fail(PermFail::KeyType));
+    // A signature shorter than 64 octets.
+    let short = RFC8463.replace("Fa3bT3FY5OsU7ZbnKELq+eXdp1Q1Dw==", "Fa3bT3FY5OsU7ZbnKELq");
+    assert_eq!(
+        first(&short, &format!("k=ed25519; p={KEY}")),
+        fail(PermFail::SignatureMismatch)
     );
 }
 

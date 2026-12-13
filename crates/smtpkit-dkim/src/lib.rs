@@ -7,9 +7,8 @@
 //!   [`Report::passing_domains`] is what DMARC identifier alignment should use.
 //! * [`sign`] returns the `DKIM-Signature` field to put in front of the message.
 //!
-//! Only `rsa-sha256` is computed. `rsa-sha1` never verifies and RSA keys under 1024 bits are refused (RFC 8301).
-//! `ed25519-sha256` (RFC 8463, which requires verifiers to implement it) is **not** implemented: such a signature
-//! is reported as [`PermFail::UnsupportedAlgorithm`].
+//! [`verify`] takes `rsa-sha256` and `ed25519-sha256` (RFC 8463); [`sign`] makes `rsa-sha256` only. `rsa-sha1`
+//! never verifies and RSA keys under 1024 bits are refused (RFC 8301).
 //!
 //! A passing signature says nothing about header fields it does not cover, nor that the message has only one `From`
 //! field (RFC 6376 section 8.15); a consumer that shows or aligns on `From` must check that itself.

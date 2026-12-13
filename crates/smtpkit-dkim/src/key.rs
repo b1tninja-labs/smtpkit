@@ -1,7 +1,8 @@
-//! Key records (RFC 6376 section 3.6.1) and the DER of the RSA public key inside them.
+//! Key records (RFC 6376 section 3.6.1, RFC 8463 section 4.2) and the public keys inside them.
 
 use crate::verify::PermFail;
 use crate::{MAX_KEY_BITS, MIN_KEY_BITS, tags};
+use cryptokit::ed25519;
 use cryptokit::rsa::RsaPublicKey;
 
 /// The longest key record read. A 4096-bit key takes under 800 characters.
@@ -10,17 +11,31 @@ const MAX_RECORD: usize = 4096;
 /// The longest public exponent accepted, in octets (RFC 6376 section 8.13).
 const MAX_EXPONENT: usize = 4;
 
+/// What the `a=` tag of a signature says made it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Algorithm {
+    /// `rsa-sha256`.
+    Rsa,
+    /// `ed25519-sha256`.
+    Ed25519,
+}
+
+pub(crate) enum PublicKey {
+    Rsa(RsaPublicKey),
+    Ed25519([u8; ed25519::PUBLIC_KEY_LEN]),
+}
+
 pub(crate) struct KeyRecord {
     /// `t=y`.
     pub(crate) testing: bool,
     /// `t=s`: the `i=` domain must be `d=` itself.
     pub(crate) strict_identity: bool,
-    pub(crate) key: Result<RsaPublicKey, PermFail>,
+    pub(crate) key: Result<PublicKey, PermFail>,
 }
 
-/// Read a record for an `rsa-sha256` signature. A record that cannot be read at all is the outer `Err`, so that the
+/// Read a record for a signature made with `algorithm`. A record that cannot be read at all is the outer `Err`, so that the
 /// flags of a record whose key is unusable are still reported.
-pub(crate) fn parse(record: &[u8]) -> Result<KeyRecord, PermFail> {
+pub(crate) fn parse(record: &[u8], algorithm: Algorithm) -> Result<KeyRecord, PermFail> {
     if record.len() > MAX_RECORD {
         return Err(PermFail::KeySyntax);
     }
@@ -42,7 +57,13 @@ pub(crate) fn parse(record: &[u8]) -> Result<KeyRecord, PermFail> {
                 return Err(PermFail::KeyHashNotAllowed);
             }
         }
-        if tags::find(&tags, "k").is_some_and(|k| k.value != b"rsa") {
+        // `k=` is `rsa` when absent, and must be the kind of key the signature was made with.
+        let kind: &[u8] = tags::find(&tags, "k").map_or(b"rsa", |k| k.value);
+        let wanted: &[u8] = match algorithm {
+            Algorithm::Rsa => b"rsa",
+            Algorithm::Ed25519 => b"ed25519",
+        };
+        if kind != wanted {
             return Err(PermFail::KeyType);
         }
         if let Some(s) = tags::find(&tags, "s") {
@@ -54,9 +75,15 @@ pub(crate) fn parse(record: &[u8]) -> Result<KeyRecord, PermFail> {
         if p.value.is_empty() {
             return Err(PermFail::KeyRevoked);
         }
-        let der = mxkit_core::base64::decode(&tags::without_fws(p.value))
+        let octets = mxkit_core::base64::decode(&tags::without_fws(p.value))
             .map_err(|_| PermFail::KeySyntax)?;
-        public_key(&der)
+        match algorithm {
+            Algorithm::Rsa => rsa_key(&octets).map(PublicKey::Rsa),
+            // The key itself, with no wrapping (RFC 8463 section 4.2).
+            Algorithm::Ed25519 => <[u8; ed25519::PUBLIC_KEY_LEN]>::try_from(octets.as_slice())
+                .map(PublicKey::Ed25519)
+                .map_err(|_| PermFail::KeySyntax),
+        }
     })();
     Ok(KeyRecord {
         testing,
@@ -123,7 +150,7 @@ fn subject_public_key(der: &[u8]) -> Option<&[u8]> {
 
 /// `p=` is an `RSAPublicKey` by the text of RFC 6376, and a `SubjectPublicKeyInfo` in nearly every record published
 /// (appendix C of RFC 6376, erratum 3017). Both are read.
-fn public_key(der: &[u8]) -> Result<RsaPublicKey, PermFail> {
+fn rsa_key(der: &[u8]) -> Result<RsaPublicKey, PermFail> {
     let (n, e) = pkcs1(subject_public_key(der).unwrap_or(der)).ok_or(PermFail::KeySyntax)?;
     let bits = n.len() * 8 - n.first().map_or(0, |b| b.leading_zeros() as usize);
     if bits < MIN_KEY_BITS {
