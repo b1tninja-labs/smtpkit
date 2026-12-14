@@ -1,0 +1,14 @@
+[package]
+name = "smtpkit-report"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What the mail reports share: gzip, mailto addresses, dates and the report message, with no I/O."
+publish = false
+
+[dependencies]
+mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
+
+[lints]
+workspace = true
