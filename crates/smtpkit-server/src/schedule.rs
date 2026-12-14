@@ -95,7 +95,7 @@ impl Schedule {
         id: &str,
         owner: &str,
         report: bool,
-        mut destinations: impl Iterator<Item = &'a str>,
+        destinations: impl Iterator<Item = &'a str>,
         now: Instant,
     ) -> bool {
         let theirs = self.busy.values().filter(|t| t.owner == owner).count();
@@ -110,7 +110,10 @@ impl Schedule {
             held: None,
         };
         self.busy.insert(id.to_owned(), taken);
-        let any = destinations.any(|d| self.hold(limits, id, d, now));
+        // An entry with nobody left to send to is taken too, to be removed.
+        let mut destinations = destinations.peekable();
+        let any =
+            destinations.peek().is_none() || destinations.any(|d| self.hold(limits, id, d, now));
         if !any {
             self.busy.remove(id);
         }
@@ -211,6 +214,8 @@ mod tests {
         assert!(take(&mut s, "b0", "b", false, &["d3"]));
         s.finish("a0");
         assert!(take(&mut s, "a3", "a", false, &["d0"]));
+        // Nobody to send to: it still has to be taken, or it would stay for good.
+        assert!(take(&mut s, "empty", "c", false, &[]));
     }
 
     #[test]
