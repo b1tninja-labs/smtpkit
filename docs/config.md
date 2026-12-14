@@ -456,11 +456,14 @@ counted; one that dies loses it.
 
 - `mailto:` goes through the queue like other mail, DKIM signed. It is delivered **whatever the destination's MTA-STS
   policy or `TLSA` records say**, with TLS where offered, as the RFC requires; its session is not counted.
-- `https:` is one `POST` of the compressed report, to addresses delivery may use (`direct-private`), over TLS verified
+- `https:` is one `POST` of the compressed report to each of the first two such URIs of a record, to addresses delivery
+  may use (`direct-private`), over TLS verified
   against `relay-ca` (revocation is not asked about), following no redirect. A failure is tried again, after 1, 2, 4
   and 8 hours; what waits is lost with the server.
 - No day sends to more than 1000 destinations, or to more than 50 of one destination domain or host, and nothing is
   queued while the queue holds 5000 messages or more.
+- A stop waits for the reports `tls-report-stop-wait` seconds, 30 unless given (1 to 600), and no `POST` begun in that
+  time takes more than 5. One already under way when the stop is asked for may still take its own 30.
 
 ## DMARC aggregate reports
 
@@ -577,6 +580,7 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `feedback` | the local address abuse reports arrive at | once; needs `resolver`, `relay-host` or `direct on`, `seal-key` and `feedback-reporter` | none: reports are only mail |
 | `feedback-reporter` | a domain whose signed reports count, subdomains included | with `feedback`, at most 64 | |
 | `tls-report` | the local address TLS reports are sent from | once; needs `direct on` and a `dkim` key for its domain | none: no reports |
+| `tls-report-stop-wait` | seconds a stop still sends TLS reports, 1 to 600 | once, with `tls-report` | 30 |
 | `dmarc-report` | the local address DMARC aggregate reports are sent from | once; needs `resolver`, `relay-host` or `direct on`, and a `dkim` key for its domain | none: no reports |
 | `unsubscribe` | a list address and the `https://` prefix of its unsubscription URIs, at most 200 characters | once an address, at most 64; needs a `dkim` key for its domain | none |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |

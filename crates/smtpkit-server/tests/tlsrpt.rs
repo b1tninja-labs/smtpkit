@@ -8,9 +8,10 @@ mod inflate;
 mod pki;
 mod world;
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dnskit::wire::{Rdata, Record};
 use smtpkit::base64_decode;
@@ -319,6 +320,66 @@ fn a_report_is_posted_to_an_https_destination() {
         json.contains("\"total-successful-session-count\":1"),
         "{json}"
     );
+}
+
+/// Eight URIs of one record, each as given.
+fn eight(port: u16) -> String {
+    let uris: Vec<String> = (0..8)
+        .map(|i| format!("https://tls.lab.test:{port}/{i}"))
+        .collect();
+    uris.join(",")
+}
+
+#[test]
+fn a_report_is_posted_to_no_more_than_two_uris_of_a_record() {
+    let certificates = Certificates::new();
+    let host = certificates.host("tls.lab.test", "201 Created", "");
+    let (near, far) = (Scratch::new(), Scratch::new());
+    let other = certificates.verified(&far);
+    let dns = lab(&records(&eight(host.port)));
+    let port = other.addresses[0].port();
+    let sender = sender(&near, &dns, port, &certificates.settings());
+    submit(&sender, &["carol@far.lab.test"]);
+    until("delivery", || {
+        far.delivered("far.lab.test", "carol").len() == 1
+    });
+    until("empty queue", || near.queued().is_empty());
+    send_now(&sender);
+    until("two posts", || host.bodies().len() == 2);
+    // The stop sends whatever is left, so nothing more was waiting to go.
+    drop(sender);
+    assert_eq!(host.bodies().len(), 2);
+}
+
+/// A stranger names the destinations; ones that take a connection and say nothing must not hold up a stop.
+#[test]
+fn a_stop_does_not_wait_for_silent_report_hosts() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let https = silent.local_addr().unwrap().port();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&held);
+    thread::spawn(move || {
+        for stream in silent.incoming() {
+            keep.lock().unwrap().push(stream.unwrap());
+        }
+    });
+    let certificates = Certificates::new();
+    let (near, far) = (Scratch::new(), Scratch::new());
+    let other = certificates.verified(&far);
+    let dns = lab(&records(&eight(https)));
+    let port = other.addresses[0].port();
+    let extra = format!("{}tls-report-stop-wait 2\n", certificates.settings());
+    let sender = sender(&near, &dns, port, &extra);
+    submit(&sender, &["carol@far.lab.test"]);
+    until("delivery", || {
+        far.delivered("far.lab.test", "carol").len() == 1
+    });
+    until("empty queue", || near.queued().is_empty());
+    let started = Instant::now();
+    drop(sender);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "stop took {took:?}");
+    assert_eq!(held.lock().unwrap().len(), 1);
 }
 
 #[test]

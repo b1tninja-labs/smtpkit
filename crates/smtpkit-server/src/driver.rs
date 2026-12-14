@@ -290,11 +290,10 @@ impl Host {
             .dmarc_report
             .clone()
             .map(|from| Arc::new(Reporting::new(from, SystemTime::now())));
-        let tls_reporting = settings
-            .extras
-            .tls_report
-            .clone()
-            .map(|from| Arc::new(TlsReporting::new(from, SystemTime::now())));
+        let tls_reporting = settings.extras.tls_report.clone().map(|from| {
+            let wait = settings.extras.tls_report_stop_wait;
+            Arc::new(TlsReporting::new(from, SystemTime::now(), wait))
+        });
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,

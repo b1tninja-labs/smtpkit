@@ -580,8 +580,13 @@ impl Draft {
                 }
             }
             "direct-address" => self.relay.line(key, value)?,
-            "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" | "dmarc-report"
-            | "tls-report" => {
+            "seal-key"
+            | "unsubscribe"
+            | "feedback"
+            | "feedback-reporter"
+            | "dmarc-report"
+            | "tls-report"
+            | "tls-report-stop-wait" => {
                 self.extras.line(number, key, value)?;
             }
             _ => self.single(number, key, value)?,

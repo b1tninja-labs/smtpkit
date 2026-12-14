@@ -7,14 +7,14 @@
 //! one that dies loses it, and so does a destination not yet reached.
 //!
 //! **A stranger names the destinations**, so they are bounded: at most [`MAX_DOMAINS`] domains a period, the caps of
-//! [`Sent`] on what one day sends, `https` only to addresses delivery may use, over TLS that verifies, following no
-//! redirect. A report sent by mail is delivered whatever MTA-STS and DANE say of the destination (section 3), and the
+//! [`Sent`] on what one day sends, `https` only to addresses delivery may use and to [`MAX_POSTS`] URIs of one record,
+//! over TLS that verifies, following no redirect. A stop waits no longer for them than it was told to. A report sent by mail is delivered whatever MTA-STS and DANE say of the destination (section 3), and the
 //! session that carries it is not counted.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,12 +43,14 @@ const MAX_WAITING: usize = 100;
 /// How often one is tried, the waits doubling from an hour: within the day of section 5.5.
 const TRIES: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(3600);
-/// How long the reports of a stopping server may take to be made.
-const LAST_WORDS: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(100);
 /// The longest one `POST`, and one read or write of it.
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest one `POST` of a stopping server.
+const LAST_POST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most `https` URIs of one record that are posted to (section 3: each may be tried, one is enough).
+const MAX_POSTS: usize = 2;
 /// The most of an answer to a `POST` that is read.
 const MAX_ANSWER: usize = 64 * 1024;
 
@@ -60,16 +62,16 @@ pub(crate) struct Https {
 }
 
 impl Https {
-    /// `POST` a compressed report (section 5.4).
-    fn post(&self, url: &str, body: &[u8]) -> Result<(), String> {
+    /// `POST` a compressed report (section 5.4), taking no longer than `limit`.
+    fn post(&self, url: &str, body: &[u8], limit: Duration) -> Result<(), String> {
         let url = Url::parse(url).map_err(|_| "not a usable URL")?;
         let config = Config {
             limits: Limits {
                 max_body: MAX_ANSWER,
                 max_redirects: 0,
-                connect_timeout: STEP_TIMEOUT,
-                io_timeout: STEP_TIMEOUT,
-                total_timeout: POST_TIMEOUT,
+                connect_timeout: STEP_TIMEOUT.min(limit),
+                io_timeout: STEP_TIMEOUT.min(limit),
+                total_timeout: limit,
                 ..Limits::default()
             },
             redirects: Redirects::Refuse,
@@ -126,8 +128,10 @@ pub(crate) struct TlsReporting {
     collected: Mutex<Collected>,
     /// Asks for what has been counted to be sent before the day is over.
     now: AtomicBool,
-    /// No more will be counted: send what there is and end.
-    last: AtomicBool,
+    /// When it was said that no more will be counted: what there is is sent, and the thread ends.
+    stopping: OnceLock<Instant>,
+    /// How long after that reports may still be sent.
+    last_words: Duration,
     sequence: AtomicU64,
 }
 
@@ -145,8 +149,8 @@ fn delay() -> Duration {
 }
 
 impl TlsReporting {
-    /// Reports from `from`, the first period starting at `started`.
-    pub(crate) fn new(from: Account, started: SystemTime) -> Self {
+    /// Reports from `from`, the first period starting at `started`, a stop waiting `last_words` for them.
+    pub(crate) fn new(from: Account, started: SystemTime, last_words: Duration) -> Self {
         Self {
             from,
             collected: Mutex::new(Collected {
@@ -155,7 +159,8 @@ impl TlsReporting {
                 full: false,
             }),
             now: AtomicBool::new(false),
-            last: AtomicBool::new(false),
+            stopping: OnceLock::new(),
+            last_words,
             sequence: AtomicU64::new(0),
         }
     }
@@ -195,7 +200,16 @@ impl TlsReporting {
 
     /// Say that no more will be counted.
     pub(crate) fn finish(&self) {
-        self.last.store(true, Ordering::SeqCst);
+        self.stopping.get_or_init(Instant::now);
+    }
+
+    /// How long a `POST` begun at `at` may take; `None` when it is too late for one.
+    fn post_limit(&self, at: Instant) -> Option<Duration> {
+        let Some(stopping) = self.stopping.get() else {
+            return Some(POST_TIMEOUT);
+        };
+        let left = (*stopping + self.last_words).saturating_duration_since(at);
+        (!left.is_zero()).then(|| left.min(LAST_POST_TIMEOUT))
     }
 
     /// The period that is over at `now`, or the one under way when `early`, taken out with its first and last
@@ -227,7 +241,7 @@ impl TlsReporting {
         let mut sent = Sent::default();
         let mut day = seconds(SystemTime::now()) / PERIOD;
         loop {
-            let last = self.last.load(Ordering::SeqCst);
+            let last = self.stopping.get().is_some();
             let early = self.now.swap(false, Ordering::SeqCst) || last;
             let now = seconds(SystemTime::now());
             if now / PERIOD != day {
@@ -249,7 +263,6 @@ impl TlsReporting {
                     });
                 }
             }
-            let until = Instant::now() + LAST_WORDS;
             loop {
                 let at = Instant::now();
                 // Asked to send, or stopping: nothing is held back that has not failed.
@@ -257,7 +270,7 @@ impl TlsReporting {
                 let Some(one) = waiting.iter().position(due) else {
                     break;
                 };
-                if last && at >= until {
+                if self.post_limit(at).is_none() {
                     eprintln!("stopping: not every TLS report was sent");
                     break;
                 }
@@ -336,6 +349,7 @@ impl TlsReporting {
                         return Self::again(one, waiting, "the record could not be looked up");
                     }
                 };
+                let mut posts = 0;
                 for destination in record.rua {
                     match destination {
                         Destination::Mail(to) => {
@@ -345,8 +359,11 @@ impl TlsReporting {
                         }
                         Destination::Https(url) => {
                             // Counted by the host the report would be posted to, however the URI is written.
-                            if host_of(&url).is_some_and(|host| sent.allow(&host)) {
-                                Self::post(
+                            if posts < MAX_POSTS
+                                && host_of(&url).is_some_and(|host| sent.allow(&host))
+                            {
+                                posts += 1;
+                                self.post(
                                     https,
                                     Waiting {
                                         report: one.report.clone(),
@@ -362,15 +379,23 @@ impl TlsReporting {
                     }
                 }
             }
-            Next::Post(_) => Self::post(https, one, waiting),
+            Next::Post(_) => self.post(https, one, waiting),
         }
     }
 
-    fn post(https: &Https, one: Waiting, waiting: &mut Vec<Waiting>) {
+    fn post(&self, https: &Https, one: Waiting, waiting: &mut Vec<Waiting>) {
         let Next::Post(url) = &one.next else {
             return;
         };
-        match https.post(url, &one.report.compressed()) {
+        // Looked at before each one: a stop is not to wait for every URI a stranger wrote.
+        let Some(limit) = self.post_limit(Instant::now()) else {
+            eprintln!(
+                "stopping: the TLS report about {} was not posted",
+                one.domain
+            );
+            return;
+        };
+        match https.post(url, &one.report.compressed(), limit) {
             Ok(()) => eprintln!("TLS report about {} posted", one.domain),
             Err(why) => Self::again(one, waiting, &why),
         }
@@ -427,6 +452,20 @@ fn host_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopping_server_posts_briefly_and_then_not_at_all() {
+        let from = Account::new("tlsrpt", "example.org").unwrap();
+        let reporting = TlsReporting::new(from, SystemTime::now(), Duration::from_secs(30));
+        let start = Instant::now();
+        assert_eq!(reporting.post_limit(start), Some(POST_TIMEOUT));
+        reporting.finish();
+        let stopping = *reporting.stopping.get().unwrap();
+        let after = |seconds| reporting.post_limit(stopping + Duration::from_secs(seconds));
+        assert_eq!(after(0), Some(LAST_POST_TIMEOUT));
+        assert_eq!(after(28), Some(Duration::from_secs(2)));
+        assert_eq!(after(30), None);
+    }
 
     /// The daily cap for one destination must hold however its URI is written.
     #[test]

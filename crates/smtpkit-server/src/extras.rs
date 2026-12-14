@@ -2,6 +2,7 @@
 //! unless configured (`docs/config.md`).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::Account;
 use crate::policy::{Problem, account, domain_name, path};
@@ -44,6 +45,8 @@ pub struct Extras {
     pub dmarc_report: Option<Account>,
     /// The address TLS reports (RFC 8460) are sent from; without it, none are made.
     pub tls_report: Option<Account>,
+    /// How long a stopping server still sends TLS reports.
+    pub tls_report_stop_wait: Duration,
 }
 
 /// What the lines said, with the line of each entry.
@@ -55,7 +58,12 @@ pub(crate) struct Draft {
     reporters: Vec<String>,
     dmarc_report: Option<(usize, Account)>,
     tls_report: Option<(usize, Account)>,
+    tls_report_stop_wait: Option<Duration>,
 }
+
+/// How long a stopping server sends TLS reports unless told, and the most it can be told.
+const DEFAULT_STOP_WAIT: Duration = Duration::from_secs(30);
+const MAX_STOP_WAIT: u64 = 600;
 
 /// An `https` URI with a host, of characters that stand in `<...>` in a header field as they are.
 fn is_prefix(url: &str) -> bool {
@@ -100,6 +108,17 @@ impl Draft {
             "tls-report" => {
                 let address = (number, account(value)?);
                 if self.tls_report.replace(address).is_some() {
+                    return Err(Problem::Repeated);
+                }
+            }
+            "tls-report-stop-wait" => {
+                let seconds: u64 = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_STOP_WAIT).contains(n))
+                    .ok_or(Problem::BadValue)?;
+                let wait = Duration::from_secs(seconds);
+                if self.tls_report_stop_wait.replace(wait).is_some() {
                     return Err(Problem::Repeated);
                 }
             }
@@ -193,8 +212,12 @@ impl Draft {
                 return Err((None, Problem::Missing(key)));
             }
         }
+        if self.tls_report.is_none() && self.tls_report_stop_wait.is_some() {
+            return Err((None, Problem::Missing("tls-report")));
+        }
         Ok(Extras {
             tls_report: self.tls_report.map(|(_, from)| from),
+            tls_report_stop_wait: self.tls_report_stop_wait.unwrap_or(DEFAULT_STOP_WAIT),
             dmarc_report: self.dmarc_report.map(|(_, from)| from),
             feedback,
             seal_key: self.seal_key,
