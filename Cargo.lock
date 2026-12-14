@@ -15,6 +15,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "certpath-fetch"
+version = "0.1.0"
+dependencies = [
+ "berkit",
+ "certpath",
+ "x509kit",
+]
+
+[[package]]
 name = "certpath-tlskit"
 version = "0.1.0"
 dependencies = [
@@ -142,6 +151,7 @@ name = "smtpkit-server"
 version = "0.1.0"
 dependencies = [
  "certpath",
+ "certpath-fetch",
  "certpath-tlskit",
  "cryptokit 0.1.0",
  "dnskit",

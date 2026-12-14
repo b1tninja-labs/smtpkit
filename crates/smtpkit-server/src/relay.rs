@@ -27,8 +27,8 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,9 +44,10 @@ use crate::Account;
 use crate::policy::RelaySettings;
 use crate::queue::{Envelope, Queue, Queued};
 use crate::report::{Action, Failed, MAX_HEADERS, Report};
+use crate::revocation::{Checker, Finding};
 use crate::spool::{self, Joined};
 use crate::store::Delivery;
-use crate::verify::{Anchors, Verifier};
+use crate::verify::{Anchors, Judged, Verifier};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest wait for the smarthost to say something. RFC 5321 section 4.5.3.2 allows up to ten minutes after
@@ -74,6 +75,7 @@ struct Login {
 pub struct Relay {
     settings: RelaySettings,
     anchors: Anchors,
+    revocation: Checker,
     login: Option<Login>,
     queue: Queue,
     /// Set when a message has been queued, so that it is not left waiting for the next look.
@@ -158,9 +160,11 @@ impl Relay {
         let queue = Queue::open(&settings.queue)
             .and_then(|q| q.sweep().map(|()| q))
             .map_err(|e| format!("cannot open the queue {}: {e}", settings.queue.display()))?;
+        let revocation = Checker::new(settings.revocation, settings.revocation_private);
         Ok(Self {
             settings,
             anchors,
+            revocation,
             login,
             queue,
             fresh: AtomicBool::new(false),
@@ -582,7 +586,7 @@ impl Relay {
         Err(last)
     }
 
-    fn tls(&self) -> Result<tlskit::tls::Client<Verifier>, Trouble> {
+    fn tls(&self, judged: &Judged) -> Result<tlskit::tls::Client<Verifier>, Trouble> {
         let name = &self.settings.host;
         // An address is not sent as a server name.
         let config = ConfigBuilder {
@@ -598,12 +602,31 @@ impl Relay {
                 .build()
                 .map_err(|e| Trouble::Network(format!("TLS: {e}")))?,
             random::boxed(),
-            Verifier::new(self.anchors.clone(), name),
+            Verifier::new(self.anchors.clone(), name, Arc::clone(judged)),
         )
         .map_err(broken)
     }
 
     /// One connection, from the greeting to the answer for the data.
+    /// Whether the certificate just accepted may be used, by what is known of its revocation.
+    fn unrevoked(&self, judged: &Judged) -> Result<(), Trouble> {
+        let accepted = judged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Trouble::Tls("TLS: the certificate was not judged".into()))?;
+        match self.revocation.check(&accepted) {
+            Finding::Good => Ok(()),
+            Finding::Revoked => Err(Trouble::Tls(
+                "TLS: the smarthost's certificate is revoked".into(),
+            )),
+            // Nothing is learned against the smarthost, so even a message that requires TLS waits.
+            Finding::Unknown => Err(Trouble::Network(
+                "TLS: the revocation status of the smarthost's certificate could not be established".into(),
+            )),
+        }
+    }
+
     fn converse(
         &self,
         site: &Site,
@@ -616,8 +639,9 @@ impl Relay {
         let mut stream = self.connect()?;
         let mut tls = None;
         let mut secured = false;
+        let judged = Judged::default();
         if self.settings.implicit_tls {
-            let mut session = self.tls()?;
+            let mut session = self.tls(&judged)?;
             stream.write_all(&session.take_output()).map_err(network)?;
             tls = Some(session);
         }
@@ -662,6 +686,8 @@ impl Relay {
                     while let Some(event) = session.poll_event() {
                         match event {
                             Event::HandshakeComplete => {
+                                // Before anything is said, the login and the message least of all.
+                                self.unrevoked(&judged)?;
                                 secured = true;
                                 attempt.secured = true;
                                 if !self.settings.implicit_tls {
@@ -676,7 +702,7 @@ impl Relay {
             }
             let done = match smtp.poll() {
                 Ok(Some(ClientEvent::StartTls)) => {
-                    let mut session = self.tls()?;
+                    let mut session = self.tls(&judged)?;
                     stream.write_all(&session.take_output()).map_err(network)?;
                     tls = Some(session);
                     false

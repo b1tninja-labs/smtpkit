@@ -12,6 +12,8 @@ publish = false
 smtpkit = { path = "../smtpkit", version = "0.1.0" }
 # The smarthost's certificate: a path to a trust anchor and the host name, with tlskit checking the signatures.
 certpath = { path = "../../../certpath", version = "0.1.0" }
+# Its CRLs and OCSP answers: fetched over plain HTTP with bounds and an address rule.
+certpath-fetch = { path = "../../../certpath/extras/certpath-fetch", version = "0.1.0" }
 certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
 mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
 # Reads the DKIM signing keys: tlskit-pki's loader gives a key of another cryptokit build.

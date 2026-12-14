@@ -107,6 +107,19 @@ pub struct CheckSettings {
     pub budget: Duration,
 }
 
+/// What the revocation status of the smarthost's certificate is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Revocation {
+    /// Every certificate of its path below the anchor must be known not to be revoked. Where that cannot be
+    /// established nothing is sent, and the message waits.
+    #[default]
+    Require,
+    /// A certificate known to be revoked is refused; one whose status cannot be had is accepted, and the log says so.
+    IfAvailable,
+    /// Nothing is fetched.
+    Off,
+}
+
 /// The one server that submitted mail for other domains is sent through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelaySettings {
@@ -128,6 +141,10 @@ pub struct RelaySettings {
     pub expire: Duration,
     /// How long a message waits before its submitter is told so, once; zero tells nothing.
     pub delay_notice: Duration,
+    /// What is asked about revocation.
+    pub revocation: Revocation,
+    /// Fetch revocation status from addresses that are not public too, for an authority inside one's own network.
+    pub revocation_private: bool,
 }
 
 /// The local addresses, and the account each delivers to.
@@ -278,6 +295,8 @@ struct RelayDraft {
     retry: Option<Duration>,
     expire: Option<Duration>,
     delay_notice: Option<Duration>,
+    revocation: Option<Revocation>,
+    revocation_private: Option<bool>,
 }
 
 impl RelayDraft {
@@ -303,6 +322,21 @@ impl RelayDraft {
             "relay-retry" => self.retry = Some(seconds(value, 1)?),
             "relay-expire" => self.expire = Some(seconds(value, 1)?),
             "relay-delay-notice" => self.delay_notice = Some(seconds(value, 0)?),
+            "relay-revocation" => {
+                self.revocation = Some(match value {
+                    "require" => Revocation::Require,
+                    "if-available" => Revocation::IfAvailable,
+                    "off" => Revocation::Off,
+                    _ => return Err(Problem::BadValue),
+                });
+            }
+            "relay-revocation-private" => {
+                self.revocation_private = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Problem::BadValue),
+                });
+            }
             _ => return Err(Problem::UnknownKey),
         }
         Ok(())
@@ -317,7 +351,9 @@ impl RelayDraft {
             && self.queue.is_none()
             && self.retry.is_none()
             && self.expire.is_none()
-            && self.delay_notice.is_none();
+            && self.delay_notice.is_none()
+            && self.revocation.is_none()
+            && self.revocation_private.is_none();
         let Some(host) = self.host else {
             return if unused { Ok(None) } else { Err("relay-host") };
         };
@@ -332,6 +368,8 @@ impl RelayDraft {
             retry: self.retry.unwrap_or(DEFAULT_RETRY),
             expire: self.expire.unwrap_or(DEFAULT_EXPIRE),
             delay_notice: self.delay_notice.unwrap_or(DEFAULT_DELAY_NOTICE),
+            revocation: self.revocation.unwrap_or_default(),
+            revocation_private: self.revocation_private.unwrap_or(false),
         }))
     }
 }

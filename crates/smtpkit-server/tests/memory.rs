@@ -354,7 +354,7 @@ impl Lab {
             &format!(
                 "listen-submission 127.0.0.1:0\ntls-certificate {}\ntls-key {}\nusers {{store}}/users\n\
                  queue {{store}}/queue\nrelay-host 127.0.0.1\nrelay-port {}\nrelay-tls implicit\n\
-                 relay-ca {}\nrelay-retry 1\ndkim example.org sel {}\n",
+                 relay-ca {}\nrelay-retry 1\nrelay-revocation off\ndkim example.org sel {}\n",
                 data("test-only-cert.pem"),
                 data("test-only-key.pem"),
                 smarthost.addresses[1].port(),

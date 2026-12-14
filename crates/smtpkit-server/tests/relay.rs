@@ -2,6 +2,7 @@
 //! mail leaves this machine.
 
 mod common;
+mod pki;
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -19,7 +20,7 @@ use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::users_line;
 use smtpkit_server::driver::{Host, StartError, StopHandle};
-use smtpkit_server::policy::{Problem, Settings};
+use smtpkit_server::policy::{Problem, Revocation, Settings};
 use smtpkit_server::queue::Queue;
 use smtpkit_server::store::DirStore;
 use smtpkit_server::tls::Identity;
@@ -131,6 +132,8 @@ fn sender_text(store: &Path, port: u16, extra: &str) -> String {
         ("relay-host", "127.0.0.1".to_owned()),
         ("relay-ca", data("relay-test-only-ca.pem")),
         ("relay-retry", "1".to_owned()),
+        // The test certificates name no CRL or responder; the revocation tests make their own.
+        ("relay-revocation", "off".to_owned()),
     ] {
         if !extra.lines().any(|l| l.split(' ').next() == Some(key)) {
             let _ = writeln!(all, "{key} {value}");
@@ -1086,4 +1089,160 @@ fn a_whole_internationalized_message_comes_back_as_message_global() {
             "the body, kept private\r\n",
         ],
     );
+}
+
+/// A smarthost with a certificate of a fresh authority, and a sender that trusts it. `revocation` is what the sender's
+/// configuration says of it.
+struct Revocable {
+    far: Scratch,
+    near: Scratch,
+    authority: pki::Authority,
+    _smarthost: Running,
+    sender: Running,
+}
+
+impl Revocable {
+    fn start(crl_says_revoked: Option<bool>, revocation: &str) -> Self {
+        let (far, near) = (Scratch::new(), Scratch::new());
+        let authority = pki::Authority::start(crl_says_revoked);
+        std::fs::write(far.0.join("certificate.pem"), &authority.certificate).unwrap();
+        std::fs::write(near.0.join("authority.pem"), &authority.anchor).unwrap();
+        let extra = format!(
+            "listen-tls 127.0.0.1:0\ndomain remote.example\nmailbox carol@remote.example\n\
+             tls-certificate {}\ntls-key {}\n",
+            far.0.join("certificate.pem").display(),
+            data("relay-test-only-key.pem")
+        );
+        let smarthost = Running::start(&text(&far.0, &extra), &far.0);
+        let port = smarthost.addresses[1].port();
+        let expire = if revocation.contains("relay-expire") {
+            ""
+        } else {
+            "relay-expire 3\n"
+        };
+        let extra = format!(
+            "relay-tls implicit\n{expire}relay-ca {}\n{revocation}",
+            near.0.join("authority.pem").display()
+        );
+        let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
+        Self {
+            far,
+            near,
+            authority,
+            _smarthost: smarthost,
+            sender,
+        }
+    }
+
+    fn arrives(&self) {
+        submit(&self.sender, "alice@example.org", &["carol@remote.example"]);
+        until("delivery", || {
+            !self.far.delivered("remote.example", "carol").is_empty()
+        });
+        until("empty queue", || self.near.queued().is_empty());
+    }
+
+    /// The message is given up on without the smarthost having had it; the report's status is `status`.
+    fn is_refused(&self, mail: &str, status: &str) {
+        submit_asking(
+            &self.sender,
+            "alice@example.org",
+            mail,
+            &[("carol@remote.example", "")],
+        );
+        until("report", || {
+            !self.near.delivered("example.org", "alice").is_empty()
+        });
+        until("empty queue", || self.near.queued().is_empty());
+        assert_eq!(self.far.delivered("remote.example", "carol").len(), 0);
+        let report = &self.near.delivered("example.org", "alice")[0];
+        assert!(
+            report.contains(&format!("Status: {status}\r\n")),
+            "{report}"
+        );
+    }
+
+    fn asked(&self) -> usize {
+        self.authority.asked.load(Ordering::SeqCst)
+    }
+}
+
+const REQUIRE: &str = "relay-revocation require\n";
+const PRIVATE: &str = "relay-revocation-private on\n";
+
+#[test]
+fn a_certificate_its_authority_has_not_revoked_is_used() {
+    let case = Revocable::start(Some(false), &format!("{REQUIRE}{PRIVATE}"));
+    case.arrives();
+    assert_eq!(case.asked(), 1);
+}
+
+#[test]
+fn a_revoked_certificate_is_refused() {
+    for revocation in [
+        "relay-revocation require\n",
+        "relay-revocation if-available\n",
+    ] {
+        let case = Revocable::start(Some(true), &format!("{revocation}{PRIVATE}"));
+        case.is_refused("", "4.4.7");
+        assert!(case.asked() > 0);
+    }
+    // Known to be revoked: a message that requires TLS is not kept waiting.
+    let case = Revocable::start(Some(true), &format!("{REQUIRE}{PRIVATE}"));
+    case.is_refused(" REQUIRETLS", "5.7.10");
+}
+
+#[test]
+fn a_status_that_cannot_be_had_stops_the_mail_unless_told_otherwise() {
+    // Required: nothing is sent, and the message is tried until it expires.
+    let case = Revocable::start(None, &format!("{REQUIRE}{PRIVATE}"));
+    case.is_refused("", "4.4.7");
+    assert!(case.asked() > 0);
+
+    let case = Revocable::start(None, &format!("relay-revocation if-available\n{PRIVATE}"));
+    case.arrives();
+    assert!(case.asked() > 0);
+
+    // Not being able to ask is no reason to give up a message that requires TLS: it waits.
+    let case = Revocable::start(None, &format!("relay-expire 600\n{REQUIRE}{PRIVATE}"));
+    submit_asking(
+        &case.sender,
+        "alice@example.org",
+        " REQUIRETLS",
+        &[("carol@remote.example", "")],
+    );
+    tried(&case.near, 2);
+    assert_eq!(case.near.delivered("example.org", "alice").len(), 0);
+    assert_eq!(case.far.delivered("remote.example", "carol").len(), 0);
+}
+
+#[test]
+fn an_address_that_is_not_public_is_not_fetched_from_unless_allowed() {
+    let case = Revocable::start(Some(false), REQUIRE);
+    case.is_refused("", "4.4.7");
+    assert_eq!(case.asked(), 0);
+}
+
+#[test]
+fn a_certificate_that_points_at_no_status_is_refused_by_default() {
+    nothing_is_sent("relay-revocation require\n");
+}
+
+#[test]
+fn revocation_settings_have_a_safe_default_and_refuse_other_words() {
+    let scratch = Scratch::new();
+    let base = "listen-submission 127.0.0.1:0\ntls-certificate c\ntls-key k\nqueue q\n\
+                relay-host smarthost.test\nrelay-ca ca\n";
+    let relay = |extra: &str| Settings::parse(&text(&scratch.0, &format!("{base}{extra}")));
+    let settings = relay("").unwrap().relay.unwrap();
+    assert_eq!(settings.revocation, Revocation::Require);
+    assert!(!settings.revocation_private);
+    for bad in [
+        "relay-revocation yes\n",
+        "relay-revocation Require\n",
+        "relay-revocation-private 1\n",
+    ] {
+        let error = relay(bad).unwrap_err();
+        assert_eq!(error.problem, Problem::BadValue, "{bad}");
+    }
 }

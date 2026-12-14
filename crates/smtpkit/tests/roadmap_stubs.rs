@@ -26,11 +26,7 @@
 
 // smtp.host.submission.relay: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.relay.revocation"]
-fn relay_revocation() {
-    unimplemented!();
-}
+// smtp.host.relay.revocation: built, see ROADMAP.md.
 
 // smtp.host.relay.delayed: built, see ROADMAP.md.
 

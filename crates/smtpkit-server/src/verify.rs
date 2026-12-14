@@ -2,13 +2,13 @@
 //! operator named (RFC 5280 section 6, by `certpath`), the host name in the certificate (RFC 9525), and the
 //! handshake signature under its key. All three, or the connection is given up.
 //!
-//! **Revocation is not checked.** No CRL or OCSP answer is fetched, so a certificate that was revoked and has not
-//! expired is accepted.
+//! **Revocation is not judged here.** The accepted path is kept, and the relay asks about it (`revocation`) before it
+//! says anything over the connection.
 
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use certpath::hostname::{self, Options, Reference};
@@ -75,24 +75,35 @@ impl Anchors {
     }
 }
 
+/// The path by which a certificate was accepted, as [`validate`] takes it, and the anchor it ends at.
+#[derive(Debug, Clone)]
+pub(crate) struct Accepted {
+    pub path: Vec<Vec<u8>>,
+    pub anchor: Vec<u8>,
+}
+
+/// Where a [`Verifier`] leaves what it accepted.
+pub(crate) type Judged = Arc<Mutex<Option<Accepted>>>;
+
 /// The judgement of one handshake with the host `name`.
 #[derive(Debug)]
 pub struct Verifier {
     anchors: Anchors,
     name: String,
+    judged: Judged,
 }
 
 impl Verifier {
     /// For a connection to `name`, a domain name or an IP address.
-    #[must_use]
-    pub fn new(anchors: Anchors, name: &str) -> Self {
+    pub(crate) fn new(anchors: Anchors, name: &str, judged: Judged) -> Self {
         Self {
             anchors,
             name: name.to_owned(),
+            judged,
         }
     }
 
-    fn judge(&self, auth: &ServerAuth<'_>, now: SystemTime) -> Result<(), Alert> {
+    fn judge(&self, auth: &ServerAuth<'_>, now: SystemTime) -> Result<Accepted, Alert> {
         let time = now
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -140,9 +151,18 @@ impl Verifier {
                 (verified.map(|_| ()), ())
             },
         );
-        if found.is_err() {
+        let Ok(found) = found else {
             return Err(Alert::UnknownCa);
-        }
+        };
+        let accepted = Accepted {
+            path: found
+                .candidate
+                .path()
+                .iter()
+                .map(|der| der.to_vec())
+                .collect(),
+            anchor: self.anchors.0[found.candidate.anchor].clone(),
+        };
 
         let address: Option<Vec<u8>> = self.name.parse::<IpAddr>().ok().map(|a| match a {
             IpAddr::V4(a) => a.octets().to_vec(),
@@ -167,15 +187,24 @@ impl Verifier {
             auth.signature,
             auth.version,
         )
-        .map_err(|_| Alert::DecryptError)
+        .map_err(|_| Alert::DecryptError)?;
+        Ok(accepted)
     }
 }
 
 impl Authenticator for Verifier {
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
-        match self.judge(auth, SystemTime::now()) {
-            Ok(()) => Verdict::Accept,
-            Err(alert) => Verdict::Reject(alert),
+        let judged = self.judge(auth, SystemTime::now());
+        let mut kept = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
+        match judged {
+            Ok(accepted) => {
+                *kept = Some(accepted);
+                Verdict::Accept
+            }
+            Err(alert) => {
+                *kept = None;
+                Verdict::Reject(alert)
+            }
         }
     }
 }

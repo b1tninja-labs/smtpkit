@@ -16,7 +16,7 @@ policy and report libraries have their own sections.
 
 With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port. With a users file it also takes
 submissions on ports 587 and 465, and with a smarthost configured it queues what they send elsewhere and passes it
-on over verified TLS, telling the submitter when a message is delayed or given up on. Submitters may ask for delivery status
+on over verified TLS with the certificate's revocation checked, telling the submitter when a message is delayed or given up on. Submitters may ask for delivery status
 notifications (RFC 3461), and may require TLS for a message (`REQUIRETLS`, RFC 8689). A mail server on the same host
 can hand it mail over LMTP (RFC 2033); the library's server and client both speak it. It takes `BDAT` chunks, and binary
 mail where told to (RFC 3030). A message is written to disk as it arrives and handled from there, so what the server

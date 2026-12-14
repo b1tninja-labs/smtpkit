@@ -98,7 +98,7 @@ queue /var/spool/smtpkit
 
 - The connection is always inside TLS: `STARTTLS` on port 587, or `relay-tls implicit` on port 465. The smarthost's
   certificate must lead to one of the authorities in `relay-ca` and name `relay-host`. There is no way to switch either
-  off. Revocation is not checked. A certificate that signs itself cannot be its own authority here.
+  off. A certificate that signs itself cannot be its own authority here. Revocation is asked about (below).
 - `relay-credentials` is a file of two lines, the user name and the password, in clear: let only the server read it.
 - The queue directory holds messages and their addresses; it belongs to one server. A submitter is told 250 once the
   message is there.
@@ -158,6 +158,42 @@ like any other; one that is to be sent on is tagged in the queue and goes to the
 - A `TLS-Required: No` header field (RFC 8689 section 3) is left in the message for the smarthost to act on. It does not
   relax anything here: the link to the smarthost carries the password and other users' mail, so it is always inside TLS
   with a verified certificate, where section 4.2.2 would have the message go without.
+
+### Revocation of the smarthost's certificate
+
+After the certificate has been accepted, and before anything is said over the connection, the CRLs and OCSP answers
+that its path names are fetched and judged, for every certificate below the authority in `relay-ca`.
+
+```text
+relay-revocation require
+relay-revocation-private off
+```
+
+`relay-revocation` is one of:
+
+- `require`, the default: every certificate must be known not to be revoked.
+- `if-available`: a certificate known to be revoked is refused; one whose status cannot be had is accepted, and the
+  log says so. Whoever can block the fetch can then have a revoked certificate accepted.
+- `off`: nothing is fetched.
+
+What happens to the mail:
+
+| What was found | The message | With `REQUIRETLS` |
+|---|---|---|
+| revoked | nothing is sent; tried again, and reported when `relay-expire` has passed | failed at once, 5.7.10 |
+| status not to be had, under `require` | nothing is sent; tried again, and reported when `relay-expire` has passed | the same: it waits |
+
+"Not to be had" covers a certificate that names no CRL and no OCSP responder, a server that does not answer or answers
+with an error, an answer that is stale, too large or not signed by an authority for that certificate, and a URL this
+client does not take. So **an authority of your own that publishes neither needs `if-available` or `off`**.
+
+- Only `http` URLs are fetched. An address that is not public (loopback, private, link-local) is refused unless
+  `relay-revocation-private on`, which an authority inside your own network needs.
+- A CRL is kept in memory while it is current (at most 8, 32 MiB together; one of more than 10 MiB is not read). An
+  OCSP answer is asked for on every connection, without a nonce, and OCSP stapled to the handshake is not read.
+- One exchange takes at most 10 seconds. The fetch runs on the sending thread: a slow server holds up the queue, and
+  the server's stop, for as long as the exchanges add up to.
+- The CRL and OCSP servers learn when this host connects to the smarthost.
 
 ## Delivery status notifications
 
@@ -283,6 +319,8 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `relay-tls` | `starttls` or `implicit` | once | `starttls` |
 | `relay-ca` | PEM file of the trusted authorities, the rest of the line | once, with `relay-host` | |
 | `relay-credentials` | file with the user name and password, the rest of the line | once | none: no `AUTH` |
+| `relay-revocation` | `require`, `if-available` or `off` | once | `require` |
+| `relay-revocation-private` | `on` or `off`: fetch revocation status from addresses that are not public | once | `off` |
 | `queue` | directory of the queue, the rest of the line | once, with `relay-host` | |
 | `relay-retry` | seconds before the second and third attempt, 1 to 2592000; later ones wait four times as long, at most three hours | once | 1800 |
 | `relay-delay-notice` | seconds a message waits before its submitter is told, 0 to 2592000; 0 tells nothing | once | 14400 |

@@ -163,6 +163,15 @@ message signature with unsigned body under `l=` does not verify; one naming an A
 instance tag must come first, as the ABNF has it. No ARC chain from another implementation has been tested, and the
 example of appendix B cannot be, having no keys.
 
+## Read for revocation (2026-12-13)
+
+RFC 5280 §6.3 to §6.3.2 and the end of §6.3.3: the inputs and state of CRL processing, and that a status still not
+determined after every CRL is `UNDETERMINED`. The algorithm itself, and the judging of OCSP answers (RFC 6960), are
+`certpath`'s, with its own record of what it read and the errata; `certpath-fetch` does the fetching. Choices here:
+`UNDETERMINED` refuses by default; only the smarthost's certificate is in question, so only the relay asks; it asks
+after the name and the handshake signature are accepted, so only what a trusted authority wrote is fetched; OCSP
+stapling is not read.
+
 ## Read for internationalized mail (2026-12-13)
 
 RFC 6531 whole (one verified erratum, 7580: it extends the `Mailbox` of RFC 5321 rather than updating that RFC).

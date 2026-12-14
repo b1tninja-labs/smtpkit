@@ -10,6 +10,7 @@ pub mod policy;
 pub mod queue;
 pub mod relay;
 mod report;
+mod revocation;
 mod signing;
 mod spool;
 pub mod store;
