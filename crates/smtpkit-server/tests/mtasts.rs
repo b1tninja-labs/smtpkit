@@ -9,10 +9,12 @@ mod world;
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dnskit::wire::{Rdata, Record};
+use smtpkit::{MailDsn, RcptDsn};
 use smtpkit_server::policy::{Problem, Route, Settings};
+use smtpkit_server::queue::{Envelope, Queue, Queued};
 use world::{
     Peer, PolicyHost, Running, Scratch, Script, at, commands, far_server_with, mx, sender, submit,
     submit_asking, the_report, until, waiting,
@@ -143,6 +145,46 @@ fn stale_policy_holds(mode: &str) {
 fn a_stale_policy_fails_nothing_for_good_while_a_newer_one_is_announced() {
     stale_policy_holds("enforce");
     stale_policy_holds("none");
+}
+
+/// A stranger publishes where DMARC reports go, so what is met on the way there takes up no room among the policies.
+#[test]
+fn the_policy_of_a_dmarc_report_destination_is_applied_and_not_kept() {
+    let certificates = Certificates::new();
+    let policy = certificates.policy_host("200 OK", &body("enforce", "mail.lab.test"));
+    let (near, far) = (Scratch::new(), Scratch::new());
+    let other = certificates.exchanger(&far);
+    let queue = Queue::open(near.0.join("queue")).unwrap();
+    let envelope = Envelope {
+        from: Some("alice@example.org".into()),
+        owner: "alice@example.org".into(),
+        queued: SystemTime::now(),
+        attempts: 0,
+        next: SystemTime::now(),
+        dsn: MailDsn::default(),
+        recipients: vec![Queued {
+            address: "carol@far.lab.test".into(),
+            dsn: RcptDsn::default(),
+        }],
+        delayed: true,
+        requiretls: false,
+    };
+    let message = b"Subject: a report\r\n\r\nnothing\r\n";
+    let staged = queue.stage("dmarc-1", &[message]).unwrap();
+    staged.commit(&envelope).unwrap();
+    let dns = lab(&published());
+    let _sender = sender(
+        &near,
+        &dns,
+        other.addresses[0].port(),
+        &certificates.settings(&policy),
+    );
+    until("delivery", || {
+        far.delivered("far.lab.test", "carol").len() == 1
+    });
+    assert_eq!(policy.requests().len(), 1);
+    let kept = std::fs::read_dir(near.0.join("queue").join("mta-sts")).unwrap();
+    assert_eq!(kept.count(), 0);
 }
 
 fn lab(records: &[Record]) -> dns::Server {

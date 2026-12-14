@@ -191,8 +191,10 @@ there.** The `_mta-sts` record is asked for at each attempt, and the policy fetc
   takes at most a minute, and it goes only to addresses delivery may use (`direct-private`).
 - A domain whose policy cannot be had, and never was, is delivered to as if it had none, as RFC 8461 section 3.3
   requires: the first contact with a domain can be kept from learning of its policy.
-- Policies are kept for their `max_age` in `mta-sts` under the queue directory, at most 1000 of them, so that a restart
+- Policies are kept for their `max_age` in `mta-sts` under the queue directory, at most 5000 of them, so that a restart
   does not forget them. They are refreshed only while mail is being sent to the domain.
+- A new policy makes room for itself by dropping one that has expired or requires nothing, never an `enforce` policy in
+  force: with 5000 of those, a new one is applied and not kept. A policy met while sending a DMARC report is not kept.
 - `mta-sts-port` is the policy host's port, 443. It is there for tests and closed networks; the public internet uses 443.
 
 Mail through a smarthost needs no policy: the smarthost is always verified against `relay-ca` for `relay-host`.

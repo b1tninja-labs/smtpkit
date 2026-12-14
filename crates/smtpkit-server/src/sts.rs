@@ -6,6 +6,10 @@
 //! the next fetch, does not take it away (§3.3). A domain without one, or whose policy cannot be had and was never
 //! had, is delivered to as if it had none, as §3.3 requires.
 //!
+//! **Only so many are kept, and an `enforce` policy in force is never dropped for another domain's**, or whoever can
+//! have mail sent to enough domains of their own could remove the one that protects a domain they want to intercept.
+//! With no room left a new policy is applied and not kept.
+//!
 //! The policy host's name is built from a stranger's domain, so it is resolved by the configured resolvers, connected
 //! to only at addresses delivery may use, never redirected, and read up to 64 KiB.
 
@@ -33,7 +37,7 @@ use crate::revocation::{Checker, Finding};
 use crate::verify::{Anchors, Judged, Verifier};
 
 /// The most policies kept, and the most failed fetches remembered.
-const MAX_CACHED: usize = 1000;
+const MAX_CACHED: usize = 5000;
 /// The longest file of a kept policy that is read.
 const MAX_FILE: u64 = 2 * MAX_POLICY as u64;
 /// The suggested limit on one fetch (§3.3).
@@ -112,6 +116,15 @@ fn file_name(domain: &str) -> String {
     })
 }
 
+/// The policy that may be dropped to make room for another: one that has expired, or one that requires nothing.
+fn evictable(policies: &HashMap<String, CachedPolicy>, now: u64) -> Option<String> {
+    policies
+        .iter()
+        .filter(|(_, c)| !c.is_valid(now) || c.policy.mode != Mode::Enforce)
+        .min_by_key(|(_, c)| c.fetched + u64::from(c.policy.max_age))
+        .map(|(domain, _)| domain.clone())
+}
+
 /// The domain, the record's `id`, the time of the fetch, then the lines of the policy.
 fn read_policy(text: &str) -> Option<(String, CachedPolicy)> {
     let mut parts = text.splitn(4, '\n');
@@ -175,12 +188,14 @@ impl Sts {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The policy that applies to mail for `domain` now.
+    /// The policy that applies to mail for `domain` now. A policy fetched for it is kept when `learn` says so: not
+    /// for a destination a stranger chose.
     pub(crate) fn applied(
         &self,
         dns: &mut StubResolver,
         revocation: &Checker,
         domain: &str,
+        learn: bool,
         failed: &mut Option<ResultType>,
     ) -> Applied {
         if record_name(domain).is_none() {
@@ -232,7 +247,10 @@ impl Sts {
                 match fetched {
                     Some(new) => {
                         let applied = apply(&new, true);
-                        self.keep(domain, new);
+                        // A policy already kept is brought up to date whoever the mail is for.
+                        if learn || cached.is_some() {
+                            self.keep(domain, new);
+                        }
                         applied
                     }
                     None => fallback.map_or(Applied::Unknown, |old| {
@@ -265,16 +283,14 @@ impl Sts {
         let mut state = self.state();
         state.failed.remove(domain);
         if state.policies.len() >= MAX_CACHED && !state.policies.contains_key(domain) {
-            // Room is made by the one that would expire first.
-            let first = state
-                .policies
-                .iter()
-                .min_by_key(|(_, c)| c.fetched + u64::from(c.policy.max_age))
-                .map(|(domain, _)| domain.clone());
-            if let Some(first) = first {
-                state.policies.remove(&first);
-                let _ = fs::remove_file(self.directory.join(file_name(&first)));
-            }
+            let Some(gone) = evictable(&state.policies, now()) else {
+                eprintln!(
+                    "the MTA-STS policy of {domain} is not kept: {MAX_CACHED} enforced ones are"
+                );
+                return;
+            };
+            state.policies.remove(&gone);
+            let _ = fs::remove_file(self.directory.join(file_name(&gone)));
         }
         state.policies.insert(domain.to_owned(), cached);
         // Written under the lock, so that two writers of one domain do not interleave.
@@ -357,5 +373,55 @@ impl Sts {
             &response.body,
         )
         .map_err(|e| (ResultType::StsPolicyInvalid, e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(mode: &str, max_age: u32) -> CachedPolicy {
+        let body =
+            format!("version: STSv1\r\nmode: {mode}\r\nmx: mx.example\r\nmax_age: {max_age}\r\n");
+        CachedPolicy {
+            policy: Policy::parse(body.as_bytes()).unwrap(),
+            id: "1".into(),
+            fetched: now(),
+        }
+    }
+
+    /// Whoever can have mail sent to many domains of their own must not push another domain's policy out.
+    #[test]
+    fn an_enforced_policy_in_force_is_not_dropped_for_another_domains() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let anchors = Anchors::load(&data.join("relay-test-only-ca.pem")).unwrap();
+        let directory = std::env::temp_dir().join(format!("smtpkit-sts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let sts = Sts::open(anchors, 443, false, directory.clone()).unwrap();
+        // A week, as a large mail provider might publish, among others that ask for a year.
+        {
+            let policies = &mut sts.state().policies;
+            policies.insert("victim.example".into(), kept("enforce", 604_800));
+            policies.insert("testing.example".into(), kept("testing", 31_557_600));
+            for i in 2..MAX_CACHED {
+                let domain = format!("d{i}.attacker.example");
+                policies.insert(domain, kept("enforce", 31_557_600));
+            }
+        }
+        // The one that requires nothing goes first, then nothing does.
+        sts.keep("one.attacker.example", kept("enforce", 31_557_600));
+        sts.keep("two.attacker.example", kept("enforce", 31_557_600));
+        let state = sts.state();
+        let has = |domain: &str| state.policies.contains_key(domain);
+        let seen = (
+            has("victim.example"),
+            has("testing.example"),
+            has("one.attacker.example"),
+            has("two.attacker.example"),
+            state.policies.len(),
+        );
+        drop(state);
+        let _ = fs::remove_dir_all(&directory);
+        assert_eq!(seen, (true, false, true, false, MAX_CACHED));
     }
 }

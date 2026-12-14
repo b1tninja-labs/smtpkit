@@ -447,8 +447,7 @@ impl Relay {
                 }
             } else {
                 // Told to stop in the middle: nothing is known of these, so nothing changes.
-                let Some(attempt) = self.attempt(site, &destination, &part, &content, report)
-                else {
+                let Some(attempt) = self.attempt(site, &destination, &part, &content, id) else {
                     return Ok(());
                 };
                 // A report is delivered by other rules: what became of it says nothing about other mail.
@@ -676,15 +675,13 @@ impl Relay {
         destination: &str,
         envelope: &Envelope,
         content: &File,
-        report: bool,
+        id: &str,
     ) -> Option<Attempt> {
         match &self.way {
             Way::Smarthost(smarthost, login) => {
                 self.through(site, smarthost, login.as_ref(), envelope, content)
             }
-            Way::Direct(direct) => {
-                direct.deliver(self, site, destination, envelope, content, report)
-            }
+            Way::Direct(direct) => direct.deliver(self, site, destination, envelope, content, id),
         }
     }
 

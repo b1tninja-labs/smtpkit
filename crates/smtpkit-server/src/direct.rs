@@ -42,6 +42,7 @@ use tlskit::Alert;
 use tlskit::tls::Random;
 use tlskit_io::random::OsRandom;
 
+use crate::aggregate;
 use crate::dane::{self, Dane};
 use crate::policy::{DirectSettings, RelaySettings};
 use crate::queue::Envelope;
@@ -49,7 +50,7 @@ use crate::relay::{
     Attempt, CONNECT_TIMEOUT, Demand, Hop, NO_TLS, Relay, Site, Trouble, prepare, refused_whole,
 };
 use crate::sts::{Applied, Sts};
-use crate::tlsreport::{Https, TlsReporting};
+use crate::tlsreport::{Https, QUEUE_PREFIX, TlsReporting};
 use crate::verify::Anchors;
 
 /// The most `MX` records used, the most preferred ones.
@@ -367,8 +368,11 @@ impl Direct {
         domain: &str,
         envelope: &Envelope,
         content: &File,
-        report: bool,
+        entry: &str,
     ) -> Option<Attempt> {
+        let report = entry.starts_with(QUEUE_PREFIX);
+        // A stranger published where a DMARC report goes, so no policy met on the way there takes up room.
+        let learn = !entry.starts_with(aggregate::QUEUE_PREFIX);
         // A TLS report is delivered whatever MTA-STS and DANE say, and is not itself counted (RFC 8460 section 3).
         let dane = self.dane && !report;
         let reports = site.reports.as_deref().filter(|_| !report);
@@ -381,7 +385,7 @@ impl Direct {
         let mut unfetched = None;
         let policy = match &self.sts {
             Some(sts) if !report => {
-                sts.applied(&mut dns, relay.revocation(), domain, &mut unfetched)
+                sts.applied(&mut dns, relay.revocation(), domain, learn, &mut unfetched)
             }
             _ => Applied::Nothing,
         };

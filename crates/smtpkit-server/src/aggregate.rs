@@ -106,6 +106,9 @@ impl Sent {
     }
 }
 
+/// How the name of a queue entry that holds a DMARC report begins. Its destinations are those a stranger published.
+pub(crate) const QUEUE_PREFIX: &str = "dmarc-";
+
 /// Where a finished report goes, and as whom.
 pub(crate) struct Outbox<'a> {
     pub hostname: &'a str,
@@ -451,7 +454,11 @@ impl Reporting {
             }
         };
         let n = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let id = format!("dmarc-{:x}-{:x}-{n:x}", seconds(now), std::process::id());
+        let id = format!(
+            "{QUEUE_PREFIX}{:x}-{:x}-{n:x}",
+            seconds(now),
+            std::process::id()
+        );
         let to: Vec<&Address> = to.iter().collect();
         if let Err(e) = send_report(outbox, &self.from, &message, &to, &id, &[], now) {
             eprintln!("DMARC report {message_id} not sent: {e}");
