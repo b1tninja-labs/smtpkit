@@ -194,6 +194,7 @@ name = "tlskit"
 version = "0.2.0"
 dependencies = [
  "cryptokit 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "x509kit",
 ]
 
 [[package]]
