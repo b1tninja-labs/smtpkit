@@ -163,6 +163,11 @@ message signature with unsigned body under `l=` does not verify; one naming an A
 instance tag must come first, as the ABNF has it. No ARC chain from another implementation has been tested, and the
 example of appendix B cannot be, having no keys.
 
+The server seals nothing. §5 has an ARC Sealer add a set when it sends onward a message it did not originate, and
+this host sends on only what authenticated submitters hand in, which originates here and is not assessed. §5.1.5
+allows an ADMD to seal all the mail it receives; received mail is only stored here, so no sealed copy would leave the
+host. Sealing belongs with whatever first sends received mail on.
+
 ## Read for revocation (2026-12-13)
 
 RFC 5280 §6.3 to §6.3.2 and the end of §6.3.3: the inputs and state of CRL processing, and that a status still not
