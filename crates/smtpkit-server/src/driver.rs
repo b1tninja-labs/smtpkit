@@ -372,6 +372,7 @@ impl Host {
             postmaster: settings.policy.postmaster().to_string(),
             delivery: Arc::clone(&self.shared.delivery),
             stop: Arc::clone(&self.shared.stop),
+            listening: self.local_addrs().unwrap_or_default(),
         };
         thread::Builder::new()
             .name("smtp-relay".into())
@@ -851,7 +852,7 @@ impl<'a> Connection<'a> {
     }
 
     /// The address to send to, when `to` is in another domain and this peer may have mail sent there: an
-    /// authenticated submitter, on a server with a smarthost. An address literal is not sent on.
+    /// authenticated submitter, on a server that sends mail on. An address literal is not sent on.
     fn elsewhere(&self, to: &Recipient) -> Option<String> {
         if !self.role.submission || self.user.is_none() || self.shared.relay.is_none() {
             return None;

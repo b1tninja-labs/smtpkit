@@ -6,8 +6,9 @@
 //! rely on that. These are this host's own mailboxes, and [`Account`] keeps them in lower case, so a recipient
 //! matches whatever its ASCII case. `postmaster` has to (section 4.5.1). The envelope keeps what the client wrote.
 //!
-//! **Relaying.** A recipient resolves to a configured local account or to nothing. Where a smarthost is configured
-//! ([`RelaySettings`]), an authenticated submitter may also name mailboxes in other domains; nobody else may.
+//! **Relaying.** A recipient resolves to a configured local account or to nothing. Where mail is sent on
+//! ([`RelaySettings`]), through a smarthost or directly, an authenticated submitter may also name mailboxes in other
+//! domains; nobody else may.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -110,7 +111,11 @@ pub struct CheckSettings {
     pub budget: Duration,
 }
 
-/// What the revocation status of the smarthost's certificate is asked for.
+/// The most `direct-address` lines.
+const MAX_OWN_ADDRESSES: usize = 16;
+
+/// What the revocation status of a certificate that has to be verified, the smarthost's or an `MX` host's, is asked
+/// for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Revocation {
     /// Every certificate of its path below the anchor must be known not to be revoked. Where that cannot be
@@ -123,19 +128,16 @@ pub enum Revocation {
     Off,
 }
 
-/// The one server that submitted mail for other domains is sent through.
+/// How submitted mail for other domains is sent on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelaySettings {
-    /// Its domain name or IP address, which its certificate must name.
-    pub host: String,
-    /// Its port: 587, or 465 with `implicit_tls`, unless another is given.
+    /// Through a smarthost, or to each domain's own mail exchangers.
+    pub route: Route,
+    /// The port connected to: of a smarthost 587, or 465 with implicit TLS, and of a mail exchanger 25, unless
+    /// another is given.
     pub port: u16,
-    /// TLS from the first octet instead of `STARTTLS`.
-    pub implicit_tls: bool,
-    /// The PEM certificates trusted to have issued its certificate.
+    /// The PEM certificates trusted to have issued a certificate that has to be verified.
     pub ca: PathBuf,
-    /// A file holding the user name and the password, a line each.
-    pub credentials: Option<PathBuf>,
     /// The directory of the queue.
     pub queue: PathBuf,
     /// The first wait before trying again; later waits are longer.
@@ -148,6 +150,37 @@ pub struct RelaySettings {
     pub revocation: Revocation,
     /// Fetch revocation status from addresses that are not public too, for an authority inside one's own network.
     pub revocation_private: bool,
+}
+
+/// Where the mail goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// To the one configured server.
+    Smarthost(Smarthost),
+    /// To the mail exchangers each recipient's domain names (RFC 5321 section 5).
+    Direct(DirectSettings),
+}
+
+/// The one server that submitted mail for other domains is sent through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Smarthost {
+    /// Its domain name or IP address, which its certificate must name.
+    pub host: String,
+    /// TLS from the first octet instead of `STARTTLS`.
+    pub implicit_tls: bool,
+    /// A file holding the user name and the password, a line each.
+    pub credentials: Option<PathBuf>,
+}
+
+/// What sending straight to the recipients' mail exchangers needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectSettings {
+    /// The recursive resolvers the exchangers are looked up with: those of the `resolver` lines.
+    pub resolvers: Vec<SocketAddr>,
+    /// Connect to addresses that are not public too. A stranger's DNS can then name hosts inside one's network.
+    pub private: bool,
+    /// Further addresses this host is reached at, for telling that an exchanger is this host.
+    pub own: Vec<IpAddr>,
 }
 
 /// The local addresses, and the account each delivers to.
@@ -228,6 +261,8 @@ pub enum Problem {
     UnknownTarget,
     /// A required key is absent.
     Missing(&'static str),
+    /// A key is given together with another that it rules out.
+    Conflict(&'static str),
 }
 
 /// A configuration was refused.
@@ -252,6 +287,7 @@ impl fmt::Display for SettingsError {
             Problem::UnknownDomain => f.write_str("domain is not configured"),
             Problem::UnknownTarget => f.write_str("target is not a configured mailbox"),
             Problem::Missing(key) => write!(f, "missing `{key}`"),
+            Problem::Conflict(key) => write!(f, "settings of a smarthost do not go with `{key}`"),
         }
     }
 }
@@ -287,7 +323,7 @@ struct Draft {
     extras: extras::Draft,
 }
 
-/// The `relay-` keys and `queue`, as given.
+/// The `relay-` and `direct` keys and `queue`, as given.
 #[derive(Default)]
 struct RelayDraft {
     host: Option<String>,
@@ -301,6 +337,17 @@ struct RelayDraft {
     delay_notice: Option<Duration>,
     revocation: Option<Revocation>,
     revocation_private: Option<bool>,
+    direct: Option<bool>,
+    direct_private: Option<bool>,
+    own: Vec<IpAddr>,
+}
+
+fn switch(value: &str) -> Result<bool, Problem> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(Problem::BadValue),
+    }
 }
 
 impl RelayDraft {
@@ -334,20 +381,30 @@ impl RelayDraft {
                     _ => return Err(Problem::BadValue),
                 });
             }
-            "relay-revocation-private" => {
-                self.revocation_private = Some(match value {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err(Problem::BadValue),
-                });
+            "relay-revocation-private" => self.revocation_private = Some(switch(value)?),
+            "direct" => self.direct = Some(switch(value)?),
+            "direct-private" => self.direct_private = Some(switch(value)?),
+            "direct-address" => {
+                let address: IpAddr = value.parse().map_err(|_| Problem::BadValue)?;
+                if self.own.contains(&address) {
+                    return Err(Problem::Repeated);
+                }
+                if self.own.len() >= MAX_OWN_ADDRESSES {
+                    return Err(Problem::BadValue);
+                }
+                self.own.push(address);
             }
             _ => return Err(Problem::UnknownKey),
         }
         Ok(())
     }
 
-    /// `None` when no `relay-` key or `queue` was given.
-    fn finish(self) -> Result<Option<RelaySettings>, &'static str> {
+    /// `None` when nothing is to be sent on.
+    fn finish(self, resolvers: &[SocketAddr]) -> Result<Option<RelaySettings>, Problem> {
+        let direct = self.direct == Some(true);
+        if !direct && (self.direct_private.is_some() || !self.own.is_empty()) {
+            return Err(Problem::Missing("direct"));
+        }
         let unused = self.port.is_none()
             && self.implicit_tls.is_none()
             && self.ca.is_none()
@@ -358,17 +415,43 @@ impl RelayDraft {
             && self.delay_notice.is_none()
             && self.revocation.is_none()
             && self.revocation_private.is_none();
-        let Some(host) = self.host else {
-            return if unused { Ok(None) } else { Err("relay-host") };
+        let route = if direct {
+            // What belongs to a smarthost does not apply, and must not seem to.
+            if self.host.is_some() || self.implicit_tls.is_some() || self.credentials.is_some() {
+                return Err(Problem::Conflict("direct"));
+            }
+            if resolvers.is_empty() {
+                return Err(Problem::Missing("resolver"));
+            }
+            Route::Direct(DirectSettings {
+                resolvers: resolvers.to_vec(),
+                private: self.direct_private.unwrap_or(false),
+                own: self.own,
+            })
+        } else {
+            let Some(host) = self.host else {
+                return if unused {
+                    Ok(None)
+                } else {
+                    Err(Problem::Missing("relay-host"))
+                };
+            };
+            Route::Smarthost(Smarthost {
+                host,
+                implicit_tls: self.implicit_tls.unwrap_or(false),
+                credentials: self.credentials,
+            })
         };
-        let implicit_tls = self.implicit_tls.unwrap_or(false);
+        let port = self.port.unwrap_or(match &route {
+            Route::Smarthost(smarthost) if smarthost.implicit_tls => 465,
+            Route::Smarthost(_) => 587,
+            Route::Direct(_) => 25,
+        });
         Ok(Some(RelaySettings {
-            host,
-            port: self.port.unwrap_or(if implicit_tls { 465 } else { 587 }),
-            implicit_tls,
-            ca: self.ca.ok_or("relay-ca")?,
-            credentials: self.credentials,
-            queue: self.queue.ok_or("queue")?,
+            route,
+            port,
+            ca: self.ca.ok_or(Problem::Missing("relay-ca"))?,
+            queue: self.queue.ok_or(Problem::Missing("queue"))?,
             retry: self.retry.unwrap_or(DEFAULT_RETRY),
             expire: self.expire.unwrap_or(DEFAULT_EXPIRE),
             delay_notice: self.delay_notice.unwrap_or(DEFAULT_DELAY_NOTICE),
@@ -441,6 +524,7 @@ impl Draft {
                     return Err(Problem::BadValue);
                 }
             }
+            "direct-address" => self.relay.line(key, value)?,
             "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" | "dmarc-report" => {
                 self.extras.line(number, key, value)?;
             }
@@ -491,7 +575,7 @@ impl Draft {
                     _ => return Err(Problem::BadValue),
                 });
             }
-            "queue" => self.relay.line(key, value)?,
+            "queue" | "direct" | "direct-private" => self.relay.line(key, value)?,
             _ if key.starts_with("relay-") => self.relay.line(key, value)?,
             "max-tracked-peers" => limits.max_tracked_peers = integer(value, 1, MAX_TRACKED_PEERS)?,
             "window" => limits.window = seconds(value, 1)?,
@@ -540,7 +624,13 @@ impl Draft {
         if submits && self.users.is_none() {
             return Err(missing("users"));
         }
-        let relay = self.relay.finish().map_err(missing)?;
+        let relay = self
+            .relay
+            .finish(&self.resolvers)
+            .map_err(|problem| SettingsError {
+                line: None,
+                problem,
+            })?;
         // Only a submitter may have mail sent on.
         if relay.is_some() && !submits {
             return Err(missing("listen-submission"));

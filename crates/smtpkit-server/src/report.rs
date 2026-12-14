@@ -301,12 +301,11 @@ impl Report<'_> {
                 f.status,
             );
             if let Some(diagnostic) = f.diagnostic.as_ref().filter(|d| is_reply(d)) {
-                let _ = write!(
-                    text,
-                    "Remote-MTA: dns; {}\r\nDiagnostic-Code: smtp; {}\r\n",
-                    self.smarthost,
-                    printable(diagnostic)
-                );
+                // Not every report knows which server said it.
+                if !self.smarthost.is_empty() {
+                    let _ = write!(text, "Remote-MTA: dns; {}\r\n", printable(self.smarthost));
+                }
+                let _ = write!(text, "Diagnostic-Code: smtp; {}\r\n", printable(diagnostic));
             }
             if let Action::Delayed { until } = action {
                 let _ = write!(text, "Will-Retry-Until: {}\r\n", date_time(until));

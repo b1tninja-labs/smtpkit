@@ -113,6 +113,62 @@ queue /var/spool/smtpkit
   mistaken sender address reflects nothing. Mail sent from `<>` is never reported on.
 - The smarthost must accept the submitters' addresses as senders.
 
+## Delivering directly
+
+With `direct on` instead of `relay-host`, submitted mail for other domains is delivered to each domain's own mail
+exchangers (RFC 5321 section 5). **Nothing is delivered this way unless the line is there.**
+
+```text
+direct on
+resolver 127.0.0.1:53
+relay-ca /etc/ssl/certs/ca-certificates.crt
+queue /var/spool/smtpkit
+```
+
+`relay-host`, `relay-tls` and `relay-credentials` belong to a smarthost and are errors beside `direct on`. The other
+`relay-` keys and `queue` mean what they mean for a smarthost; `relay-port` is 25 unless given. The names are looked
+up with the `resolver` lines, never with the system's resolver.
+
+Before using it, know what a public mail system asks of a sending host and this server cannot arrange: port 25 open
+outwards, a static address with a reverse name, and SPF, DKIM and DMARC records for your domains. Without them mail
+is refused or filed as spam.
+
+**Where a message goes.** The `MX` records of the recipient's domain, most preferred first and equal ones in random
+order; a domain without any is its own exchanger. A domain with a null MX (RFC 7505), one that does not exist, and
+one whose exchangers have no address are reported to the submitter at once; a domain the resolvers cannot answer for
+is tried again.
+
+- An exchanger that is this host ends the list: it and everything it is not preferred to are not tried, and when
+  nothing is left the message has looped (`5.4.6`). This host is known by `hostname`, by the addresses it listens on,
+  by `direct-address` lines, and by the name a server greets with. A `listen` on `0.0.0.0` or `[::]` does not say
+  which addresses the host has: **behind an address translator, or with several addresses, write them on
+  `direct-address` lines** (at most 16).
+- **Only public addresses are connected to.** Anybody can publish an `MX` or address record that names a host inside
+  your network, so loopback, private, link-local, shared and reserved addresses are refused. `direct-private on`
+  allows them, for a mail system inside your own network: every submitter can then have this server connect to any
+  address and port `relay-port`.
+- The recipients of one message in one domain go in one transaction. At most 4 messages are being sent at once, and
+  never two to one domain at the same time.
+- Of a domain's `MX` records the 16 most preferred are used. One attempt connects to at most 8 addresses, at most 4
+  of one exchanger, and takes at most 30 minutes.
+- Another address is tried when one cannot be connected to or does not let this server in. What the server says of the
+  sender, a recipient or the message stands for the domain: a 5yz reply is reported, a 4yz one is tried again later.
+  Once content has been sent no other server is tried. A connection lost after the content, before the reply, leaves
+  the message to be sent again, so it may arrive twice (RFC 1047).
+- A domain that cannot be reached is left alone for `relay-retry`, however many messages wait for it.
+
+**TLS is opportunistic** (RFC 7435): `STARTTLS` is used where it is offered, and **the certificate is not held
+against the server**, since very many mail hosts have none that would pass. A failed handshake is followed by one
+attempt in clear text on a new connection. So this protects against nobody who can change what goes over the wire: a
+message is encrypted when the other side and the path allow it, no more.
+
+**`REQUIRETLS`** (RFC 8689) needs the server's certificate to verify against `relay-ca` for the exchanger's name, and
+the server to offer the extension; nothing is sent otherwise, in clear least of all. It also needs the `MX` answer to
+be validated. This server cannot validate one, so **a message that requires TLS is delivered only to a domain without
+`MX` records**, and is reported with `5.7.30` for any other.
+
+Revocation (below) is asked about for a certificate that has to be verified, not for opportunistic TLS.
+
 ## LMTP
 
 `listen-lmtp` speaks LMTP (RFC 2033), so that a mail server on this host can hand its mail to the store:
@@ -297,7 +353,7 @@ feedback-reporter fbl.provider.example
 ```
 
 `feedback` is the local address that mail providers send abuse reports to (RFC 5965); it has to deliver to a mailbox.
-It needs `resolver`, `relay-host`, `seal-key` and at least one `feedback-reporter`.
+It needs `resolver`, `relay-host` or `direct on`, `seal-key` and at least one `feedback-reporter`.
 
 With it, every submitted message that is sent on gets a field `Smtpkit-Origin`: a token sealed with `seal-key` that
 names the submitter's account, the time and the name this server gave the message. A report arriving at the address on
@@ -325,7 +381,8 @@ dmarc-report dmarc@example.org
 ```
 
 `dmarc-report` is the address reports are sent from (RFC 9990). It must deliver to a mailbox here, where bounces go,
-and it needs `resolver`, `relay-host` and a `dkim` key for its domain: a report that cannot be signed is not sent.
+and it needs `resolver`, `relay-host` or `direct on`, and a `dkim` key for its domain: a report that cannot be signed
+is not sent.
 
 **Counted**: every message arriving on `listen` and `listen-tls` that was checked, delivered or refused by
 `dmarc reject`, under a domain whose DMARC record names a `mailto:` address in `rua`. A message that passes DMARC and
@@ -339,8 +396,8 @@ that dies loses what it had counted. A destination outside the domain's organiza
 DNS that it takes them (RFC 9990 section 4); one that could not be checked is asked about twice more, an hour apart.
 No day sends to more than 1000 recipients, or to more than 50 of one destination domain, and nothing is queued while
 the queue holds 5000 messages or more. A destination in a domain this server holds is delivered to here; the others
-go to the smarthost's queue like other mail, DKIM signed and marked `Auto-Submitted: auto-generated`, and are retried
-and given up as it is. Whether they travel on beyond the smarthost over TLS is the smarthost's affair.
+go to the queue like other mail, DKIM signed and marked `Auto-Submitted: auto-generated`, and are retried
+and given up as it is. Whether they travel on beyond a smarthost over TLS is the smarthost's affair.
 
 `dmarc record`, the default, refuses nothing, and the report then says `none` for mail that failed, with why. What a
 domain can make this server send is one report a day about mail that claimed to be from it, to addresses it names.
@@ -410,21 +467,24 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `listen-submissions` | address and port for submission with implicit TLS | 0 to 64 | |
 | `users` | the users file, the rest of the line | once, required for submission | |
 | `relay-host` | domain name or IP address of the smarthost | once; needs a submission listener, `relay-ca` and `queue` | none: nothing is sent on |
-| `relay-port` | 1 to 65535 | once | 587, or 465 with implicit TLS |
+| `direct` | `on` or `off`: deliver to each domain's mail exchangers | once; needs a submission listener, `resolver`, `relay-ca` and `queue`, and no `relay-host` | `off` |
+| `direct-private` | `on` or `off`: deliver to addresses that are not public too | once, with `direct on` | `off` |
+| `direct-address` | an IP address this host is reached at | at most 16, with `direct on` | none |
+| `relay-port` | 1 to 65535 | once | 587, or 465 with implicit TLS; 25 with `direct on` |
 | `relay-tls` | `starttls` or `implicit` | once | `starttls` |
-| `relay-ca` | PEM file of the trusted authorities, the rest of the line | once, with `relay-host` | |
+| `relay-ca` | PEM file of the trusted authorities, the rest of the line | once, with `relay-host` or `direct on` | |
 | `relay-credentials` | file with the user name and password, the rest of the line | once | none: no `AUTH` |
 | `relay-revocation` | `require`, `if-available` or `off` | once | `require` |
 | `relay-revocation-private` | `on` or `off`: fetch revocation status from addresses that are not public | once | `off` |
-| `queue` | directory of the queue, the rest of the line | once, with `relay-host` | |
+| `queue` | directory of the queue, the rest of the line | once, with `relay-host` or `direct on` | |
 | `relay-retry` | seconds before the second and third attempt, 1 to 2592000; later ones wait four times as long, at most three hours | once | 1800 |
 | `relay-delay-notice` | seconds a message waits before its submitter is told, 0 to 2592000; 0 tells nothing | once | 14400 |
 | `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
 | `dkim` | domain, selector and PEM file of an RSA key, the rest of the line | once a domain, at most 64; needs a submission listener | none: nothing is signed |
 | `seal-key` | file of 64 hexadecimal digits, the rest of the line | once, with `unsubscribe` or `feedback` | none |
-| `feedback` | the local address abuse reports arrive at | once; needs `resolver`, `relay-host`, `seal-key` and `feedback-reporter` | none: reports are only mail |
+| `feedback` | the local address abuse reports arrive at | once; needs `resolver`, `relay-host` or `direct on`, `seal-key` and `feedback-reporter` | none: reports are only mail |
 | `feedback-reporter` | a domain whose signed reports count, subdomains included | with `feedback`, at most 64 | |
-| `dmarc-report` | the local address DMARC aggregate reports are sent from | once; needs `resolver`, `relay-host` and a `dkim` key for its domain | none: no reports |
+| `dmarc-report` | the local address DMARC aggregate reports are sent from | once; needs `resolver`, `relay-host` or `direct on`, and a `dkim` key for its domain | none: no reports |
 | `unsubscribe` | a list address and the `https://` prefix of its unsubscription URIs, at most 200 characters | once an address, at most 64; needs a `dkim` key for its domain | none |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |
 | `dmarc` | `record` or `reject` | once; needs `resolver` | `record` |
@@ -473,6 +533,6 @@ mailbox or alias when it has one, and otherwise to the mailbox of the `postmaste
 
 ## What is refused
 
-Every other recipient, except those an authenticated submitter names when a smarthost is configured. There is no
-other relaying, no catch-all and no rewriting of `%` or `!` forms. Address literals
+Every other recipient, except those an authenticated submitter names when a smarthost or `direct on` is configured.
+There is no other relaying, no catch-all and no rewriting of `%` or `!` forms. Address literals
 such as `postmaster@[192.0.2.1]` are not local domains.

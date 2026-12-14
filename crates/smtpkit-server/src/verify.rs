@@ -1,6 +1,7 @@
 //! Whether the server a relay connected to is the one it meant to reach: a certification path to an anchor the
 //! operator named (RFC 5280 section 6, by `certpath`), the host name in the certificate (RFC 9525), and the
-//! handshake signature under its key. All three, or the connection is given up.
+//! handshake signature under its key. All three, or the connection is given up, unless the TLS asked for is only
+//! opportunistic (RFC 7435), where the outcome is noted and the connection goes on.
 //!
 //! **Revocation is not judged here.** The accepted path is kept, and the relay asks about it (`revocation`) before it
 //! says anything over the connection.
@@ -82,8 +83,8 @@ pub(crate) struct Accepted {
     pub anchor: Vec<u8>,
 }
 
-/// Where a [`Verifier`] leaves what it accepted.
-pub(crate) type Judged = Arc<Mutex<Option<Accepted>>>;
+/// Where a [`Verifier`] leaves its judgement of the certificate.
+pub(crate) type Judged = Arc<Mutex<Option<Result<Accepted, Alert>>>>;
 
 /// The judgement of one handshake with the host `name`.
 #[derive(Debug)]
@@ -91,15 +92,18 @@ pub struct Verifier {
     anchors: Anchors,
     name: String,
     judged: Judged,
+    /// Go on whatever the judgement is: for TLS that is opportunistic.
+    lenient: bool,
 }
 
 impl Verifier {
     /// For a connection to `name`, a domain name or an IP address.
-    pub(crate) fn new(anchors: Anchors, name: &str, judged: Judged) -> Self {
+    pub(crate) fn new(anchors: Anchors, name: &str, judged: Judged, lenient: bool) -> Self {
         Self {
             anchors,
             name: name.to_owned(),
             judged,
+            lenient,
         }
     }
 
@@ -196,15 +200,11 @@ impl Authenticator for Verifier {
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
         let judged = self.judge(auth, SystemTime::now());
         let mut kept = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
-        match judged {
-            Ok(accepted) => {
-                *kept = Some(accepted);
-                Verdict::Accept
-            }
-            Err(alert) => {
-                *kept = None;
-                Verdict::Reject(alert)
-            }
-        }
+        let verdict = match &judged {
+            Err(alert) if !self.lenient => Verdict::Reject(*alert),
+            _ => Verdict::Accept,
+        };
+        *kept = Some(judged);
+        verdict
     }
 }

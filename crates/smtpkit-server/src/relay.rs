@@ -1,34 +1,37 @@
-//! Sending submitted mail on through one configured server, a smarthost.
+//! Sending submitted mail on: the queue, the SMTP session with the next server, and what is told of the outcome.
 //!
-//! No DNS is looked up for the recipients and no `MX` is followed: the smarthost does that. The connection is
-//! always inside TLS, and the smarthost's certificate is verified (`verify.rs`); there is no setting to turn
-//! either off. One thread works through the queue, one message and one connection at a time.
+//! **Through a smarthost** no DNS is looked up for the recipients and no `MX` is followed: the smarthost does that.
+//! The connection is always inside TLS, and the smarthost's certificate is verified (`verify.rs`); there is no
+//! setting to turn either off. One message and one connection at a time.
 //!
-//! When the smarthost cannot be reached or does not let the server in, no other message connects until
+//! **Directly** (`direct.rs`) each recipient domain's mail exchangers are looked up and tried. The recipients of an
+//! entry are worked through one domain at a time, several entries at once, never two connections to one domain.
+//!
+//! When a destination cannot be reached or does not let the server in, no other message connects to it until
 //! `relay-retry` has passed (RFC 5321 section 4.5.4.1: a sender MUST delay retrying a destination that failed).
 //!
-//! Requests for delivery status notifications (RFC 3461) are passed on to a smarthost that offers `DSN`. To one
-//! that does not, section 5.2.2 applies: a recipient whose success was to be reported is reported as relayed, and
-//! the others are reported on as their `NOTIFY` says.
+//! Requests for delivery status notifications (RFC 3461) are passed on to a server that offers `DSN`. To one that
+//! does not, section 5.2.2 applies: a recipient whose success was to be reported is reported as relayed, and the
+//! others are reported on as their `NOTIFY` says.
 //!
-//! A message tagged `REQUIRETLS` (RFC 8689) goes only to a smarthost that offers that extension inside TLS. When it
-//! does not, or TLS with it cannot be had, the message is given up on at once (section 4.2.1 forbids sending it, and
-//! there is no second host to try), and its report returns the header section only (section 5). The next hop is the
-//! one the operator named, so no `MX` answer has to be validated.
+//! A message tagged `REQUIRETLS` (RFC 8689) goes only to a server that offers that extension inside TLS, with a
+//! verified certificate. When the smarthost does not, or TLS with it cannot be had, the message is given up on at
+//! once (section 4.2.1 forbids sending it, and there is no second host to try), and its report returns the header
+//! section only (section 5). The smarthost is the next hop the operator named, so no `MX` answer has to be validated.
 //!
 //! A message that has waited `relay-delay-notice` is reported as delayed, once. A recipient is given up on, and the
-//! sender told, when the smarthost refuses it, the sender, or the message with a
-//! 5yz reply. Everything else, a refused login included, is tried again until the message expires, so that a mistake
-//! in the settings loses no mail.
+//! sender told, when a server refuses it, the sender, or the message with a 5yz reply, or when the DNS says that its
+//! domain takes no mail. Everything else, a refused login included, is tried again until the message expires, so
+//! that a mistake in the settings loses no mail.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,11 +40,13 @@ use smtpkit::{
     Client, ClientConfig, ClientError, ClientEvent, ContentScan, Domain, MAX_TEXT_LINE, Mailbox,
     RcptDsn, Recipient, Reply, Return, Stage, TlsPolicy,
 };
+use smtpkit_lookup::ascii_form;
 use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
 
 use crate::Account;
-use crate::policy::RelaySettings;
+use crate::direct::Direct;
+use crate::policy::{RelaySettings, Route, Smarthost};
 use crate::queue::{Envelope, Queue, Queued};
 use crate::report::{Action, Failed, MAX_HEADERS, Report};
 use crate::revocation::{Checker, Finding};
@@ -49,8 +54,8 @@ use crate::spool::{self, Joined};
 use crate::store::Delivery;
 use crate::verify::{Anchors, Judged, Verifier};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest wait for the smarthost to say something. RFC 5321 section 4.5.3.2 allows up to ten minutes after
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest wait for the server to say something. RFC 5321 section 4.5.3.2 allows up to ten minutes after
 /// the data.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -62,23 +67,34 @@ const MAX_RETRY: Duration = Duration::from_secs(3 * 3600);
 /// Largest credentials file.
 const MAX_CREDENTIALS: u64 = 4096;
 /// The status of RFC 8689 section 4.2.1 for a TLS session that could not be had.
-const NO_TLS: &str = "5.7.10";
+pub(crate) const NO_TLS: &str = "5.7.10";
+/// How many queue entries are worked on at once when mail goes directly to many destinations.
+const DIRECT_WORKERS: usize = 4;
+/// How much of a greeting is looked at for the server's name.
+const MAX_GREETING: usize = 512;
 
 /// The name and password for the smarthost. `Debug` shows neither.
 #[derive(Clone)]
-struct Login {
+pub(crate) struct Login {
     name: String,
     password: String,
+}
+
+/// Where mail goes.
+enum Way {
+    /// The smarthost, and the login for it.
+    Smarthost(Smarthost, Option<Login>),
+    Direct(Box<Direct>),
 }
 
 /// Everything sending needs, read at start.
 pub struct Relay {
     settings: RelaySettings,
+    way: Way,
     anchors: Anchors,
     revocation: Checker,
-    login: Option<Login>,
     queue: Queue,
-    /// Set when a message has been queued, so that it is not left waiting for the next look.
+    /// Set when a message has been queued or a worker is done, so that nothing is left waiting for the next look.
     fresh: AtomicBool,
     reports: AtomicU64,
 }
@@ -97,6 +113,8 @@ pub(crate) struct Site {
     pub postmaster: String,
     pub delivery: Arc<dyn Delivery>,
     pub stop: Arc<AtomicBool>,
+    /// The addresses this server listens on, so that it can tell when it is about to send to itself.
+    pub listening: Vec<SocketAddr>,
 }
 
 /// What an attempt ended with, for the reports.
@@ -106,6 +124,33 @@ struct Outcome {
     relayed: Vec<String>,
     taken: Option<String>,
     dsn: bool,
+    /// The server that answered.
+    mta: String,
+}
+
+/// What one attempt did with each recipient.
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
+pub(crate) struct Attempt {
+    pub(crate) failed: Vec<Failed>,
+    pub(crate) deferred: Vec<String>,
+    /// The ones taken, with the reply that took the message.
+    relayed: Vec<String>,
+    taken: Option<String>,
+    /// The server offers `DSN`, so its requests went with the message.
+    dsn: bool,
+    /// Why the deferred ones were, for the log and a report on expiry.
+    pub(crate) note: Option<String>,
+    /// TLS was started.
+    pub(crate) tls_begun: bool,
+    /// The connection got inside TLS.
+    pub(crate) secured: bool,
+    /// Some of the message has been sent: another server is not tried, or two might take it.
+    pub(crate) sent: bool,
+    /// It failed in a way that any other message to the destination would fail too.
+    pub(crate) unreachable: bool,
+    /// The server connected to.
+    pub(crate) mta: String,
 }
 
 impl Attempt {
@@ -117,35 +162,97 @@ impl Attempt {
             relayed: std::mem::take(&mut self.relayed),
             taken: self.taken.take(),
             dsn: self.dsn,
+            mta: std::mem::take(&mut self.mta),
+        }
+    }
+
+    /// Every recipient of `envelope` waits, because of `note`.
+    pub(crate) fn defer(envelope: &Envelope, note: impl Into<String>) -> Self {
+        Self {
+            deferred: addresses(envelope),
+            note: Some(note.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Every recipient of `envelope` is given up on.
+    pub(crate) fn fail(envelope: &Envelope, status: &str, why: &str) -> Self {
+        Self {
+            failed: addresses(envelope)
+                .into_iter()
+                .map(|recipient| Failed {
+                    recipient,
+                    status: status.into(),
+                    diagnostic: Some(why.into()),
+                    orcpt: None,
+                })
+                .collect(),
+            note: Some(why.into()),
+            ..Self::default()
         }
     }
 }
 
-/// What one attempt did with each recipient.
+/// What the workers share.
 #[derive(Default)]
-struct Attempt {
-    failed: Vec<Failed>,
-    deferred: Vec<String>,
-    /// The ones taken, with the reply that took the message.
-    relayed: Vec<String>,
-    taken: Option<String>,
-    /// The smarthost offers `DSN`, so its requests went with the message.
-    dsn: bool,
-    /// Why the deferred ones were, for the log and a report on expiry.
-    note: Option<String>,
-    /// The connection got inside TLS, so the smarthost is there and is who it should be.
-    secured: bool,
-    /// It failed in a way that any other message would fail too.
-    unreachable: bool,
-}
-
-/// What the sending thread remembers between looks at the queue.
-#[derive(Default)]
-struct Memory {
-    /// Until when the smarthost is left alone, and why.
-    down: Option<(Instant, Option<String>)>,
+struct State {
+    /// The entries being worked on.
+    busy: HashSet<String>,
+    /// The destinations being worked on.
+    destinations: HashSet<String>,
+    /// Until when a destination is left alone, and why.
+    down: HashMap<String, (Instant, Option<String>)>,
     /// Entries whose state could not be written: left alone for a while, so that nothing is sent over and over.
     stuck: HashMap<String, Instant>,
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    // Sets of names: whole after a panic elsewhere.
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An entry and its destinations taken by one worker, and given back however it ends.
+struct Claim<'a> {
+    relay: &'a Relay,
+    state: &'a Mutex<State>,
+    id: String,
+    destinations: Vec<String>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(self.state);
+        state.busy.remove(&self.id);
+        for destination in &self.destinations {
+            state.destinations.remove(destination);
+        }
+        drop(state);
+        self.relay.wake();
+    }
+}
+
+/// How sure of the other end a connection has to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Demand {
+    /// Inside TLS, with a certificate that verifies for the name and is not revoked, or nothing is said.
+    Verified,
+    /// TLS where it is offered, whatever the certificate (RFC 7435).
+    Opportunistic,
+    /// No TLS.
+    Clear,
+}
+
+/// One connection to make: to whom, over what, and what is insisted on.
+pub(crate) struct Hop<'a> {
+    pub stream: TcpStream,
+    /// The server's name, which a certificate that is verified has to be for.
+    pub name: &'a str,
+    pub demand: Demand,
+    pub implicit_tls: bool,
+    /// This host's name, when a server that greets with it is to be taken for this host.
+    pub myself: Option<&'a str>,
+    /// When the whole session has to be over.
+    pub deadline: Option<Instant>,
 }
 
 impl Relay {
@@ -156,16 +263,22 @@ impl Relay {
     /// A text that names a file and never its content.
     pub fn open(settings: RelaySettings) -> Result<Self, String> {
         let anchors = Anchors::load(&settings.ca)?;
-        let login = settings.credentials.as_ref().map(read_login).transpose()?;
+        let way = match &settings.route {
+            Route::Smarthost(smarthost) => {
+                let login = smarthost.credentials.as_ref().map(read_login).transpose()?;
+                Way::Smarthost(smarthost.clone(), login)
+            }
+            Route::Direct(direct) => Way::Direct(Box::new(Direct::new(direct, settings.port)?)),
+        };
         let queue = Queue::open(&settings.queue)
             .and_then(|q| q.sweep().map(|()| q))
             .map_err(|e| format!("cannot open the queue {}: {e}", settings.queue.display()))?;
         let revocation = Checker::new(settings.revocation, settings.revocation_private);
         Ok(Self {
             settings,
+            way,
             anchors,
             revocation,
-            login,
             queue,
             fresh: AtomicBool::new(false),
             reports: AtomicU64::new(0),
@@ -185,102 +298,179 @@ impl Relay {
 
     /// Send what is due, until told to stop.
     pub(crate) fn run(&self, site: &Site) {
-        let mut memory = Memory::default();
-        while !site.stop.load(Ordering::SeqCst) {
-            self.fresh.store(false, Ordering::SeqCst);
-            match self.queue.ids() {
-                Ok(ids) => {
-                    for id in ids {
-                        if site.stop.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        if memory.stuck.get(&id).is_some_and(|t| Instant::now() < *t) {
-                            continue;
-                        }
-                        if let Err(e) = self.work(site, &id, &mut memory.down) {
-                            eprintln!("queue entry {id}: {e}");
-                            memory
+        let state = Mutex::new(State::default());
+        let workers = match self.way {
+            Way::Smarthost(..) => 1,
+            Way::Direct(_) => DIRECT_WORKERS,
+        };
+        thread::scope(|scope| {
+            while !site.stop.load(Ordering::SeqCst) {
+                self.fresh.store(false, Ordering::SeqCst);
+                let ids = self.queue.ids().unwrap_or_else(|e| {
+                    eprintln!("cannot read the queue: {e}");
+                    Vec::new()
+                });
+                for id in ids {
+                    if site.stop.load(Ordering::SeqCst) || lock(&state).busy.len() >= workers {
+                        break;
+                    }
+                    let Some(claim) = self.claim(&state, id) else {
+                        continue;
+                    };
+                    let state = &state;
+                    let work = move || {
+                        if let Err(e) = self.work(site, &claim.id, state) {
+                            eprintln!("queue entry {}: {e}", claim.id);
+                            lock(state)
                                 .stuck
-                                .insert(id, Instant::now() + self.settings.retry);
+                                .insert(claim.id.clone(), Instant::now() + self.settings.retry);
                         }
+                    };
+                    let builder = thread::Builder::new().name("smtp-send".into());
+                    if let Err(e) = builder.spawn_scoped(scope, work) {
+                        eprintln!("cannot start a sending thread: {e}");
+                        break;
                     }
                 }
-                Err(e) => eprintln!("cannot read the queue: {e}"),
+                let looked = Instant::now();
+                while looked.elapsed() < SCAN
+                    && !self.fresh.load(Ordering::SeqCst)
+                    && !site.stop.load(Ordering::SeqCst)
+                {
+                    thread::sleep(TICK);
+                }
             }
-            let looked = Instant::now();
-            while looked.elapsed() < SCAN
-                && !self.fresh.load(Ordering::SeqCst)
-                && !site.stop.load(Ordering::SeqCst)
-            {
-                thread::sleep(TICK);
-            }
-        }
+        });
     }
 
-    /// One attempt at one entry, if it is due.
-    fn work(
-        &self,
-        site: &Site,
-        id: &str,
-        down: &mut Option<(Instant, Option<String>)>,
-    ) -> std::io::Result<()> {
-        let mut envelope = self.queue.envelope(id)?;
-        let now = SystemTime::now();
-        if envelope.next > now {
-            return Ok(());
+    /// Take an entry that is due and whose destinations nobody else is sending to.
+    fn claim<'a>(&'a self, state: &'a Mutex<State>, id: String) -> Option<Claim<'a>> {
+        {
+            let mut held = lock(state);
+            let now = Instant::now();
+            held.stuck.retain(|_, until| now < *until);
+            held.down.retain(|_, (until, _)| now < *until);
+            if held.busy.contains(&id) || held.stuck.contains_key(&id) {
+                return None;
+            }
         }
-        // Read a piece at a time, as often as it is needed.
-        let content = self.queue.open_message(id)?;
-        let mut attempt = match down {
-            // No connection: the entry waits, and expires, as if this one had failed.
-            Some((until, note)) if Instant::now() < *until => Attempt {
-                deferred: addresses(&envelope),
-                note: note.clone(),
-                ..Attempt::default()
-            },
-            _ => {
-                let Some(attempt) = self.attempt(site, &envelope, &content) else {
-                    // Told to stop in the middle: nothing is known, so nothing changes.
-                    return Ok(());
-                };
-                *down = attempt
-                    .unreachable
-                    .then(|| (Instant::now() + self.settings.retry, attempt.note.clone()));
-                attempt
+        let envelope = match self.queue.envelope(&id) {
+            Ok(envelope) => envelope,
+            // Sent and removed since the directory was read.
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("queue entry {id}: {e}");
+                lock(state)
+                    .stuck
+                    .insert(id, Instant::now() + self.settings.retry);
+                return None;
             }
         };
-        let now = SystemTime::now();
-        let age = now.duration_since(envelope.queued).unwrap_or_default();
-        if age >= self.settings.expire {
-            for recipient in attempt.deferred.drain(..) {
-                attempt.failed.push(Failed {
-                    recipient,
-                    status: "4.4.7".into(),
-                    diagnostic: attempt.note.clone(),
-                    orcpt: None,
-                });
+        if envelope.next > SystemTime::now() {
+            return None;
+        }
+        let destinations: Vec<String> = self
+            .groups(&envelope)
+            .into_iter()
+            .map(|(destination, _)| destination)
+            .collect();
+        let mut held = lock(state);
+        if destinations.iter().any(|d| held.destinations.contains(d)) {
+            return None;
+        }
+        held.busy.insert(id.clone());
+        held.destinations.extend(destinations.iter().cloned());
+        drop(held);
+        Some(Claim {
+            relay: self,
+            state,
+            id,
+            destinations,
+        })
+    }
+
+    /// The recipients of an entry by destination: all of them under the empty name for a smarthost, which is one
+    /// destination, and by domain, in the order first met, when mail goes directly.
+    fn groups(&self, envelope: &Envelope) -> Vec<(String, Vec<String>)> {
+        if matches!(self.way, Way::Smarthost(..)) {
+            return vec![(String::new(), addresses(envelope))];
+        }
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for address in addresses(envelope) {
+            let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+            let domain = ascii_form(domain).to_ascii_lowercase();
+            match groups.iter_mut().find(|(d, _)| *d == domain) {
+                Some((_, members)) => members.push(address),
+                None => groups.push((domain, vec![address])),
             }
         }
-        let remaining = self.report(site, id, &envelope, &content, attempt.outcome());
-        let recipients: Vec<Queued> = envelope
-            .recipients
-            .iter()
-            .filter(|r| remaining.contains(&r.address))
-            .cloned()
-            .collect();
-        if recipients.is_empty() {
+        groups
+    }
+
+    /// One attempt at each destination of one entry.
+    fn work(&self, site: &Site, id: &str, state: &Mutex<State>) -> std::io::Result<()> {
+        let mut envelope = self.queue.envelope(id)?;
+        // Read a piece at a time, as often as it is needed.
+        let content = self.queue.open_message(id)?;
+        let mut note = None;
+        for (destination, members) in self.groups(&envelope) {
+            let mut part = envelope.clone();
+            part.recipients.retain(|r| members.contains(&r.address));
+            let left_alone = lock(state)
+                .down
+                .get(&destination)
+                .filter(|(until, _)| Instant::now() < *until)
+                .map(|(_, note)| note.clone());
+            let mut attempt = if let Some(why) = left_alone {
+                // No connection: the recipients wait, and expire, as if this attempt had failed.
+                Attempt {
+                    deferred: addresses(&part),
+                    note: why,
+                    ..Attempt::default()
+                }
+            } else {
+                // Told to stop in the middle: nothing is known of these, so nothing changes.
+                let Some(attempt) = self.attempt(site, &destination, &part, &content) else {
+                    return Ok(());
+                };
+                if attempt.unreachable {
+                    let until = Instant::now() + self.settings.retry;
+                    lock(state)
+                        .down
+                        .insert(destination.clone(), (until, attempt.note.clone()));
+                }
+                attempt
+            };
+            let age = SystemTime::now()
+                .duration_since(envelope.queued)
+                .unwrap_or_default();
+            if age >= self.settings.expire {
+                for recipient in attempt.deferred.drain(..) {
+                    attempt.failed.push(Failed {
+                        recipient,
+                        status: "4.4.7".into(),
+                        diagnostic: attempt.note.clone(),
+                        orcpt: None,
+                    });
+                }
+            }
+            note = attempt.note.take().or(note);
+            let remaining = self.report(site, id, &part, &content, attempt.outcome());
+            envelope
+                .recipients
+                .retain(|r| !members.contains(&r.address) || remaining.contains(&r.address));
+            // What has been delivered is not sent again, whatever happens to the rest.
+            if remaining.len() < members.len() && !envelope.recipients.is_empty() {
+                self.queue.update(id, &envelope)?;
+            }
+        }
+        if envelope.recipients.is_empty() {
             drop(content);
             return self.queue.remove(id);
         }
-        envelope.recipients = recipients;
-        self.report_delay(
-            site,
-            id,
-            &mut envelope,
-            &content,
-            age,
-            attempt.note.as_deref(),
-        );
+        let now = SystemTime::now();
+        let age = now.duration_since(envelope.queued).unwrap_or_default();
+        self.report_delay(site, id, &mut envelope, &content, age, note.as_deref());
         envelope.attempts = envelope.attempts.saturating_add(1);
         let wait = if envelope.attempts <= 2 {
             self.settings.retry
@@ -288,7 +478,7 @@ impl Relay {
             (self.settings.retry * 4).min(MAX_RETRY.max(self.settings.retry))
         };
         envelope.next = now + wait;
-        if let Some(note) = &attempt.note {
+        if let Some(note) = &note {
             eprintln!("queue entry {id}: not sent yet: {note}");
         }
         self.queue.update(id, &envelope)
@@ -314,7 +504,8 @@ impl Relay {
                     orcpt: recipient.dsn.orcpt.clone(),
                 })
                 .collect();
-            if let Err(e) = self.tell(site, envelope, content, Action::Relayed, &relayed) {
+            let action = Action::Relayed;
+            if let Err(e) = self.tell(site, envelope, content, action, &relayed, &outcome.mta) {
                 eprintln!("queue entry {id}: cannot report the relaying: {e}");
             }
         }
@@ -333,7 +524,8 @@ impl Relay {
             })
             .collect();
         // Recipients stay queued until the sender has been told.
-        if let Err(e) = self.tell(site, envelope, content, Action::Failed, &failed) {
+        let action = Action::Failed;
+        if let Err(e) = self.tell(site, envelope, content, action, &failed, &outcome.mta) {
             eprintln!("queue entry {id}: cannot report the failure: {e}");
             remaining.extend(failed.into_iter().map(|f| f.recipient));
         }
@@ -366,7 +558,12 @@ impl Relay {
             })
             .collect();
         let until = envelope.queued + self.settings.expire;
-        match self.tell(site, envelope, content, Action::Delayed { until }, &waiting) {
+        let action = Action::Delayed { until };
+        let mta = match &self.way {
+            Way::Smarthost(smarthost, _) => smarthost.host.as_str(),
+            Way::Direct(_) => "",
+        };
+        match self.tell(site, envelope, content, action, &waiting, mta) {
             Ok(()) => envelope.delayed = true,
             Err(e) => eprintln!("queue entry {id}: cannot report the delay: {e}"),
         }
@@ -381,6 +578,7 @@ impl Relay {
         content: &File,
         action: Action,
         recipients: &[Failed],
+        mta: &str,
     ) -> Result<(), String> {
         if recipients.is_empty() {
             return Ok(());
@@ -420,7 +618,7 @@ impl Relay {
             postmaster: &site.postmaster,
             dsn: &dsn,
             to: from,
-            smarthost: &self.settings.host,
+            smarthost: mta,
             id: &id,
             original: &start,
             now,
@@ -439,42 +637,67 @@ impl Relay {
         Ok(())
     }
 
-    /// Try to send to every recipient of an entry. `None` when told to stop.
-    fn attempt(&self, site: &Site, envelope: &Envelope, content: &File) -> Option<Attempt> {
+    /// Try to send to every recipient of `envelope`, all of which are for `destination`. `None` when told to stop.
+    fn attempt(
+        &self,
+        site: &Site,
+        destination: &str,
+        envelope: &Envelope,
+        content: &File,
+    ) -> Option<Attempt> {
+        match &self.way {
+            Way::Smarthost(smarthost, login) => {
+                self.through(site, smarthost, login.as_ref(), envelope, content)
+            }
+            Way::Direct(direct) => direct.deliver(self, site, destination, envelope, content),
+        }
+    }
+
+    /// One attempt through the smarthost.
+    fn through(
+        &self,
+        site: &Site,
+        smarthost: &Smarthost,
+        login: Option<&Login>,
+        envelope: &Envelope,
+        content: &File,
+    ) -> Option<Attempt> {
         let mut attempt = Attempt::default();
-        match self.converse(site, envelope, content, &mut attempt) {
-            Ok(()) => Some(attempt),
-            Err(Trouble::Stopped) => None,
-            // Nothing is learned of the smarthost: the entry waits.
+        let result = self.connect(smarthost).and_then(|stream| {
+            let hop = Hop {
+                stream,
+                name: &smarthost.host,
+                demand: Demand::Verified,
+                implicit_tls: smarthost.implicit_tls,
+                myself: None,
+                deadline: None,
+            };
+            self.converse(site, &hop, login, envelope, content, &mut attempt)
+        });
+        attempt.mta.clone_from(&smarthost.host);
+        match result {
+            Ok(()) => {}
+            Err(Trouble::Stopped) => return None,
+            // Nothing is learned of the smarthost: the entry waits. It is never taken for this host.
             Err(Trouble::Local(note)) => {
                 attempt.deferred = addresses(envelope);
                 attempt.note = Some(note);
-                Some(attempt)
             }
+            Err(Trouble::Loop) => attempt.deferred = addresses(envelope),
             Err(Trouble::Network(note)) => {
                 attempt.deferred = addresses(envelope);
                 attempt.note = Some(note);
                 attempt.unreachable = !attempt.secured;
-                Some(attempt)
             }
             Err(Trouble::Tls(note)) => {
                 // RFC 8689 section 4.2.1: there is no other host to try.
                 if envelope.requiretls && envelope.from.is_some() {
-                    attempt.failed = addresses(envelope)
-                        .into_iter()
-                        .map(|recipient| Failed {
-                            recipient,
-                            status: NO_TLS.into(),
-                            diagnostic: Some(note.clone()),
-                            orcpt: None,
-                        })
-                        .collect();
+                    attempt.failed = Attempt::fail(envelope, NO_TLS, &note).failed;
                 } else {
                     attempt.deferred = addresses(envelope);
                 }
                 attempt.note = Some(note);
                 attempt.unreachable = !attempt.secured;
-                Some(attempt)
             }
             Err(Trouble::Smtp(error)) => {
                 attempt.unreachable = matches!(
@@ -492,39 +715,28 @@ impl Relay {
                         error,
                         ClientError::TlsUnavailable | ClientError::Refused(Stage::StartTls, _)
                     );
-                for recipient in addresses(envelope) {
-                    let permanent = if no_tls {
-                        Some((NO_TLS.into(), Some(error.to_string())))
-                    } else if error == ClientError::NeedsSmtpUtf8 {
-                        Some(needs_utf8(envelope))
-                    } else {
-                        permanent(&error)
-                    };
-                    match permanent {
-                        Some((status, diagnostic)) => attempt.failed.push(Failed {
-                            recipient,
-                            status,
-                            diagnostic,
-                            orcpt: None,
-                        }),
-                        None => attempt.deferred.push(recipient),
-                    }
+                if no_tls {
+                    let why = error.to_string();
+                    attempt.failed = Attempt::fail(envelope, NO_TLS, &why).failed;
+                    attempt.note = Some(why);
+                } else {
+                    refused_whole(&mut attempt, envelope, &error);
                 }
-                attempt.note = Some(match &error {
-                    ClientError::Refused(stage, reply) => {
-                        format!("{stage:?}: {}", reply_text(reply))
-                    }
-                    other => other.to_string(),
-                });
-                Some(attempt)
             }
         }
+        Some(attempt)
     }
 
-    fn client(&self, site: &Site, envelope: &Envelope, content: &File) -> Result<Client, Trouble> {
+    fn client(
+        site: &Site,
+        hop: &Hop<'_>,
+        login: Option<&Login>,
+        envelope: &Envelope,
+        content: &File,
+    ) -> Result<Client, Trouble> {
         let mailbox = |text: &str| {
             Mailbox::parse_with(text, true)
-                // Not the smarthost's doing: only this entry waits.
+                // Not the server's doing: only this entry waits.
                 .map_err(|_| Trouble::Smtp(ClientError::NoRecipients))
         };
         let from = envelope.from.as_deref().map(mailbox).transpose()?;
@@ -535,10 +747,11 @@ impl Relay {
             .collect::<Result<_, _>>()?;
         let config = ClientConfig {
             name: site.hostname.clone(),
-            tls: if self.settings.implicit_tls {
-                TlsPolicy::Active
-            } else {
-                TlsPolicy::Required
+            tls: match hop.demand {
+                _ if hop.implicit_tls => TlsPolicy::Active,
+                Demand::Verified => TlsPolicy::Required,
+                Demand::Opportunistic => TlsPolicy::Opportunistic,
+                Demand::Clear => TlsPolicy::Never,
             },
         };
         // What did not arrive as text, only `BDAT` carries: it is never put behind `DATA`.
@@ -557,7 +770,7 @@ impl Relay {
         if envelope.requiretls {
             client.require_tls();
         }
-        if let Some(login) = &self.login {
+        if let Some(login) = login {
             let plain = PlainClient::new("", &login.name, &login.password)
                 .map_err(|e| Trouble::Smtp(ClientError::Auth(e)))?;
             client.authenticate(Box::new(plain));
@@ -565,19 +778,17 @@ impl Relay {
         Ok(client)
     }
 
-    fn connect(&self) -> Result<TcpStream, Trouble> {
+    /// Connect to the smarthost, whose name the operator gave and the system resolves.
+    fn connect(&self, smarthost: &Smarthost) -> Result<TcpStream, Trouble> {
         let network = |e: std::io::Error| Trouble::Network(format!("cannot connect: {e}"));
         let mut last = Trouble::Network("the smarthost has no address".into());
-        for address in (self.settings.host.as_str(), self.settings.port)
+        for address in (smarthost.host.as_str(), self.settings.port)
             .to_socket_addrs()
             .map_err(network)?
         {
             match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
                 Ok(stream) => {
-                    stream
-                        .set_read_timeout(Some(TICK))
-                        .and_then(|()| stream.set_write_timeout(Some(WRITE_TIMEOUT)))
-                        .map_err(network)?;
+                    prepare(&stream).map_err(network)?;
                     return Ok(stream);
                 }
                 Err(e) => last = network(e),
@@ -586,73 +797,94 @@ impl Relay {
         Err(last)
     }
 
-    fn tls(&self, judged: &Judged) -> Result<tlskit::tls::Client<Verifier>, Trouble> {
-        let name = &self.settings.host;
+    fn tls(
+        &self,
+        hop: &Hop<'_>,
+        judged: &Judged,
+    ) -> Result<tlskit::tls::Client<Verifier>, Trouble> {
+        let name = hop.name;
         // An address is not sent as a server name.
         let config = ConfigBuilder {
             server_name: name
                 .parse::<std::net::IpAddr>()
                 .is_err()
-                .then(|| name.clone()),
+                .then(|| name.to_owned()),
             ..ConfigBuilder::default()
         };
         let broken = |e: tlskit::Error| Trouble::Network(format!("TLS: {e}"));
+        let verifier = Verifier::new(
+            self.anchors.clone(),
+            name,
+            Arc::clone(judged),
+            hop.demand != Demand::Verified,
+        );
         tlskit::tls::Client::new(
             config
                 .build()
                 .map_err(|e| Trouble::Network(format!("TLS: {e}")))?,
             random::boxed(),
-            Verifier::new(self.anchors.clone(), name, Arc::clone(judged)),
+            verifier,
         )
         .map_err(broken)
     }
 
-    /// One connection, from the greeting to the answer for the data.
     /// Whether the certificate just accepted may be used, by what is known of its revocation.
     fn unrevoked(&self, judged: &Judged) -> Result<(), Trouble> {
         let accepted = judged
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+            .and_then(Result::ok)
             .ok_or_else(|| Trouble::Tls("TLS: the certificate was not judged".into()))?;
         match self.revocation.check(&accepted) {
             Finding::Good => Ok(()),
             Finding::Revoked => Err(Trouble::Tls(
-                "TLS: the smarthost's certificate is revoked".into(),
+                "TLS: the server's certificate is revoked".into(),
             )),
-            // Nothing is learned against the smarthost, so even a message that requires TLS waits.
+            // Nothing is learned against the server, so even a message that requires TLS waits.
             Finding::Unknown => Err(Trouble::Network(
-                "TLS: the revocation status of the smarthost's certificate could not be established".into(),
+                "TLS: the revocation status of the server's certificate could not be established"
+                    .into(),
             )),
         }
     }
 
-    fn converse(
+    /// One connection, from the greeting to the answer for the data.
+    #[allow(clippy::too_many_lines)] // One loop over one connection.
+    pub(crate) fn converse(
         &self,
         site: &Site,
+        hop: &Hop<'_>,
+        login: Option<&Login>,
         envelope: &Envelope,
         content: &File,
         attempt: &mut Attempt,
     ) -> Result<(), Trouble> {
         let network = |e: std::io::Error| Trouble::Network(format!("connection: {e}"));
-        let mut smtp = self.client(site, envelope, content)?;
-        let mut stream = self.connect()?;
+        let mut smtp = Self::client(site, hop, login, envelope, content)?;
+        let mut stream = hop.stream.try_clone().map_err(network)?;
+        let deadline = hop.deadline;
         let mut tls = None;
         let mut secured = false;
         let judged = Judged::default();
-        if self.settings.implicit_tls {
-            let mut session = self.tls(&judged)?;
-            stream.write_all(&session.take_output()).map_err(network)?;
+        if hop.implicit_tls {
+            let mut session = self.tls(hop, &judged)?;
+            write_by(&mut stream, &session.take_output(), deadline).map_err(network)?;
             tls = Some(session);
         }
+        // The start of the greeting, while it is to be looked at.
+        let mut greeting = hop.myself.map(|name| (name, Vec::new()));
         let mut buffer = vec![0u8; 16 * 1024];
         let mut waiting = Instant::now();
         loop {
             if site.stop.load(Ordering::SeqCst) {
                 return Err(Trouble::Stopped);
             }
+            if deadline.is_some_and(|d| Instant::now() > d) {
+                return Err(Trouble::Network("the session took too long".into()));
+            }
             let n = match stream.read(&mut buffer) {
-                Ok(0) => return Err(Trouble::Network("the smarthost closed early".into())),
+                Ok(0) => return Err(Trouble::Network("the server closed early".into())),
                 Ok(n) => n,
                 Err(e)
                     if matches!(
@@ -661,19 +893,28 @@ impl Relay {
                     ) =>
                 {
                     if waiting.elapsed() > REPLY_TIMEOUT {
-                        return Err(Trouble::Network("the smarthost stopped answering".into()));
+                        return Err(Trouble::Network("the server stopped answering".into()));
                     }
                     continue;
                 }
                 Err(e) => return Err(network(e)),
             };
             waiting = Instant::now();
+            if let Some((name, line)) = &mut greeting {
+                line.extend_from_slice(&buffer[..n.min(MAX_GREETING - line.len())]);
+                if let Some(named) = greeted_as(line) {
+                    if named.eq_ignore_ascii_case(name) {
+                        return Err(Trouble::Loop);
+                    }
+                    greeting = None;
+                }
+            }
             match &mut tls {
                 None => smtp.receive(&buffer[..n]),
                 Some(session) => {
                     let handled = session.handle_input(&buffer[..n]);
                     // Handshake flights, or the alert that says why not.
-                    let sent = stream.write_all(&session.take_output());
+                    let sent = write_by(&mut stream, &session.take_output(), deadline);
                     handled.map_err(|e| {
                         let note = format!("TLS: {e}");
                         if secured {
@@ -687,10 +928,12 @@ impl Relay {
                         match event {
                             Event::HandshakeComplete => {
                                 // Before anything is said, the login and the message least of all.
-                                self.unrevoked(&judged)?;
+                                if hop.demand == Demand::Verified {
+                                    self.unrevoked(&judged)?;
+                                }
                                 secured = true;
                                 attempt.secured = true;
-                                if !self.settings.implicit_tls {
+                                if !hop.implicit_tls {
                                     smtp.tls_started().map_err(Trouble::Smtp)?;
                                 }
                             }
@@ -702,8 +945,9 @@ impl Relay {
             }
             let done = match smtp.poll() {
                 Ok(Some(ClientEvent::StartTls)) => {
-                    let mut session = self.tls(&judged)?;
-                    stream.write_all(&session.take_output()).map_err(network)?;
+                    attempt.tls_begun = true;
+                    let mut session = self.tls(hop, &judged)?;
+                    write_by(&mut stream, &session.take_output(), deadline).map_err(network)?;
                     tls = Some(session);
                     false
                 }
@@ -721,17 +965,29 @@ impl Relay {
                 Ok(Some(ClientEvent::Closed)) => true,
                 Ok(None) => false,
                 Ok(Some(ClientEvent::SendContent)) => {
-                    send_content(site, &mut smtp, &mut stream, tls.as_mut(), secured, content)?;
+                    attempt.sent = true;
+                    let session = tls.as_mut();
+                    send_content(
+                        site,
+                        &mut smtp,
+                        &mut stream,
+                        session,
+                        secured,
+                        content,
+                        deadline,
+                    )?;
                     waiting = Instant::now();
                     false
                 }
                 Err(error) => {
                     // The QUIT that may be waiting is courtesy.
-                    let _ = send(&mut stream, tls.as_mut(), secured, &smtp.take_output());
+                    let output = smtp.take_output();
+                    let _ = send(&mut stream, tls.as_mut(), secured, &output, deadline);
                     return Err(Trouble::Smtp(error));
                 }
             };
-            let sent = send(&mut stream, tls.as_mut(), secured, &smtp.take_output());
+            let output = smtp.take_output();
+            let sent = send(&mut stream, tls.as_mut(), secured, &output, deadline);
             if done {
                 // The outcome is known; a QUIT that cannot be sent changes nothing.
                 return Ok(());
@@ -739,6 +995,43 @@ impl Relay {
             sent.map_err(network)?;
         }
     }
+}
+
+/// The name a server greets with, empty when there is none, once `line` holds its first line or as much as is looked
+/// at. `None` while more is needed.
+fn greeted_as(line: &[u8]) -> Option<&str> {
+    let end = line.iter().position(|&b| b == b'\n');
+    if end.is_none() && line.len() < MAX_GREETING {
+        return None;
+    }
+    let line = &line[..end.unwrap_or(line.len())];
+    let name = std::str::from_utf8(line)
+        .ok()
+        .and_then(|line| line.get(4..))
+        .and_then(|rest| rest.split_ascii_whitespace().next());
+    Some(name.unwrap_or_default())
+}
+
+/// Socket settings: a read that wakes to look at the clock, and a write that does not wait for ever.
+pub(crate) fn prepare(stream: &TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(TICK))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))
+}
+
+/// Write all of `data`, and no longer than until `deadline` for a peer that takes it an octet at a time.
+fn write_by(stream: &mut TcpStream, mut data: &[u8], deadline: Option<Instant>) -> io::Result<()> {
+    while !data.is_empty() {
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        match stream.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Give the client the message it has asked for, sending as it goes.
@@ -749,6 +1042,7 @@ fn send_content(
     mut tls: Option<&mut tlskit::tls::Client<Verifier>>,
     secured: bool,
     content: &File,
+    deadline: Option<Instant>,
 ) -> Result<(), Trouble> {
     let mut trouble = None;
     let read = spool::pieces(content, |piece| {
@@ -758,7 +1052,8 @@ fn send_content(
             smtp.send_content(piece)
                 .map_err(Trouble::Smtp)
                 .and_then(|()| {
-                    send(stream, tls.as_deref_mut(), secured, &smtp.take_output())
+                    let output = smtp.take_output();
+                    send(stream, tls.as_deref_mut(), secured, &output, deadline)
                         .map_err(|e| Trouble::Network(format!("connection: {e}")))
                 })
         };
@@ -780,17 +1075,18 @@ fn send(
     tls: Option<&mut tlskit::tls::Client<Verifier>>,
     secured: bool,
     data: &[u8],
+    deadline: Option<Instant>,
 ) -> std::io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
     match tls {
-        None => stream.write_all(data),
+        None => write_by(stream, data, deadline),
         Some(session) if secured => {
             session
                 .send_application_data(data)
                 .map_err(std::io::Error::other)?;
-            stream.write_all(&session.take_output())
+            write_by(stream, &session.take_output(), deadline)
         }
         // Nothing is ever written in clear once TLS has begun.
         Some(_) => Err(std::io::Error::other("output during the handshake")),
@@ -798,17 +1094,43 @@ fn send(
 }
 
 /// What ended an attempt early.
-enum Trouble {
+pub(crate) enum Trouble {
     Stopped,
     /// The queued message could not be read.
     Local(String),
     Network(String),
     /// The handshake failed, the certificate included.
     Tls(String),
+    /// The server greets with this host's name.
+    Loop,
     Smtp(ClientError),
 }
 
-fn addresses(envelope: &Envelope) -> Vec<String> {
+/// A server's refusal of the whole transaction, recipient by recipient: given up on when it will never be taken.
+pub(crate) fn refused_whole(attempt: &mut Attempt, envelope: &Envelope, error: &ClientError) {
+    for recipient in addresses(envelope) {
+        let permanent = if *error == ClientError::NeedsSmtpUtf8 {
+            Some(needs_utf8(envelope))
+        } else {
+            permanent(error)
+        };
+        match permanent {
+            Some((status, diagnostic)) => attempt.failed.push(Failed {
+                recipient,
+                status,
+                diagnostic,
+                orcpt: None,
+            }),
+            None => attempt.deferred.push(recipient),
+        }
+    }
+    attempt.note = Some(match error {
+        ClientError::Refused(stage, reply) => format!("{stage:?}: {}", reply_text(reply)),
+        other => other.to_string(),
+    });
+}
+
+pub(crate) fn addresses(envelope: &Envelope) -> Vec<String> {
     envelope
         .recipients
         .iter()
@@ -867,9 +1189,9 @@ fn needs_utf8(envelope: &Envelope) -> (String, Option<String>) {
     let ascii = envelope.from.as_deref().is_none_or(str::is_ascii)
         && envelope.recipients.iter().all(|r| r.address.is_ascii());
     let (status, why) = if ascii {
-        ("5.6.9", "the smarthost takes no UTF-8 header fields")
+        ("5.6.9", "the next server takes no UTF-8 header fields")
     } else {
-        ("5.6.7", "550 the smarthost takes no UTF-8 addresses")
+        ("5.6.7", "550 the next server takes no UTF-8 addresses")
     };
     (status.into(), Some(why.into()))
 }
@@ -882,14 +1204,14 @@ fn permanent(error: &ClientError) -> Option<(String, Option<String>)> {
             Stage::Mail | Stage::Recipient | Stage::Data | Stage::Content,
             reply,
         ) if reply.is_permanent() => Some((status(reply), Some(reply_text(reply)))),
-        ClientError::TooLarge => fixed("5.3.4", "552 message larger than the smarthost takes"),
-        ClientError::Needs8BitMime => fixed("5.6.3", "554 the smarthost takes no 8 bit mail"),
+        ClientError::TooLarge => fixed("5.3.4", "552 message larger than the next server takes"),
+        ClientError::Needs8BitMime => fixed("5.6.3", "554 the next server takes no 8 bit mail"),
         ClientError::Content(_) => fixed("5.6.0", "554 the message cannot be sent as it is"),
         // RFC 3030 section 3: what cannot be converted is a permanent failure. Nothing is converted here.
-        ClientError::NeedsBinaryMime => fixed("5.6.3", "the smarthost takes no binary mail"),
-        // RFC 8689 section 4.2.1. Not written as a reply: the smarthost did not say it.
+        ClientError::NeedsBinaryMime => fixed("5.6.3", "the next server takes no binary mail"),
+        // RFC 8689 section 4.2.1. Not written as a reply: the server did not say it.
         ClientError::RequireTlsUnavailable => {
-            fixed("5.7.30", "the smarthost does not offer REQUIRETLS")
+            fixed("5.7.30", "the next server does not offer REQUIRETLS")
         }
         _ => None,
     }

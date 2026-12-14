@@ -244,6 +244,32 @@ impl StubResolver {
     }
 }
 
+impl StubResolver {
+    /// The `MX` records of `name`, each with its preference, the most preferred first and equal ones in the order of
+    /// the answer. A null MX (RFC 7505 section 3) is an exchange `.`. A sender needs the preferences, which
+    /// [`Lookup::mx`] leaves out.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    pub fn mx_records(&mut self, name: &str) -> Result<Vec<(u16, String)>, LookupError> {
+        let records = self.records(name::parse(name)?, Type::MX)?;
+        let mut exchanges: Vec<(u16, String)> = records
+            .into_iter()
+            .filter_map(|rdata| match rdata {
+                Rdata::Mx {
+                    preference,
+                    exchange,
+                } => Some((preference, name::text(&exchange))),
+                _ => None,
+            })
+            .collect();
+        // Stable: equal preferences keep the order of the answer.
+        exchanges.sort_by_key(|&(preference, _)| preference);
+        Ok(exchanges)
+    }
+}
+
 impl Lookup for StubResolver {
     fn txt(&mut self, name: &str) -> Result<Vec<Vec<u8>>, LookupError> {
         let records = self.records(name::parse(name)?, Type::TXT)?;
@@ -279,22 +305,10 @@ impl Lookup for StubResolver {
     }
 
     fn mx(&mut self, name: &str) -> Result<Vec<String>, LookupError> {
-        let records = self.records(name::parse(name)?, Type::MX)?;
-        let mut exchanges: Vec<(u16, Name)> = records
+        Ok(self
+            .mx_records(name)?
             .into_iter()
-            .filter_map(|rdata| match rdata {
-                Rdata::Mx {
-                    preference,
-                    exchange,
-                } => Some((preference, exchange)),
-                _ => None,
-            })
-            .collect();
-        // Stable: equal preferences keep the order of the answer.
-        exchanges.sort_by_key(|&(preference, _)| preference);
-        Ok(exchanges
-            .iter()
-            .map(|(_, exchange)| name::text(exchange))
+            .map(|(_, exchange)| exchange)
             .collect())
     }
 

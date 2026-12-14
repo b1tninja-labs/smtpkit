@@ -51,12 +51,27 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; fetching over DNS and HTTPS and checking the certificate belong to a delivery agent, which then asks `Client` for `TlsPolicy::Required` |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
 | 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; counting sessions, signing and sending belong to the delivery agent |
-| 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
+
+## Read for direct delivery (2026-12-13)
+
+| Section | What it governs |
+|---|---|
+| RFC 5321 §5.1 (errata 1683, 2578, 4198 verified) | `MX` lookup, `CNAME`, the implicit MX, preference and equal preferences, discarding what is preferred no more than this host, trying more than one address |
+| RFC 5321 §4.5.4.1 | delaying a destination that failed, one copy for the recipients at one server, limited concurrency, give-up time |
+| RFC 5321 §6.3 | loop detection |
+| RFC 7505 §3, §4 (no errata) | the null MX and its status 5.1.10 |
+| RFC 3463 §3.2, §3.5 | 5.1.2, 5.4.4, 5.4.6 |
+| RFC 7435 §3 | opportunistic TLS: unauthenticated encryption is preferred to none |
+| RFC 8689 §4.2.1 (no verified errata) | what a message that requires TLS needs of an `MX` host |
+| RFC 1047 | the duplicate a connection lost before the final reply can cause |
+
+`TLS-Required: No` (RFC 8689 §4.2.2) changes nothing: opportunistic delivery already goes without TLS where TLS
+cannot be had, and a policy that requires TLS is not set aside at a sender's asking.
 
 ## Read for REQUIRETLS
 
 RFC 8689 §2 to §5 and §8.1, §8.2; errata as in the table. The next hop is the operator's smarthost, so the `MX`
-validation of §4.2.1 (DNSSEC or MTA-STS) does not arise, and with one host and no list of `MX` hosts to work through, a
+validation of §4.2.1 (DNSSEC or MTA-STS) does not arise (for direct delivery, see its section), and with one host and no list of `MX` hosts to work through, a
 TLS failure ends the message. Not followed: §4.2.2, for `TLS-Required: No`, would send without TLS where TLS cannot be
 had; the relay never does (`docs/config.md`). The header field is otherwise passed on unread.
 

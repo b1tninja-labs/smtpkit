@@ -11,7 +11,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Milestone | Ends with | State |
 |---|---|---|
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
-| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost with delivery reports, in memory that does not grow with a message |
+| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost or directly, with delivery reports, in memory that does not grow with a message |
 | M3 | the sending client, one transaction | built |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | built |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
@@ -96,6 +96,37 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.host.stream.refused`: a message refused after part of it has been written down (size, line ends, disk) delivers and leaves nothing. | RFC 5321 §4.2.5, §6.1 | `crates/smtpkit-server/tests/stream.rs::a_late_refusal_delivers_and_leaves_nothing` |
 | [ok] | `smtp.host.stream.header`: the header section, which is held in memory, may be at most 1 MiB; a longer one is refused. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit-server/tests/stream.rs::a_header_section_over_a_mebibyte_is_refused` |
 
+## Direct delivery
+
+Approved by the owner on 2026-12-13 (D10). Every row is about `smtpkit-server` with `direct on`; the loopback tests
+stand in for the public internet, and no exchanger made by others has been tried.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `smtp.host.direct`: with `direct on`, submitted mail for other domains goes to the most preferred exchanger of each domain, one transaction with the domain's recipients. | RFC 5321 §5.1, §4.5.4.1 | `crates/smtpkit-server/tests/direct.rs::a_domain_gets_one_copy_at_its_most_preferred_exchanger` |
+| [ok] | `smtp.host.direct.off`: without it, or a smarthost, nothing is looked up and no recipient elsewhere is accepted. | RFC 5321 §3.3 | `crates/smtpkit-server/tests/direct.rs::without_direct_on_nothing_is_looked_up_or_sent` |
+| [ok] | `smtp.host.direct.settings`: `direct` does not go with a smarthost's keys and needs `resolver`, `queue` and `relay-ca`; `direct-private` and `direct-address` need it. | docs/config.md | `crates/smtpkit-server/tests/direct.rs::the_direct_settings_are_checked` |
+| [ok] | `smtp.host.direct.authorized`: only an authenticated submitter has mail delivered elsewhere. | RFC 6409 §4.3 | `crates/smtpkit-server/tests/direct.rs::nobody_unauthenticated_has_mail_sent_on` |
+| [ok] | `smtp.host.direct.implicit`: a domain without `MX` records is its own exchanger. | RFC 5321 §5.1 | `crates/smtpkit-server/tests/direct.rs::a_domain_without_mx_records_is_its_own_exchanger` |
+| [ok] | `smtp.host.direct.null_mx`: a domain with a null MX is reported at once (`5.1.10`) and nothing connected to. | RFC 7505 §3, §4.1 | `crates/smtpkit-server/tests/direct.rs::a_null_mx_domain_is_given_up_on_at_once` |
+| [ok] | `smtp.host.direct.undeliverable`: a domain that does not exist, or has no address by any route, is reported. | RFC 5321 §5.1; RFC 3463 §3.2, §3.5 | `crates/smtpkit-server/tests/direct.rs::a_domain_that_does_not_exist_or_leads_nowhere_is_given_up_on` |
+| [ok] | `smtp.host.direct.dns`: mail waits while the resolvers do not answer. | RFC 5321 §5.1 | `crates/smtpkit-server/tests/direct.rs::mail_waits_while_the_dns_does_not_answer` |
+| [ok] | `smtp.host.direct.next`: an exchanger that cannot be used is passed over for the next. | RFC 5321 §5.1 | `crates/smtpkit-server/tests/direct.rs::a_server_that_will_not_serve_is_passed_over_for_the_next` |
+| [ok] | `smtp.host.direct.recipients`: each domain of a message is delivered, and each refused recipient reported, on its own. | RFC 5321 §4.5.4.1; RFC 3464 §2 | `crates/smtpkit-server/tests/direct.rs::each_domain_is_delivered_and_reported_on_its_own` |
+| [ok] | `smtp.host.direct.retry`: a deferred recipient, and only that one, is tried again. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/direct.rs::a_recipient_deferred_is_tried_again` |
+| [ok] | `smtp.host.direct.down`: a destination that cannot be used is left alone for `relay-retry`, while others are served. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/direct.rs::a_destination_that_fails_is_left_alone_and_others_are_not` |
+| [ok] | `smtp.host.direct.concurrent`: a slow destination holds up no other, gets one connection at a time, and does not delay a stop. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/direct.rs::a_server_that_says_nothing_does_not_hold_up_other_domains` |
+| [ok] | `smtp.host.direct.loop`: an `MX` naming this host ends the list: nothing it is preferred to is tried, and with nothing left the message has looped (`5.4.6`). | RFC 5321 §5.1 | `crates/smtpkit-server/tests/direct.rs::an_exchanger_that_is_this_host_by_name_ends_the_list` |
+| [ok] | `smtp.host.direct.loop.address`: so does an exchanger at an address this host is known by. | RFC 5321 §5.1 | `crates/smtpkit-server/tests/direct.rs::what_is_preferred_no_more_than_this_host_is_never_tried` |
+| [ok] | `smtp.host.direct.loop.greeting`: so does a server that greets with this host's name. | RFC 5321 §6.3 | `crates/smtpkit-server/tests/direct.rs::a_server_that_greets_with_this_hosts_name_is_this_host` |
+| [ok] | `smtp.host.direct.public`: no address that is not public is connected to unless `direct-private on`. | RFC 6890; docs/config.md | `crates/smtpkit-server/tests/direct.rs::an_address_that_is_not_public_is_not_connected_to` |
+| [ok] | `smtp.host.direct.bounds`: one attempt connects to at most eight addresses, however many records a domain publishes. | RFC 5321 §5.1 | `crates/smtpkit-server/tests/direct.rs::an_attempt_connects_to_no_more_than_eight_addresses` |
+| [ok] | `smtp.host.direct.tls`: TLS is opportunistic: a failed handshake is followed by one attempt in clear. | RFC 3207 §4.1; RFC 7435 §3 | `crates/smtpkit-server/tests/direct.rs::a_failed_handshake_gives_way_to_one_attempt_in_clear` |
+| [ok] | `smtp.host.direct.requiretls`: a message that requires TLS goes to an exchanger with a verified certificate and the extension. | RFC 8689 §4.2.1 | `crates/smtpkit-server/tests/direct.rs::a_message_that_requires_tls_goes_to_a_verified_exchanger` |
+| [ok] | `smtp.host.direct.requiretls.certificate`: one whose certificate does not verify is sent nothing, and the message is reported. | RFC 8689 §4.2.1 | `crates/smtpkit-server/tests/direct.rs::a_message_that_requires_tls_is_given_up_when_the_certificate_does_not_verify` |
+| [ok] | `smtp.host.direct.requiretls.extension`: nor is one that offers no TLS or no `REQUIRETLS`, in clear least of all. | RFC 8689 §4.2.1 | `crates/smtpkit-server/tests/direct.rs::an_exchanger_without_requiretls_is_not_sent_a_message_that_requires_it` |
+| [ok] | `smtp.host.direct.requiretls.mx`: an `MX` answer that cannot be validated is not followed by a message that requires TLS. | RFC 8689 §4.2.1 | `crates/smtpkit-server/tests/direct.rs::a_message_that_requires_tls_does_not_follow_an_unvalidated_mx` |
+
 ## M3 sending client
 
 | Status | Obligation | Anchor | Test |
@@ -176,9 +207,8 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
   `tlskit`'s `main`, pushed (`3247377`). No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
   Recommendation: use an ECDSA key, and treat TLS here as opportunistic transport
   encryption, not proof of anything.
-- **D10, outbound mail (smarthost built 2026-12-12, as approved).** Submitted mail for other domains goes through one
-  configured smarthost, which needs no DNS lookups here. Delivering directly to each domain's MX would need
-  `dnskit` and a queue keyed by destination; DKIM signing is built. Recommendation: stay with the smarthost.
+- **D10, outbound mail (decided by the owner, 2026-12-13).** Both: a configured smarthost as before, or, with
+  `direct on`, delivery to each domain's `MX` hosts. Neither happens unless configured.
 - **D11, mechanisms.** `PLAIN` only. `LOGIN`, which some older mail programs insist on, has no RFC; `SCRAM-SHA-256` can
   use the same users file. Recommendation: add `SCRAM-SHA-256` when a client of yours wants it, `LOGIN` only if one
   cannot do `PLAIN`.
@@ -193,8 +223,7 @@ checked), BIMI and sender rewriting for forwarded mail (SRS).
 - **D5, where MX, SPF, DKIM and DMARC go (built as recommended, 2026-12-13).** In crates beside this library:
   `smtpkit-spf`, `smtpkit-dkim`, `smtpkit-dmarc`, `smtpkit-lookup` and `smtpkit-resolver`. The hosted server runs
   them when a `resolver` is configured, and records by default; `dmarc reject` is your choice to make, RFC 9989 §5.4
-  saying not to reject on `p=reject` alone. MX lookup for sending is still only needed to deliver to other domains
-  (D10).
+  saying not to reject on `p=reject` alone. MX lookup for sending is in `smtpkit-server` (D10).
 - **D6, the web interface (decided by the owner, 2026-12-12).** A webmail in Python served through `rustgi`, a sibling
   project (`../mxweb`), after the server path. No crate here depends on Python. No administration interface is planned.
 - **D7, durability on Windows (built 2026-12-13, in safe `std`).** A directory is opened with

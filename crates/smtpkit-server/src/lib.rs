@@ -4,6 +4,7 @@ pub mod account;
 mod aggregate;
 pub mod auth;
 mod checks;
+mod direct;
 pub mod driver;
 mod durable;
 pub mod extras;
