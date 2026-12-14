@@ -20,7 +20,9 @@ on over verified TLS, telling the submitter when a message is delayed or given u
 notifications (RFC 3461), and may require TLS for a message (`REQUIRETLS`, RFC 8689). A mail server on the same host
 can hand it mail over LMTP (RFC 2033); the library's server and client both speak it. It takes `BDAT` chunks, and binary
 mail where told to (RFC 3030). A message is written to disk as it arrives and handled from there, so what the server
-holds in memory for one does not grow with it.
+holds in memory for one does not grow with it. It offers `SMTPUTF8` (RFC 6531): addresses and header fields in UTF-8
+are taken, sent on to a smarthost that offers it too, and reported on in the forms of RFC 6533. Local mailbox names
+are ASCII.
 
 **Not ready to be trusted on the public internet.** There is no spam filtering, the SPF, DKIM, DMARC and ARC
 checks are new and have met only a loopback DNS server, and the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,
@@ -56,6 +58,8 @@ Anything you do not accept is refused. `STARTTLS` and `AUTH` are handed to you a
 `take_output` until `ClientEvent::Closed`. `Client::authenticate` takes a mechanism from `smtpkit::sasl` and uses it
 only inside TLS. `Client::request_notifications` sends `RET`, `ENVID`, `NOTIFY` and `ORCPT` to a server that offers
 `DSN`; a `Server` offers it where `Config::dsn` is set. The client groups commands where the server offers `PIPELINING`.
+It asks for `SMTPUTF8` when an address is not ASCII or the header section is UTF-8, and sends nothing of such a message
+to a server that does not offer it.
 
 ## Sender authentication
 

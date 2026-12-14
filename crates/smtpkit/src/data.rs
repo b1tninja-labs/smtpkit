@@ -288,6 +288,71 @@ pub struct ContentScan {
     length: u64,
     eight_bit: bool,
     last: [u8; 2],
+    header: HeaderText,
+}
+
+/// Whether the header section, the lines before the first empty one, is UTF-8 that is not all ASCII.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
+struct HeaderText {
+    /// The empty line has been seen.
+    done: bool,
+    line_start: bool,
+    non_ascii: bool,
+    invalid: bool,
+    /// The start of a character that a piece cut in two, and how much of it there is.
+    cut: [u8; 4],
+    cut_len: usize,
+}
+
+impl HeaderText {
+    fn push(&mut self, piece: &[u8]) {
+        if self.done {
+            return;
+        }
+        let mut end = piece.len();
+        for (at, &b) in piece.iter().enumerate() {
+            if self.line_start && b == b'\r' {
+                self.done = true;
+                end = at;
+                break;
+            }
+            self.line_start = b == b'\n';
+        }
+        let mut rest = &piece[..end];
+        self.non_ascii |= !rest.is_ascii();
+        // Finish a character the last piece ended in the middle of.
+        while self.cut_len > 0 {
+            let Some((&b, after)) = rest.split_first() else {
+                return;
+            };
+            self.cut[self.cut_len] = b;
+            self.cut_len += 1;
+            rest = after;
+            match core::str::from_utf8(&self.cut[..self.cut_len]) {
+                Ok(_) => self.cut_len = 0,
+                Err(e) if e.error_len().is_none() => {}
+                Err(_) => {
+                    self.invalid = true;
+                    self.cut_len = 0;
+                }
+            }
+        }
+        while let Err(e) = core::str::from_utf8(rest) {
+            let Some(bad) = e.error_len() else {
+                let tail = &rest[e.valid_up_to()..];
+                self.cut[..tail.len()].copy_from_slice(tail);
+                self.cut_len = tail.len();
+                return;
+            };
+            self.invalid = true;
+            rest = &rest[e.valid_up_to() + bad..];
+        }
+    }
+
+    fn international(&self) -> bool {
+        self.non_ascii && !self.invalid && self.cut_len == 0
+    }
 }
 
 /// What [`ContentScan`] found.
@@ -299,6 +364,9 @@ pub struct ContentInfo {
     pub eight_bit: bool,
     /// The message ends with CRLF.
     pub ends_with_crlf: bool,
+    /// The header section is UTF-8 that is not all ASCII: an internationalised message, which only a server that
+    /// offers `SMTPUTF8` may be given (RFC 6531 section 3.2). The header fields of body parts are not looked at.
+    pub utf8_header: bool,
     /// Whether the message may go with `DATA`, and if not why: a bare CR or LF, or a line that is too long.
     pub text: Result<(), DataError>,
 }
@@ -312,6 +380,14 @@ impl ContentScan {
             length: 0,
             eight_bit: false,
             last: [0; 2],
+            header: HeaderText {
+                done: false,
+                line_start: true,
+                non_ascii: false,
+                invalid: false,
+                cut: [0; 4],
+                cut_len: 0,
+            },
         }
     }
 
@@ -321,6 +397,7 @@ impl ContentScan {
         let _ = self.check.push(piece);
         self.length = self.length.saturating_add(piece.len() as u64);
         self.eight_bit |= !piece.is_ascii();
+        self.header.push(piece);
         match piece {
             [.., a, b] => self.last = [*a, *b],
             [b] => self.last = [self.last[1], *b],
@@ -335,6 +412,7 @@ impl ContentScan {
             length: self.length,
             eight_bit: self.eight_bit,
             ends_with_crlf: self.length >= 2 && self.last == *b"\r\n",
+            utf8_header: self.header.international(),
             text: self.check.finish(),
         }
     }

@@ -155,16 +155,25 @@ fn submit(sender: &Running, from: &str, recipients: &[&str]) {
 
 /// As [`submit`], with parameters on `MAIL` and on each `RCPT`.
 fn submit_asking(sender: &Running, from: &str, mail: &str, recipients: &[(&str, &str)]) {
+    let message = "Subject: a test\r\nFrom: alice@example.org\r\n\r\nthe body, kept private\r\n";
+    submit_message(sender, from, mail, recipients, message);
+}
+
+/// As [`submit_asking`], with the message given.
+fn submit_message(
+    sender: &Running,
+    from: &str,
+    mail: &str,
+    recipients: &[(&str, &str)],
+    message: &str,
+) {
     let mut session = authenticated(sender);
     session.say(&format!("MAIL FROM:<{from}>{mail}\r\n"), "250");
     for (to, parameters) in recipients {
         session.say(&format!("RCPT TO:<{to}>{parameters}\r\n"), "250");
     }
     session.say("DATA\r\n", "354");
-    session.say(
-        "Subject: a test\r\nFrom: alice@example.org\r\n\r\nthe body, kept private\r\n.\r\n",
-        "250",
-    );
+    session.say(&format!("{message}.\r\n"), "250");
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -925,4 +934,156 @@ fn binary_mail_travels_by_bdat_octet_for_octet() {
             assert!(!report.contains("private"), "{report}");
         }
     }
+}
+
+/// A message whose header section is UTF-8.
+const UTF8_MESSAGE: &str =
+    "Subject: Gr\u{fc}\u{df}e\r\nFrom: alice@example.org\r\n\r\nthe body, kept private\r\n";
+
+#[test]
+fn internationalized_mail_goes_on_with_smtputf8() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    // The smarthost serves the A-label form of the domain, and reports the delivery it is asked about.
+    let extra = format!(
+        "listen-submission 127.0.0.1:0\ndomain xn--bcher-kva.example\nmailbox carol@xn--bcher-kva.example\n\
+         tls-certificate {}\ntls-key {}\n",
+        data("relay-test-only-cert.pem"),
+        data("relay-test-only-key.pem")
+    );
+    let other = Running::start(&text(&far.0, &extra), &far.0);
+    let port = other.addresses[1].port();
+    let extra = format!("relay-credentials {}\n", near.0.join("login").display());
+    let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
+
+    let mut session = start_tls(sender.addresses[1]);
+    let ehlo = session.say("EHLO client.example.com\r\n", "250");
+    for keyword in ["SMTPUTF8", "8BITMIME", "DSN"] {
+        assert!(ehlo.contains(keyword), "{ehlo}");
+    }
+    submit_message(
+        &sender,
+        "alice@example.org",
+        " SMTPUTF8 BODY=8BITMIME",
+        &[(
+            "carol@b\u{fc}cher.example",
+            " NOTIFY=SUCCESS ORCPT=utf-8;j\u{fc}rgen@B\u{fc}cher.example",
+        )],
+        UTF8_MESSAGE,
+    );
+    until("delivery", || {
+        !far.delivered("xn--bcher-kva.example", "carol").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
+
+    let arrived = &far.delivered("xn--bcher-kva.example", "carol")[0];
+    holds_all(
+        arrived,
+        &[
+            "Return-Path: <alice@example.org>\r\n",
+            "for <carol@b\u{fc}cher.example>",
+            "Subject: Gr\u{fc}\u{df}e\r\n",
+        ],
+    );
+    // One from the server that took the submission, one from the smarthost.
+    let unfolded = arrived.replace("\r\n\t", " ");
+    assert_eq!(
+        unfolded.matches(" with UTF8SMTPSA ").count(),
+        2,
+        "{arrived}"
+    );
+
+    // The smarthost reports to the sender it was given, in the forms of RFC 6533.
+    let report = report_in(&far);
+    holds_all(
+        &report,
+        &[
+            "Content-Type: message/global-delivery-status\r\nContent-Transfer-Encoding: 8bit\r\n",
+            "Original-Recipient: utf-8; j\u{fc}rgen@B\u{fc}cher.example\r\n",
+            "Final-Recipient: utf-8; carol@b\u{fc}cher.example\r\n",
+            "Content-Type: message/global-headers\r\nContent-Transfer-Encoding: 8bit\r\n",
+            "Subject: Gr\u{fc}\u{df}e\r\n",
+        ],
+    );
+}
+
+#[test]
+fn internationalized_mail_is_not_given_to_a_server_without_smtputf8() {
+    // The header fields need the extension; then an address does.
+    for (to, message, status, wanted) in [
+        (
+            "carol@remote.example",
+            UTF8_MESSAGE,
+            "Status: 5.6.9\r\n",
+            "Content-Type: message/global-headers\r\n",
+        ),
+        (
+            "j\u{fc}rgen@remote.example",
+            "Subject: a test\r\nFrom: alice@example.org\r\n\r\nthe body, kept private\r\n",
+            "Status: 5.6.7\r\n",
+            "Final-Recipient: utf-8; j\u{fc}rgen@remote.example\r\n",
+        ),
+    ] {
+        let near = Scratch::new();
+        let (port, taken) = recording_smarthost(false);
+        let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+        submit_message(
+            &sender,
+            "alice@example.org",
+            " SMTPUTF8",
+            &[(to, "")],
+            message,
+        );
+        until("report", || {
+            !near.delivered("example.org", "alice").is_empty()
+        });
+        until("empty queue", || near.queued().is_empty());
+        assert_eq!(taken.lock().unwrap().len(), 0);
+        let report = &near.delivered("example.org", "alice")[0];
+        holds_all(report, &[status, wanted, "Action: failed\r\n"]);
+        assert!(!report.contains("kept private"), "{report}");
+    }
+
+    // Nothing of an ASCII message needs it, whatever its sender said on `MAIL`.
+    let near = Scratch::new();
+    let (port, taken) = recording_smarthost(false);
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit_asking(
+        &sender,
+        "alice@example.org",
+        " SMTPUTF8",
+        &[(
+            "carol@remote.example",
+            " ORCPT=utf-8;j\u{fc}rgen@remote.example",
+        )],
+    );
+    until("delivery", || taken.lock().unwrap().len() == 1);
+    assert!(!taken.lock().unwrap()[0].smtputf8);
+}
+
+#[test]
+fn a_whole_internationalized_message_comes_back_as_message_global() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit_message(
+        &sender,
+        "alice@example.org",
+        " SMTPUTF8 RET=FULL",
+        &[("nobody@remote.example", "")],
+        UTF8_MESSAGE,
+    );
+    let report = report_in(&near);
+    holds_all(
+        &report,
+        &[
+            "boundary=",
+            "\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+            // The status part holds nothing but ASCII, so it stays as it was.
+            "Content-Type: message/delivery-status\r\n\r\n",
+            "Final-Recipient: rfc822; nobody@remote.example\r\n",
+            "Content-Type: message/global\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+            "the body, kept private\r\n",
+        ],
+    );
 }

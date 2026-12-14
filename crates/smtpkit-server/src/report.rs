@@ -7,6 +7,11 @@
 //! The report returns the header section of the message, or the whole message when a report of failure answers
 //! `RET=FULL` (RFC 3461 section 4.3). Text from the other server is reduced to printable ASCII before it is
 //! quoted.
+//!
+//! **Internationalised mail** (RFC 6533). A part that holds UTF-8 takes the media type made for it: the status part
+//! `message/global-delivery-status` when an address in it is not ASCII, the returned part `message/global` or
+//! `message/global-headers` when the header section of the message is UTF-8. A report of ASCII mail is as
+//! RFC 3464 has it. The parts are sent 8 bit: a report is only ever put in a mailbox here.
 
 use std::fmt::Write;
 use std::fs::File;
@@ -57,6 +62,40 @@ fn is_reply(text: &str) -> bool {
         text.as_bytes(),
         [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9', b' ', ..]
     )
+}
+
+/// `text` on one line, its characters outside ASCII kept.
+fn visible(text: &str) -> String {
+    text.chars()
+        .take(MAX_DIAGNOSTIC)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The `Original-Recipient` value, as the status part it goes into takes it: with `global`, a `utf-8` address is
+/// written in UTF-8, and otherwise in its 7 bit form (RFC 6533 sections 3 and 4.1).
+fn original_recipient(orcpt: &OriginalRecipient, global: bool) -> String {
+    let kind = orcpt.address_type();
+    if !kind.eq_ignore_ascii_case("utf-8") {
+        format!("{kind}; {}", orcpt.address())
+    } else if global {
+        format!("{kind}; {}", visible(&orcpt.address()))
+    } else {
+        orcpt.ascii().replacen(';', "; ", 1)
+    }
+}
+
+/// Whether the report of `failed` cannot be written in ASCII.
+fn needs_global(failed: &[Failed]) -> bool {
+    failed.iter().any(|f| {
+        !f.recipient.is_ascii() || f.orcpt.as_ref().is_some_and(|o| !o.address().is_ascii())
+    })
 }
 
 /// What a report is written from. Every string that is not a [`Failed::diagnostic`] comes from this server's own
@@ -114,6 +153,14 @@ struct Look {
     holds: bool,
 }
 
+/// What is known of a message that goes back whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Whole {
+    ascii: bool,
+    /// Its header section is UTF-8 that is not all ASCII.
+    utf8_header: bool,
+}
+
 impl Look {
     fn new(boundary: &str) -> Self {
         Self {
@@ -137,9 +184,13 @@ impl Look {
         }
     }
 
-    /// Whether it is ASCII, when it may be returned: it is text, and the boundary is not in it.
-    fn finish(self) -> Option<bool> {
-        (self.scan.finish().text.is_ok() && !self.holds).then_some(self.ascii)
+    /// What it is, when it may be returned: it is text, and the boundary is not in it.
+    fn finish(self) -> Option<Whole> {
+        let info = self.scan.finish();
+        (info.text.is_ok() && !self.holds).then_some(Whole {
+            ascii: self.ascii,
+            utf8_header: info.utf8_header,
+        })
     }
 }
 
@@ -193,8 +244,8 @@ impl Report<'_> {
         action == Action::Failed && self.dsn.ret == Some(Return::Full) && length <= MAX_FULL as u64
     }
 
-    /// Whether the original, in `file`, goes back whole; if so, whether it is ASCII.
-    pub(crate) fn whole(&self, action: Action, file: &File) -> io::Result<Option<bool>> {
+    /// Whether the original, in `file`, goes back whole; if so, what it is.
+    pub(crate) fn whole(&self, action: Action, file: &File) -> io::Result<Option<Whole>> {
         if !self.asks_whole(action, file.metadata()?.len()) {
             return Ok(None);
         }
@@ -225,25 +276,89 @@ impl Report<'_> {
         out
     }
 
-    /// The report cut where the whole original goes, when it is to: `whole` says so, and whether it is ASCII.
+    /// The fields of the status part that are about one recipient each, `word` being what `action` is called there.
+    fn recipient_fields(&self, text: &mut String, action: Action, failed: &[Failed], global: bool) {
+        let (.., word, _) = wording(action, self.hostname);
+        let quoted = if global { visible } else { printable };
+        for f in failed {
+            text.push_str("\r\n");
+            if let Some(orcpt) = &f.orcpt {
+                let _ = write!(
+                    text,
+                    "Original-Recipient: {}\r\n",
+                    original_recipient(orcpt, global)
+                );
+            }
+            let kind = if f.recipient.is_ascii() {
+                "rfc822"
+            } else {
+                "utf-8"
+            };
+            let _ = write!(
+                text,
+                "Final-Recipient: {kind}; {}\r\nAction: {word}\r\nStatus: {}\r\n",
+                quoted(&f.recipient),
+                f.status,
+            );
+            if let Some(diagnostic) = f.diagnostic.as_ref().filter(|d| is_reply(d)) {
+                let _ = write!(
+                    text,
+                    "Remote-MTA: dns; {}\r\nDiagnostic-Code: smtp; {}\r\n",
+                    self.smarthost,
+                    printable(diagnostic)
+                );
+            }
+            if let Action::Delayed { until } = action {
+                let _ = write!(text, "Will-Retry-Until: {}\r\n", date_time(until));
+            }
+        }
+    }
+
+    /// The report cut where the whole original goes, when it is to: `whole` says so, and what it is.
     /// Otherwise the header section of `original` is returned, and is part of the first half.
     pub(crate) fn around(
         &self,
         action: Action,
         failed: &[Failed],
-        whole: Option<bool>,
+        whole: Option<Whole>,
     ) -> (Vec<u8>, Vec<u8>) {
         let Self {
             hostname,
             postmaster,
             to,
-            smarthost,
             id,
             ..
         } = *self;
         let boundary = self.boundary();
         let date = date_time(self.now);
-        let (subject, said, word, none) = wording(action, hostname);
+        let (subject, said, _, none) = wording(action, hostname);
+        let returned = if whole.is_none() {
+            headers(self.original)
+        } else {
+            &[]
+        };
+        let utf8_header = whole.map_or_else(
+            || {
+                let mut scan = ContentScan::new(MAX_TEXT_LINE);
+                scan.push(returned);
+                scan.finish().utf8_header
+            },
+            |w| w.utf8_header,
+        );
+        let global = needs_global(failed);
+        let encoding = "\r\nContent-Transfer-Encoding: 8bit";
+        let report_encoding = if global || utf8_header { encoding } else { "" };
+        let (charset, quoted): (_, fn(&str) -> String) = if global {
+            ("utf-8", visible)
+        } else {
+            ("us-ascii", printable)
+        };
+        let text_encoding = if global { encoding } else { "" };
+        let status_type = if global {
+            "message/global-delivery-status"
+        } else {
+            "message/delivery-status"
+        };
         let mut text = format!(
             "From: Mail Delivery <{postmaster}>\r\n\
              To: <{to}>\r\n\
@@ -253,65 +368,46 @@ impl Report<'_> {
              Auto-Submitted: auto-replied\r\n\
              MIME-Version: 1.0\r\n\
              Content-Type: multipart/report; report-type=delivery-status;\r\n\
-             \tboundary=\"{boundary}\"\r\n\
+             \tboundary=\"{boundary}\"{report_encoding}\r\n\
              \r\n\
              --{boundary}\r\n\
-             Content-Type: text/plain; charset=us-ascii\r\n\
+             Content-Type: text/plain; charset={charset}{text_encoding}\r\n\
              \r\n\
              {said}\r\n\r\n"
         );
         for f in failed {
             let why = f.diagnostic.as_deref().map(printable);
             let why = why.unwrap_or_else(|| none.into());
-            let _ = write!(text, "  {}\r\n    {why}\r\n", printable(&f.recipient));
+            let _ = write!(text, "  {}\r\n    {why}\r\n", quoted(&f.recipient));
         }
         let _ = write!(
             text,
             "\r\n--{boundary}\r\n\
-             Content-Type: message/delivery-status\r\n\
+             Content-Type: {status_type}{text_encoding}\r\n\
              \r\n\
              Reporting-MTA: dns; {hostname}\r\n"
         );
         if let Some(envid) = &self.dsn.envid {
             let _ = write!(text, "Original-Envelope-Id: {}\r\n", envid.decoded());
         }
-        for f in failed {
-            text.push_str("\r\n");
-            if let Some(orcpt) = &f.orcpt {
-                let _ = write!(
-                    text,
-                    "Original-Recipient: {}; {}\r\n",
-                    orcpt.address_type(),
-                    orcpt.address()
-                );
-            }
-            let _ = write!(
-                text,
-                "Final-Recipient: rfc822; {}\r\nAction: {word}\r\nStatus: {}\r\n",
-                printable(&f.recipient),
-                f.status,
-            );
-            if let Some(diagnostic) = f.diagnostic.as_ref().filter(|d| is_reply(d)) {
-                let _ = write!(
-                    text,
-                    "Remote-MTA: dns; {smarthost}\r\nDiagnostic-Code: smtp; {}\r\n",
-                    printable(diagnostic)
-                );
-            }
-            if let Action::Delayed { until } = action {
-                let _ = write!(text, "Will-Retry-Until: {}\r\n", date_time(until));
-            }
-        }
+        self.recipient_fields(&mut text, action, failed, global);
         let kind = match whole {
+            None if utf8_header => "message/global-headers",
             None => "text/rfc822-headers",
-            Some(true) => "message/rfc822",
-            Some(false) => "message/rfc822\r\nContent-Transfer-Encoding: 8bit",
+            Some(_) if utf8_header => "message/global",
+            Some(_) => "message/rfc822",
         };
-        let _ = write!(text, "\r\n--{boundary}\r\nContent-Type: {kind}\r\n\r\n");
+        let eight_bit = if utf8_header || whole.is_some_and(|w| !w.ascii) {
+            encoding
+        } else {
+            ""
+        };
+        let _ = write!(
+            text,
+            "\r\n--{boundary}\r\nContent-Type: {kind}{eight_bit}\r\n\r\n"
+        );
         let mut before = text.into_bytes();
-        if whole.is_none() {
-            before.extend_from_slice(headers(self.original));
-        }
+        before.extend_from_slice(returned);
         (before, format!("\r\n--{boundary}--\r\n").into_bytes())
     }
 }

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use smtpkit::{Domain, Recipient};
+use smtpkit_lookup::ascii_form;
 
 use crate::Account;
 use crate::limits::LimitsConfig;
@@ -149,7 +150,8 @@ impl Policy {
     /// Whether `domain` is one of this host's own.
     #[must_use]
     pub fn serves(&self, domain: &str) -> bool {
-        self.domains.contains(&domain.to_ascii_lowercase())
+        self.domains
+            .contains(&ascii_form(domain).to_ascii_lowercase())
     }
 
     /// The account that takes the postmaster's mail.
@@ -179,7 +181,8 @@ impl Policy {
     /// As [`resolve`](Self::resolve), for an address given as its unquoted local part and its domain.
     #[must_use]
     pub fn resolve_address(&self, local: &str, domain: &str) -> Option<Account> {
-        let wanted = Account::new(local, domain).ok()?;
+        // A domain written with U-labels is the one its A-labels name (RFC 6531 section 3.2).
+        let wanted = Account::new(local, &ascii_form(domain)).ok()?;
         if let Some(account) = self.routes.get(&wanted) {
             return Some(account.clone());
         }

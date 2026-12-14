@@ -405,7 +405,7 @@ fn a_streamed_client_sends_what_a_whole_one_sends() {
     ];
     let data = [
         "220 x\r\n",
-        "250-x\r\n250-8BITMIME\r\n250 SIZE\r\n",
+        "250-x\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250 SIZE\r\n",
         "250 ok\r\n",
         "250 ok\r\n",
         "354 go\r\n",
@@ -414,7 +414,7 @@ fn a_streamed_client_sends_what_a_whole_one_sends() {
     ];
     let chunked = [
         "220 x\r\n",
-        "250-x\r\n250-8BITMIME\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250 SIZE\r\n",
+        "250-x\r\n250-8BITMIME\r\n250-SMTPUTF8\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250 SIZE\r\n",
         "250 ok\r\n",
         "250 ok\r\n",
         "250 ok\r\n",
@@ -581,6 +581,33 @@ fn checks_in_pieces_agree_with_checks_of_the_whole() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Whether a header section is internationalised does not depend on where the pieces are cut.
+#[test]
+fn a_utf8_header_is_found_in_any_pieces() {
+    let cases: [(&[u8], bool); 10] = [
+        (b"Subject: \xc3\xa9\r\n\r\nbody", true),
+        (b"Subject: \xf0\x9f\x98\x80\r\n", true),
+        (b"A: a\r\nB: \xe2\x82\xac\r\n\r\n", true),
+        (b"Subject: a\r\n\r\n\xc3\xa9", false),
+        (b"\r\n\xc3\xa9: a\r\n", false),
+        // Not UTF-8: a lone octet, one cut off by the end, one broken by ASCII, a surrogate.
+        (b"Subject: \xe9\r\nB: \xc3\xa9\r\n\r\n", false),
+        (b"Subject: \xc3", false),
+        (b"Subject: \xe2\x82a\r\n\r\n", false),
+        (b"Subject: \xed\xa0\x80\r\n\r\n", false),
+        (b"Subject: plain\r\n\r\n", false),
+    ];
+    for (content, wanted) in cases {
+        for piece in 1..=content.len() {
+            assert_eq!(
+                scan(content, piece).utf8_header,
+                wanted,
+                "{content:?} in pieces of {piece}"
+            );
         }
     }
 }

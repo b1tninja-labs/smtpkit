@@ -491,6 +491,8 @@ impl Relay {
                 for recipient in addresses(envelope) {
                     let permanent = if no_tls {
                         Some((NO_TLS.into(), Some(error.to_string())))
+                    } else if error == ClientError::NeedsSmtpUtf8 {
+                        Some(needs_utf8(envelope))
                     } else {
                         permanent(&error)
                     };
@@ -832,6 +834,20 @@ fn refused(attempt: &mut Attempt, all: Vec<(Recipient, Reply)>) {
     }
 }
 
+/// The status for a smarthost without `SMTPUTF8`, to which a message that needs it is not sent: 5.6.7 when an
+/// address does, and 5.6.9 when only the header fields do (RFC 6531 sections 3.2 and 3.5). Nothing is rewritten to
+/// make it fit.
+fn needs_utf8(envelope: &Envelope) -> (String, Option<String>) {
+    let ascii = envelope.from.as_deref().is_none_or(str::is_ascii)
+        && envelope.recipients.iter().all(|r| r.address.is_ascii());
+    let (status, why) = if ascii {
+        ("5.6.9", "the smarthost takes no UTF-8 header fields")
+    } else {
+        ("5.6.7", "550 the smarthost takes no UTF-8 addresses")
+    };
+    (status.into(), Some(why.into()))
+}
+
 /// Whether an error means the message will never be taken, with the status and reply to report if so.
 fn permanent(error: &ClientError) -> Option<(String, Option<String>)> {
     let fixed = |status: &str, why: &str| Some((status.into(), Some(why.into())));
@@ -842,7 +858,6 @@ fn permanent(error: &ClientError) -> Option<(String, Option<String>)> {
         ) if reply.is_permanent() => Some((status(reply), Some(reply_text(reply)))),
         ClientError::TooLarge => fixed("5.3.4", "552 message larger than the smarthost takes"),
         ClientError::Needs8BitMime => fixed("5.6.3", "554 the smarthost takes no 8 bit mail"),
-        ClientError::NeedsSmtpUtf8 => fixed("5.6.7", "550 the smarthost takes no UTF-8 addresses"),
         ClientError::Content(_) => fixed("5.6.0", "554 the message cannot be sent as it is"),
         // RFC 3030 section 3: what cannot be converted is a permanent failure. Nothing is converted here.
         ClientError::NeedsBinaryMime => fixed("5.6.3", "the smarthost takes no binary mail"),

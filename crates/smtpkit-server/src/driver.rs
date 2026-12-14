@@ -126,6 +126,9 @@ impl Shared {
         config.max_message_size = self.settings.max_message_size;
         config.implicit_tls = role.implicit_tls;
         config.starttls = self.identity.is_some() && !role.implicit_tls;
+        // Recipients may be written in UTF-8 and so may header fields. The names of local mailboxes are ASCII, but
+        // their domains may arrive as U-labels.
+        config.smtputf8 = true;
         // Only to a submitter: a report goes to the return path, which anybody else may forge.
         config.dsn = role.submission;
         // Announced inside TLS only. What arrives from outside is stored here and never sent on.
@@ -852,6 +855,7 @@ impl<'a> Connection<'a> {
             lmtp: false,
             tls: server.is_tls(),
             authenticated: server.is_authenticated(),
+            smtputf8: message.mail.smtputf8,
             cipher,
             id: &id,
             return_path: return_path.as_deref(),
@@ -981,6 +985,7 @@ impl<'a> Connection<'a> {
             lmtp: true,
             tls: server.is_tls(),
             authenticated: false,
+            smtputf8: message.mail.smtputf8,
             cipher,
             id: &id,
             return_path: return_path.as_deref(),

@@ -27,7 +27,8 @@ before touching the file system:
 - neither `local`, up to its first dot, nor any label of `domain` is a Windows device name: `con`, `prn`, `aux`,
   `nul`, `com0` to `com9`, `lpt0` to `lpt9`.
 
-Anything else is not a mailbox of this store.
+Anything else is not a mailbox of this store. A mail address may write its domain with U-labels (RFC 6531); its
+directory is that of the A-labels, `xn--...`, so a reader converts before the above.
 
 ## Long messages
 

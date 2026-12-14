@@ -15,6 +15,7 @@ fn info() -> TraceInfo<'static> {
         lmtp: false,
         tls: false,
         authenticated: false,
+        smtputf8: false,
         cipher: None,
         id: "q1a2b3",
         return_path: Some("sender@example.com"),
@@ -250,4 +251,45 @@ fn a_refused_header_section_neither_bounces_nor_hides_a_loop() {
     }
     // The body still does not count.
     assert!(!too_many_hops(&message(100, "no colon\r\n\r\n", "")));
+}
+
+/// The names RFC 6531 section 4.3 registers, when `MAIL` carried `SMTPUTF8`.
+#[test]
+fn received_utf8() {
+    let with = |extended, lmtp, tls, authenticated| {
+        fields(&TraceInfo {
+            extended,
+            lmtp,
+            tls,
+            authenticated,
+            smtputf8: true,
+            recipient: Some("j\u{fc}rgen@b\u{fc}cher.example"),
+            return_path: Some("\u{e9}mile@example.org"),
+            ..info()
+        })
+    };
+    for (lmtp, tls, authenticated, protocol) in [
+        (false, false, false, "UTF8SMTP"),
+        (false, false, true, "UTF8SMTPA"),
+        (false, true, false, "UTF8SMTPS"),
+        (false, true, true, "UTF8SMTPSA"),
+        (true, false, false, "UTF8LMTP"),
+        (true, false, true, "UTF8LMTPA"),
+        (true, true, false, "UTF8LMTPS"),
+        (true, true, true, "UTF8LMTPSA"),
+    ] {
+        let (path, received) = with(true, lmtp, tls, authenticated);
+        assert!(
+            received.contains(&format!(" with {protocol} id ")),
+            "{received}"
+        );
+        assert!(received.contains("for <j\u{fc}rgen@b\u{fc}cher.example>"));
+        assert_eq!(path.trim(), "<\u{e9}mile@example.org>");
+    }
+    // A parameter takes EHLO, so there is no such name after HELO.
+    assert!(
+        with(false, false, false, false)
+            .1
+            .contains(" with SMTP id ")
+    );
 }

@@ -175,6 +175,22 @@ submitter's own mailbox, sending none over SMTP. A sender outside treats this ho
 - To a smarthost without `DSN`, `NOTIFY=NEVER` cannot be passed on, so it may still report a failure of its own.
 - Nothing is reported for mail sent from `<>`, and the postmaster is not told of what is dropped; the log says it.
 
+## Internationalized mail
+
+`SMTPUTF8` (RFC 6531) is offered on every listener, with no setting to switch it off.
+
+- Addresses in the envelope may be in UTF-8 when `MAIL` carries `SMTPUTF8`, and header fields may be too.
+- The names of local mailboxes, aliases and domains are ASCII, so no local part with another character is delivered
+  here. A domain written with U-labels is the same domain as its A-labels: write the A-labels (`xn--...`) on the
+  `domain` and `mailbox` lines. The U-labels are converted without the validity tests of IDNA2008.
+- The `Received` field of such a message says `with UTF8SMTP` and its relatives. Domains in the trace fields are
+  written as they arrived: an A-label is not turned back into a U-label, which RFC 6531 section 3.7.3 asks for.
+- Sent on: when an address is not ASCII, or the header section is UTF-8, the smarthost must offer `SMTPUTF8`. One that
+  does not is sent nothing, and the submitter is told: status 5.6.7 for an address, 5.6.9 for header fields. Nothing
+  is rewritten into ASCII. Only the message's own header section is looked at, not those of its body parts.
+- A report about such a mail uses `message/global-delivery-status`, `message/global` and `message/global-headers`
+  (RFC 6533) where a part is not ASCII.
+
 ## Signing what your users send
 
 ```text

@@ -26,7 +26,7 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 3461 | Delivery Status Notifications (SMTP) | Draft Standard, current | obsoletes 1891; updated by 3798, 3885, 5337, 6533, 8098 | 5 verified: 686 (xtext is in §4), others editorial | §4 xtext and parameters, §5, §6 | M1, M4 |
 | 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, both editorial; §2 read | the bounce message | M2 |
 | 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT` and `BINARYMIME` in both directions | M1, M4 |
-| 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
+| 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3, §4.3: parameter, syntax, reply codes, trace | M1, M2, M3 |
 | 8689 | REQUIRETLS | Proposed Standard, current | | none verified (7705 reported on §4.2.1, 8593 rejected) | §2 to §5: offered inside TLS, carried in the queue, required of the smarthost, reported otherwise | M4 |
 | 2033 | LMTP | Informational, current | | none | §4, §5: `LHLO`, a reply per recipient, 503 for `DATA` without one, never port 25 | M1 (codec), M4 |
 
@@ -162,6 +162,20 @@ Choices where the text leaves room: `ed25519-sha256` is accepted as in DKIM, tho
 message signature with unsigned body under `l=` does not verify; one naming an ARC field in `h=` does not either; the
 instance tag must come first, as the ABNF has it. No ARC chain from another implementation has been tested, and the
 example of appendix B cannot be, having no keys.
+
+## Read for internationalized mail (2026-12-13)
+
+RFC 6531 whole (one verified erratum, 7580: it extends the `Mailbox` of RFC 5321 rather than updating that RFC).
+§3.2: what a server offering it accepts, and what a client may not send to one that does not; §3.4: when the client
+asks for it; §3.5: 5.6.7 and 5.6.9; §3.7.1: `EHLO` names stay ASCII; §3.7.3 and §4.3: trace fields and the `with`
+types; §3.7.4: replies stay ASCII. RFC 6533 §3 and §4 (no errata): the `utf-8` address type, which a server offering
+`SMTPUTF8` and `DSN` must accept in `ORCPT`, and the three `message/global` media types. RFC 6532 §3 gives UTF-8 to
+header fields (verified erratum 3153, editorial).
+
+Choices: a message needs `SMTPUTF8` when an address is not ASCII or its header section is UTF-8 that is not ASCII,
+whatever its sender said on `MAIL`; the header fields of body parts are not examined; a header section that is not
+UTF-8 is sent on as before. Not followed: §3.7.3 asks (SHOULD) for U-labels in a new trace field of such a message;
+domains are written as they arrived. No downgrading (§3.2 allows rejecting instead).
 
 ## Read for delivery status notifications (2026-12-13)
 

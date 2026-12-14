@@ -769,3 +769,109 @@ fn binary_content_goes_only_by_bdat_to_a_server_that_takes_it() {
         assert_eq!(stored, [content.to_vec()], "split {split}");
     }
 }
+
+/// An ASCII envelope does not spare a message with UTF-8 header fields (RFC 6531 section 3.2), and a `utf-8`
+/// `ORCPT` takes its 7 bit form where `SMTPUTF8` is not in use (RFC 6533 section 3).
+#[test]
+fn utf8_header_fields_need_smtputf8() {
+    let international = b"Subject: \xc3\xa9\r\n\r\nbody\r\n";
+    let ehlo = |utf8: &str| format!("250-foo.com\r\n250-8BITMIME\r\n250-DSN\r\n{utf8}250 HELP\r\n");
+
+    let mut c = plain(transaction(&["a@foo.com"], international));
+    step(&mut c, "220 foo.com\r\n");
+    c.receive(ehlo("").as_bytes());
+    assert_eq!(c.poll(), Err(ClientError::NeedsSmtpUtf8));
+
+    let mut c = plain(transaction(&["a@foo.com"], international));
+    step(&mut c, "220 foo.com\r\n");
+    assert_eq!(
+        step(&mut c, &ehlo("250-SMTPUTF8\r\n")),
+        "MAIL FROM:<Smith@bar.com> BODY=8BITMIME SMTPUTF8\r\n"
+    );
+
+    // Octets above ASCII in the body, or a header section that is not UTF-8, ask for 8BITMIME alone.
+    for content in [
+        b"Subject: a\r\n\r\n\xc3\xa9\r\n".as_slice(),
+        b"Subject: \xe9\r\n\r\n",
+    ] {
+        let mut c = plain(transaction(&["a@foo.com"], content));
+        step(&mut c, "220 foo.com\r\n");
+        assert_eq!(
+            step(&mut c, &ehlo("")),
+            "MAIL FROM:<Smith@bar.com> BODY=8BITMIME\r\n"
+        );
+    }
+
+    let orcpt = OriginalRecipient::parse("utf-8;j\u{fc}rgen@foo.com").unwrap();
+    for (content, utf8, wanted) in [
+        (
+            b"Subject: a\r\n\r\n".as_slice(),
+            "",
+            "ORCPT=utf-8;j\\x{FC}rgen@foo.com",
+        ),
+        (
+            international.as_slice(),
+            "250-SMTPUTF8\r\n",
+            "ORCPT=utf-8;j\u{fc}rgen@foo.com",
+        ),
+    ] {
+        let mut c = plain(transaction(&["a@foo.com"], content));
+        c.request_notifications(
+            MailDsn::default(),
+            vec![RcptDsn {
+                notify: None,
+                orcpt: Some(orcpt.clone()),
+            }],
+        );
+        step(&mut c, "220 foo.com\r\n");
+        step(&mut c, &ehlo(utf8));
+        assert_eq!(
+            step(&mut c, "250 OK\r\n"),
+            format!("RCPT TO:<a@foo.com> {wanted}\r\n")
+        );
+    }
+}
+
+/// What a `utf-8` `ORCPT` may hold, and what is made of it (RFC 6533 section 3).
+#[test]
+fn utf8_original_recipients_are_checked() {
+    for bad in [
+        "utf-8;",
+        "utf-8;a b@x.example",
+        "utf-8;a=b@x.example",
+        "utf-8;a+40b@x.example",
+        "utf-8;a\r\n@x.example",
+        "utf-8;a\0@x.example",
+        "utf-8;a\u{85}@x.example",
+        "utf-8;a\u{2028}@x.example",
+        // Other address types stay as RFC 3461 has them.
+        "rfc822;j\u{fc}rgen@x.example",
+    ] {
+        assert_eq!(OriginalRecipient::parse(bad), None, "{bad:?}");
+    }
+    let long = format!("utf-8;{}@x.example", "\u{fc}".repeat(250));
+    assert_eq!(OriginalRecipient::parse(&long), None);
+
+    let address = |written: &str| OriginalRecipient::parse(written).unwrap().address();
+    assert_eq!(
+        address("UTF-8;j\\x{FC}rgen@x.example"),
+        "j\u{fc}rgen@x.example"
+    );
+    assert_eq!(
+        address("utf-8;a\\x{20}b\\x{5C}@x.example"),
+        "a b\\@x.example"
+    );
+    // A control, a surrogate, too great a number or a broken form: kept as written, never decoded.
+    for kept in [
+        "a\\x{09}b",
+        "a\\x{2028}",
+        "a\\x{D800}",
+        "a\\x{110000}",
+        "a\\x{FC",
+        "a\\b",
+        "a\\x{}",
+        "a\\x{0000041}",
+    ] {
+        assert_eq!(address(&format!("utf-8;{kept}")), kept);
+    }
+}

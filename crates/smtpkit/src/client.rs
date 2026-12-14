@@ -18,8 +18,8 @@ use mxkit_sasl::{ClientMechanism, Secret as SaslSecret};
 
 use crate::address::{Domain, Mailbox, Recipient};
 use crate::command::{Command, CommandError, MAX_COMMAND_LINE, Secret};
-use crate::data::{ContentInfo, DataError, DataWriter, MAX_TEXT_LINE, write_data};
-use crate::dsn::{MailDsn, RcptDsn};
+use crate::data::{ContentInfo, ContentScan, DataError, DataWriter, MAX_TEXT_LINE, write_data};
+use crate::dsn::{MAX_ORCPT, MailDsn, RcptDsn};
 use crate::ehlo::Extensions;
 use crate::param::Param;
 use crate::reply::{Reply, ReplyError, ReplyParser};
@@ -56,8 +56,9 @@ pub struct Transaction {
     pub from: Option<Mailbox>,
     /// The recipients.
     pub recipients: Vec<Recipient>,
-    /// The message, lines ending in CRLF (any octets after the header for [`Client::binary`]). UTF-8 header fields also need `SMTPUTF8` (RFC 6531 section 3.2);
-    /// only the envelope addresses are examined for that.
+    /// The message, lines ending in CRLF (any octets after the header for [`Client::binary`]). A header section that
+    /// holds UTF-8 needs `SMTPUTF8`, as a non-ASCII address does (RFC 6531 section 3.2); the header fields of body
+    /// parts are not looked at.
     pub content: Vec<u8>,
 }
 
@@ -109,7 +110,7 @@ pub enum ClientError {
     TlsUnavailable,
     /// Plaintext followed the reply that accepted `STARTTLS` (injection).
     PlaintextInjection,
-    /// An address needs `SMTPUTF8`, which the server does not offer.
+    /// An address or a header field needs `SMTPUTF8`, which the server does not offer.
     NeedsSmtpUtf8,
     /// The content is 8 bit and the server does not offer `8BITMIME`.
     Needs8BitMime,
@@ -325,6 +326,7 @@ impl Client {
         };
         let mut client = Self::prepared(config, transaction, binary);
         client.eight_bit = info.eight_bit;
+        client.utf8 |= info.utf8_header;
         client.streamed = Some(info);
         Ok(client)
     }
@@ -335,7 +337,9 @@ impl Client {
             .iter()
             .filter_map(Recipient::mailbox)
             .chain(&transaction.from);
-        let utf8 = { mailboxes }.any(|m| !m.is_ascii());
+        let mut header = ContentScan::new(MAX_TEXT_LINE);
+        header.push(&transaction.content);
+        let utf8 = { mailboxes }.any(|m| !m.is_ascii()) || header.finish().utf8_header;
         let eight_bit = !transaction.content.is_ascii();
         Self {
             tls: config.tls == TlsPolicy::Active,
@@ -853,8 +857,17 @@ impl Client {
             if let Some(notify) = dsn.notify {
                 params.push(Param::new("NOTIFY", &notify.to_string()));
             }
+            // Without `SMTPUTF8` a `utf-8` address is written in its 7 bit form (RFC 6533 section 3). One that
+            // is then too long is left out, rather than have the recipient fail for it.
             if let Some(orcpt) = &dsn.orcpt {
-                params.push(Param::new("ORCPT", orcpt.as_str()));
+                let value = if self.utf8 {
+                    orcpt.as_str().into()
+                } else {
+                    orcpt.ascii()
+                };
+                if value.len() <= MAX_ORCPT {
+                    params.push(Param::new("ORCPT", &value));
+                }
             }
         }
         Command::Rcpt {

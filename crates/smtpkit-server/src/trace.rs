@@ -45,6 +45,8 @@ pub struct TraceInfo<'a> {
     pub tls: bool,
     /// The client authenticated with `AUTH`.
     pub authenticated: bool,
+    /// `MAIL` carried `SMTPUTF8` (RFC 6531).
+    pub smtputf8: bool,
     /// The TLS cipher suite, as its registered name or `0x` and four hex digits (RFC 8314 section 4.3).
     pub cipher: Option<&'a str>,
     /// The queue identifier: an atom.
@@ -102,6 +104,13 @@ pub fn received_field(info: &TraceInfo) -> Vec<u8> {
         (false, true, true, false) => "ESMTPS",
         (false, true, false, true) => "ESMTPA",
         (false, true, true, true) => "ESMTPSA",
+    };
+    // RFC 6531 sections 3.7.3 and 4.3: the names of a transaction that used SMTPUTF8. It takes a parameter on
+    // `MAIL`, so there is none after `HELO`.
+    let utf8 = info.smtputf8 && (info.lmtp || info.extended);
+    let protocol = match protocol.strip_prefix('E').unwrap_or(protocol) {
+        rest if utf8 => format!("UTF8{rest}"),
+        _ => protocol.into(),
     };
 
     let mut clauses = vec![
