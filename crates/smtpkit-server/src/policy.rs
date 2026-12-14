@@ -32,7 +32,7 @@ const MAX_DKIM_KEYS: usize = 64;
 const CHECK_BUDGET: Duration = Duration::from_secs(60);
 /// RFC 5321 section 4.5.3.1.7: a message of at least this many octets must be receivable.
 const MIN_MESSAGE_SIZE: u64 = 64 * 1024;
-/// A message is held in memory while it is received.
+/// A long message is written to disk as it arrives: this bounds what one can take there, not in memory.
 const MAX_MESSAGE_SIZE: u64 = 1 << 30;
 const DEFAULT_MESSAGE_SIZE: usize = 10 << 20;
 const MAX_CONNECTIONS: u64 = 100_000;

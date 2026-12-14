@@ -29,6 +29,17 @@ before touching the file system:
 
 Anything else is not a mailbox of this store.
 
+## Long messages
+
+The server holds the first mebibyte of a message in memory. What is longer it writes, while receiving and storing it,
+to a file in `<root>/.spool/`. Such a file is no message and no business of a reader's. On Unix it has no name by the
+time anything is written to it, and on Windows the system deletes it when it is closed, so a refused message or a
+server that stops leaves none behind. The directory stays. Each connection may need up to `max-message-size` there,
+besides the space of the copies in `tmp`; when it cannot be written the message is refused for now (451).
+
+A program that uses `DirStore`, or writes its own `Delivery`, hands over a long message with
+`Delivery::deliver_from`. A `Delivery` that defines only `deliver` is given the whole message in memory.
+
 ## Names
 
 A name is four decimal numbers joined by dots:

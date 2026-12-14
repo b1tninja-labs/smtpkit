@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Account;
 use crate::durable::{self, sync_dir};
+use crate::spool::Joined;
 
 /// The most accounts one delivery takes.
 pub const MAX_RECIPIENTS: usize = 1000;
@@ -65,6 +66,16 @@ impl From<io::Error> for StoreError {
     }
 }
 
+/// A message that is not held in memory, and can be written out as often as needed.
+pub trait Source {
+    /// Writes the whole of it to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Of reading what it is made from, and of `out`.
+    fn write_to(&self, out: &mut dyn Write) -> io::Result<()>;
+}
+
 /// Where accepted messages go.
 pub trait Delivery: Send + Sync {
     /// Stores the concatenation of `parts` (trace fields, then content) once for each account of `to`, and returns
@@ -79,6 +90,26 @@ pub trait Delivery: Send + Sync {
         parts: &[&[u8]],
         now: SystemTime,
     ) -> Result<String, StoreError>;
+
+    /// [`deliver`](Self::deliver) for a message that is not held in memory; the server hands every received
+    /// message to this.
+    ///
+    /// As given here it reads all of `message` into memory and calls [`deliver`](Self::deliver). A store that is
+    /// to take large messages in bounded memory must define it, as [`DirStore`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`]. The message must then not be acknowledged.
+    fn deliver_from(
+        &self,
+        to: &[Account],
+        message: &dyn Source,
+        now: SystemTime,
+    ) -> Result<String, StoreError> {
+        let mut all = Vec::new();
+        message.write_to(&mut all)?;
+        self.deliver(to, &[&all], now)
+    }
 }
 
 /// The store `docs/store.md` describes: `<root>/<domain>/<local>/{tmp,new}/<name>`.
@@ -142,6 +173,20 @@ impl Delivery for DirStore {
         parts: &[&[u8]],
         now: SystemTime,
     ) -> Result<String, StoreError> {
+        let message = Joined {
+            before: parts,
+            file: None,
+            after: &[],
+        };
+        self.deliver_from(to, &message, now)
+    }
+
+    fn deliver_from(
+        &self,
+        to: &[Account],
+        message: &dyn Source,
+        now: SystemTime,
+    ) -> Result<String, StoreError> {
         if to.is_empty() {
             return Err(StoreError::NoRecipients);
         }
@@ -156,7 +201,7 @@ impl Delivery for DirStore {
             .collect::<Result<Vec<_>, _>>()?;
         for _ in 0..NAME_ATTEMPTS {
             let name = next_name(now);
-            if stage(&mailboxes, &name, parts)? {
+            if stage(&mailboxes, &name, message)? {
                 publish(&mailboxes, &name)?;
                 return Ok(name);
             }
@@ -178,9 +223,9 @@ fn next_name(now: SystemTime) -> String {
 }
 
 /// Writes `tmp/name` in every mailbox. `false` when the name is taken somewhere; nothing of it is then left.
-fn stage(mailboxes: &[Mailbox], name: &str, parts: &[&[u8]]) -> Result<bool, StoreError> {
+fn stage(mailboxes: &[Mailbox], name: &str, message: &dyn Source) -> Result<bool, StoreError> {
     for (index, mailbox) in mailboxes.iter().enumerate() {
-        let staged = stage_one(mailbox, name, parts);
+        let staged = stage_one(mailbox, name, message);
         if !matches!(staged, Ok(true)) {
             // A temporary file that stays is ignored by readers and never reused.
             for earlier in &mailboxes[..index] {
@@ -194,7 +239,7 @@ fn stage(mailboxes: &[Mailbox], name: &str, parts: &[&[u8]]) -> Result<bool, Sto
 
 /// Holding `tmp/name`, created exclusively, is what reserves a name: every writer takes it before looking at
 /// `new/name`, so the later rename, which would replace a file, cannot meet one.
-fn stage_one(mailbox: &Mailbox, name: &str, parts: &[&[u8]]) -> io::Result<bool> {
+fn stage_one(mailbox: &Mailbox, name: &str, message: &dyn Source) -> io::Result<bool> {
     let tmp = mailbox.tmp.join(name);
     let mut file = match file_options().write(true).create_new(true).open(&tmp) {
         Ok(file) => file,
@@ -203,9 +248,8 @@ fn stage_one(mailbox: &Mailbox, name: &str, parts: &[&[u8]]) -> io::Result<bool>
     };
     let written = match fs::symlink_metadata(mailbox.new.join(name)) {
         Ok(_) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => parts
-            .iter()
-            .try_for_each(|part| file.write_all(part))
+        Err(error) if error.kind() == io::ErrorKind::NotFound => message
+            .write_to(&mut file)
             .and_then(|()| file.sync_all())
             .map(|()| true),
         Err(error) => Err(error),

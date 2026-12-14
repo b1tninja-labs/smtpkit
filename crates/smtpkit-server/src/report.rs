@@ -9,14 +9,17 @@
 //! quoted.
 
 use std::fmt::Write;
+use std::fs::File;
+use std::io;
 use std::time::SystemTime;
 
-use smtpkit::{MAX_TEXT_LINE, MailDsn, OriginalRecipient, Return, write_data};
+use smtpkit::{ContentScan, MAX_TEXT_LINE, MailDsn, OriginalRecipient, Return};
 
+use crate::spool;
 use crate::trace::date_time;
 
 /// Most octets of the original header section returned.
-const MAX_HEADERS: usize = 64 * 1024;
+pub(crate) const MAX_HEADERS: usize = 64 * 1024;
 /// Largest message returned whole; of a larger one the header section is (RFC 3461 section 6.2).
 const MAX_FULL: usize = 10 << 20;
 /// Most characters quoted from the other server.
@@ -101,8 +104,43 @@ fn headers(content: &[u8]) -> &[u8] {
         .map_or(&[], |at| &cut[..=at])
 }
 
-fn holds(content: &[u8], wanted: &[u8]) -> bool {
-    content.windows(wanted.len()).any(|w| w == wanted)
+/// What has to be known of a message before it is returned whole, found a piece at a time.
+struct Look {
+    scan: ContentScan,
+    boundary: Vec<u8>,
+    /// The end of what has been looked at, where a boundary cut in two would start.
+    tail: Vec<u8>,
+    ascii: bool,
+    holds: bool,
+}
+
+impl Look {
+    fn new(boundary: &str) -> Self {
+        Self {
+            scan: ContentScan::new(MAX_TEXT_LINE),
+            boundary: boundary.into(),
+            tail: Vec::new(),
+            ascii: true,
+            holds: false,
+        }
+    }
+
+    fn push(&mut self, piece: &[u8]) {
+        self.scan.push(piece);
+        self.ascii &= piece.is_ascii();
+        if !self.holds {
+            self.tail.extend_from_slice(piece);
+            let length = self.boundary.len();
+            self.holds = self.tail.windows(length).any(|w| w == self.boundary);
+            let keep = self.tail.len().min(length - 1);
+            self.tail.drain(..self.tail.len() - keep);
+        }
+    }
+
+    /// Whether it is ASCII, when it may be returned: it is text, and the boundary is not in it.
+    fn finish(self) -> Option<bool> {
+        (self.scan.finish().text.is_ok() && !self.holds).then_some(self.ascii)
+    }
 }
 
 /// The subject, the opening sentence, the `Action` value and the reason given where there is none.
@@ -145,29 +183,56 @@ fn wording(action: Action, hostname: &str) -> (&'static str, String, &'static st
     }
 }
 
-impl<'a> Report<'a> {
-    /// What of the original goes back, and its content type. Only a failure may bring the whole message back, and
-    /// only when the boundary is not in it.
-    fn returned(&self, action: Action, boundary: &str) -> (&'static str, &'a [u8]) {
-        let full = action == Action::Failed
-            && self.dsn.ret == Some(Return::Full)
-            && self.original.len() <= MAX_FULL
-            // A binary message is not put into a text one.
-            && write_data(self.original, MAX_TEXT_LINE, &mut Vec::new()).is_ok()
-            && !holds(self.original, boundary.as_bytes());
-        match (full, self.original.is_ascii()) {
-            (false, _) => ("text/rfc822-headers", headers(self.original)),
-            (true, true) => ("message/rfc822", self.original),
-            (true, false) => (
-                "message/rfc822\r\nContent-Transfer-Encoding: 8bit",
-                self.original,
-            ),
+impl Report<'_> {
+    fn boundary(&self) -> String {
+        format!("report-{}", self.id)
+    }
+
+    /// Only a failure may bring the whole message back, and only when `RET=FULL` asks and it is not too long.
+    fn asks_whole(&self, action: Action, length: u64) -> bool {
+        action == Action::Failed && self.dsn.ret == Some(Return::Full) && length <= MAX_FULL as u64
+    }
+
+    /// Whether the original, in `file`, goes back whole; if so, whether it is ASCII.
+    pub(crate) fn whole(&self, action: Action, file: &File) -> io::Result<Option<bool>> {
+        if !self.asks_whole(action, file.metadata()?.len()) {
+            return Ok(None);
         }
+        let mut look = Look::new(&self.boundary());
+        spool::pieces(file, |piece| {
+            look.push(piece);
+            Ok(())
+        })?;
+        Ok(look.finish())
     }
 
     /// The report, a whole message with CRLF line ends, saying that `action` befell each of `failed`.
     #[must_use]
     pub fn write(&self, action: Action, failed: &[Failed]) -> Vec<u8> {
+        let whole = self
+            .asks_whole(action, self.original.len() as u64)
+            .then(|| {
+                let mut look = Look::new(&self.boundary());
+                look.push(self.original);
+                look.finish()
+            })
+            .flatten();
+        let (mut out, after) = self.around(action, failed, whole);
+        if whole.is_some() {
+            out.extend_from_slice(self.original);
+        }
+        out.extend_from_slice(&after);
+        out
+    }
+
+    /// The report cut where the whole original goes, when it is to: `whole` says so, and whether it is ASCII.
+    /// Otherwise the header section of `original` is returned, and is part of the first half.
+    pub(crate) fn around(
+        &self,
+        action: Action,
+        failed: &[Failed],
+        whole: Option<bool>,
+    ) -> (Vec<u8>, Vec<u8>) {
         let Self {
             hostname,
             postmaster,
@@ -176,7 +241,7 @@ impl<'a> Report<'a> {
             id,
             ..
         } = *self;
-        let boundary = format!("report-{id}");
+        let boundary = self.boundary();
         let date = date_time(self.now);
         let (subject, said, word, none) = wording(action, hostname);
         let mut text = format!(
@@ -237,11 +302,16 @@ impl<'a> Report<'a> {
                 let _ = write!(text, "Will-Retry-Until: {}\r\n", date_time(until));
             }
         }
-        let (kind, returned) = self.returned(action, &boundary);
+        let kind = match whole {
+            None => "text/rfc822-headers",
+            Some(true) => "message/rfc822",
+            Some(false) => "message/rfc822\r\nContent-Transfer-Encoding: 8bit",
+        };
         let _ = write!(text, "\r\n--{boundary}\r\nContent-Type: {kind}\r\n\r\n");
-        let mut out = text.into_bytes();
-        out.extend_from_slice(returned);
-        out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        out
+        let mut before = text.into_bytes();
+        if whole.is_none() {
+            before.extend_from_slice(headers(self.original));
+        }
+        (before, format!("\r\n--{boundary}--\r\n").into_bytes())
     }
 }

@@ -23,7 +23,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,8 +34,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
-    Client, ClientConfig, ClientError, ClientEvent, Domain, MAX_TEXT_LINE, Mailbox, RcptDsn,
-    Recipient, Reply, Return, Stage, TlsPolicy, Transaction, write_data,
+    Client, ClientConfig, ClientError, ClientEvent, ContentScan, Domain, MAX_TEXT_LINE, Mailbox,
+    RcptDsn, Recipient, Reply, Return, Stage, TlsPolicy,
 };
 use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
@@ -42,7 +43,8 @@ use tlskit_io::random;
 use crate::Account;
 use crate::policy::RelaySettings;
 use crate::queue::{Envelope, Queue, Queued};
-use crate::report::{Action, Failed, Report};
+use crate::report::{Action, Failed, MAX_HEADERS, Report};
+use crate::spool::{self, Joined};
 use crate::store::Delivery;
 use crate::verify::{Anchors, Verifier};
 
@@ -223,7 +225,8 @@ impl Relay {
         if envelope.next > now {
             return Ok(());
         }
-        let content = self.queue.message(id)?;
+        // Read a piece at a time, as often as it is needed.
+        let content = self.queue.open_message(id)?;
         let mut attempt = match down {
             // No connection: the entry waits, and expires, as if this one had failed.
             Some((until, note)) if Instant::now() < *until => Attempt {
@@ -262,6 +265,7 @@ impl Relay {
             .cloned()
             .collect();
         if recipients.is_empty() {
+            drop(content);
             return self.queue.remove(id);
         }
         envelope.recipients = recipients;
@@ -292,7 +296,7 @@ impl Relay {
         site: &Site,
         id: &str,
         envelope: &Envelope,
-        content: &[u8],
+        content: &File,
         outcome: Outcome,
     ) -> Vec<String> {
         // Success that was to be reported, and will not be by the server it went to. The message is that server's
@@ -338,7 +342,7 @@ impl Relay {
         site: &Site,
         id: &str,
         envelope: &mut Envelope,
-        content: &[u8],
+        content: &File,
         age: Duration,
         note: Option<&str>,
     ) {
@@ -370,7 +374,7 @@ impl Relay {
         &self,
         site: &Site,
         envelope: &Envelope,
-        content: &[u8],
+        content: &File,
         action: Action,
         recipients: &[Failed],
     ) -> Result<(), String> {
@@ -401,6 +405,12 @@ impl Relay {
         if envelope.requiretls {
             dsn.ret = Some(Return::Headers);
         }
+        // The beginning holds as much of the header section as a report returns.
+        let mut start = Vec::new();
+        let mut file = content;
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.take(MAX_HEADERS as u64 + 4).read_to_end(&mut start))
+            .map_err(|e| e.to_string())?;
         let report = Report {
             hostname: site.hostname.as_str(),
             postmaster: &site.postmaster,
@@ -408,23 +418,35 @@ impl Relay {
             to: from,
             smarthost: &self.settings.host,
             id: &id,
-            original: content,
+            original: &start,
             now,
-        }
-        .write(action, recipients);
+        };
+        let whole = report.whole(action, content).map_err(|e| e.to_string())?;
+        let (before, after) = report.around(action, recipients, whole);
+        let message = Joined {
+            before: &[b"Return-Path: <>\r\n", &before],
+            file: whole.map(|_| content),
+            after: &after,
+        };
         site.delivery
-            .deliver(&[owner], &[b"Return-Path: <>\r\n", &report], now)
+            .deliver_from(&[owner], &message, now)
             .map_err(|e| e.to_string())?;
         eprintln!("reported {} recipient(s): {action:?}", recipients.len());
         Ok(())
     }
 
     /// Try to send to every recipient of an entry. `None` when told to stop.
-    fn attempt(&self, site: &Site, envelope: &Envelope, content: &[u8]) -> Option<Attempt> {
+    fn attempt(&self, site: &Site, envelope: &Envelope, content: &File) -> Option<Attempt> {
         let mut attempt = Attempt::default();
         match self.converse(site, envelope, content, &mut attempt) {
             Ok(()) => Some(attempt),
             Err(Trouble::Stopped) => None,
+            // Nothing is learned of the smarthost: the entry waits.
+            Err(Trouble::Local(note)) => {
+                attempt.deferred = addresses(envelope);
+                attempt.note = Some(note);
+                Some(attempt)
+            }
             Err(Trouble::Network(note)) => {
                 attempt.deferred = addresses(envelope);
                 attempt.note = Some(note);
@@ -493,21 +515,18 @@ impl Relay {
         }
     }
 
-    fn client(&self, site: &Site, envelope: &Envelope, content: &[u8]) -> Result<Client, Trouble> {
+    fn client(&self, site: &Site, envelope: &Envelope, content: &File) -> Result<Client, Trouble> {
         let mailbox = |text: &str| {
             Mailbox::parse_with(text, true)
                 // Not the smarthost's doing: only this entry waits.
                 .map_err(|_| Trouble::Smtp(ClientError::NoRecipients))
         };
-        let transaction = Transaction {
-            from: envelope.from.as_deref().map(mailbox).transpose()?,
-            recipients: envelope
-                .recipients
-                .iter()
-                .map(|r| mailbox(&r.address).map(Recipient::Mailbox))
-                .collect::<Result<_, _>>()?,
-            content: content.to_vec(),
-        };
+        let from = envelope.from.as_deref().map(mailbox).transpose()?;
+        let recipients = envelope
+            .recipients
+            .iter()
+            .map(|r| mailbox(&r.address).map(Recipient::Mailbox))
+            .collect::<Result<_, _>>()?;
         let config = ClientConfig {
             name: site.hostname.clone(),
             tls: if self.settings.implicit_tls {
@@ -517,13 +536,16 @@ impl Relay {
             },
         };
         // What did not arrive as text, only `BDAT` carries: it is never put behind `DATA`.
-        let text = write_data(content, MAX_TEXT_LINE, &mut Vec::new()).is_ok();
-        let client = if text {
-            Client::new(config, transaction)
-        } else {
-            Client::binary(config, transaction)
-        };
-        let mut client = client.map_err(Trouble::Smtp)?;
+        let mut scan = ContentScan::new(MAX_TEXT_LINE);
+        spool::pieces(content, |piece| {
+            scan.push(piece);
+            Ok(())
+        })
+        .map_err(|e| Trouble::Local(format!("queue: {e}")))?;
+        let info = scan.finish();
+        let binary = info.text.is_err();
+        let mut client =
+            Client::streamed(config, from, recipients, info, binary).map_err(Trouble::Smtp)?;
         let requests = envelope.recipients.iter().map(|r| r.dsn.clone()).collect();
         client.request_notifications(envelope.dsn.clone(), requests);
         if envelope.requiretls {
@@ -584,7 +606,7 @@ impl Relay {
         &self,
         site: &Site,
         envelope: &Envelope,
-        content: &[u8],
+        content: &File,
         attempt: &mut Attempt,
     ) -> Result<(), Trouble> {
         let network = |e: std::io::Error| Trouble::Network(format!("connection: {e}"));
@@ -670,9 +692,10 @@ impl Relay {
                 }
                 Ok(Some(ClientEvent::Closed)) => true,
                 Ok(None) => false,
-                // The message was given whole.
                 Ok(Some(ClientEvent::SendContent)) => {
-                    return Err(Trouble::Smtp(ClientError::State));
+                    send_content(site, &mut smtp, &mut stream, tls.as_mut(), secured, content)?;
+                    waiting = Instant::now();
+                    false
                 }
                 Err(error) => {
                     // The QUIT that may be waiting is courtesy.
@@ -688,6 +711,39 @@ impl Relay {
             sent.map_err(network)?;
         }
     }
+}
+
+/// Give the client the message it has asked for, sending as it goes.
+fn send_content(
+    site: &Site,
+    smtp: &mut Client,
+    stream: &mut TcpStream,
+    mut tls: Option<&mut tlskit::tls::Client<Verifier>>,
+    secured: bool,
+    content: &File,
+) -> Result<(), Trouble> {
+    let mut trouble = None;
+    let read = spool::pieces(content, |piece| {
+        let sent = if site.stop.load(Ordering::SeqCst) {
+            Err(Trouble::Stopped)
+        } else {
+            smtp.send_content(piece)
+                .map_err(Trouble::Smtp)
+                .and_then(|()| {
+                    send(stream, tls.as_deref_mut(), secured, &smtp.take_output())
+                        .map_err(|e| Trouble::Network(format!("connection: {e}")))
+                })
+        };
+        sent.map_err(|why| {
+            trouble = Some(why);
+            io::ErrorKind::Other.into()
+        })
+    });
+    if let Some(why) = trouble {
+        return Err(why);
+    }
+    read.map_err(|e| Trouble::Local(format!("queue: {e}")))?;
+    smtp.finish_content().map_err(Trouble::Smtp)
 }
 
 /// Write protocol octets. While a handshake runs they wait in the client.
@@ -716,6 +772,8 @@ fn send(
 /// What ended an attempt early.
 enum Trouble {
     Stopped,
+    /// The queued message could not be read.
+    Local(String),
     Network(String),
     /// The handshake failed, the certificate included.
     Tls(String),

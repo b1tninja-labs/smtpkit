@@ -11,6 +11,7 @@ pub mod queue;
 pub mod relay;
 mod report;
 mod signing;
+mod spool;
 pub mod store;
 pub mod tls;
 pub mod trace;

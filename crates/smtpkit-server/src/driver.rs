@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use smtpkit::{Config, ConfigError, Event, Mailbox, Message, Recipient, Reply, Secret, Server};
+use smtpkit::{Config, ConfigError, Event, Incoming, Mailbox, Recipient, Reply, Secret, Server};
 
 use crate::Account;
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
@@ -18,6 +18,7 @@ use crate::queue::{Envelope, Queued, Staged};
 use crate::relay::{Relay, Site};
 use crate::report::{Action, Failed, Report};
 use crate::signing::Signers;
+use crate::spool::{Joined, Spool};
 use crate::store::{Delivery, StoreError};
 use crate::tls::{Identity, Received, Session, TlsError};
 use crate::trace::{
@@ -386,6 +387,31 @@ struct Connection<'a> {
     accounts: Vec<Account>,
     /// Its recipients elsewhere, which are sent on.
     remote: Vec<String>,
+    /// The message being received.
+    message: Option<Receiving>,
+}
+
+/// A message as it arrives.
+struct Receiving {
+    incoming: Incoming,
+    spool: Spool,
+    /// Writing it down failed: it is read to its end, and refused then.
+    failed: bool,
+}
+
+/// A message as it is stored and sent on: its header section, which may have been edited, and what follows.
+struct Content<'a> {
+    head: &'a [u8],
+    spool: &'a Spool,
+}
+
+impl Shared {
+    /// The protocol of one connection. Messages are asked for in pieces, so that none is held whole.
+    fn server(&self, role: Role) -> Option<Server> {
+        let mut server = Server::new(self.config(role)).ok()?;
+        server.stream_messages();
+        Some(server)
+    }
 }
 
 /// One connection, from greeting to close.
@@ -396,18 +422,10 @@ fn serve(
     peer: IpAddr,
     role: Role,
 ) -> io::Result<()> {
-    let Ok(mut server) = Server::new(shared.config(role)) else {
+    let Some(mut server) = shared.server(role) else {
         return Ok(());
     };
-    let mut connection = Connection {
-        shared,
-        permit,
-        peer,
-        role,
-        user: None,
-        accounts: Vec::new(),
-        remote: Vec::new(),
-    };
+    let mut connection = Connection::new(shared, permit, peer, role);
     let mut buffer = vec![0u8; 16 * 1024];
     // When the current wait began: the last reply for a command, the last octets for data.
     let mut waiting_since = Instant::now();
@@ -597,7 +615,20 @@ fn send(stream: &mut TcpStream, tls: Option<&mut Session>, data: &[u8]) -> io::R
     }
 }
 
-impl Connection<'_> {
+impl<'a> Connection<'a> {
+    fn new(shared: &'a Shared, permit: &'a Permit, peer: IpAddr, role: Role) -> Self {
+        Self {
+            shared,
+            permit,
+            peer,
+            role,
+            user: None,
+            accounts: Vec::new(),
+            remote: Vec::new(),
+            message: None,
+        }
+    }
+
     /// Answer everything the server asks. `true` when it asks for the TLS handshake to start.
     fn answer_events(&mut self, server: &mut Server, cipher: Option<&str>) -> bool {
         let mut start_tls = false;
@@ -625,21 +656,31 @@ impl Connection<'_> {
                 }
             }
             Event::Recipient(to) => self.recipient(server, &to),
-            Event::Message(message) if self.role.lmtp => {
-                self.hand_over(server, &message, cipher);
-                self.accounts.clear();
+            Event::MessageStart(incoming) => {
+                self.message = Some(Receiving {
+                    incoming,
+                    spool: Spool::new(self.shared.settings.store.join(".spool")),
+                    failed: false,
+                });
             }
-            Event::Message(message) => {
-                let verdict = self.take_message(server, &message, cipher);
-                self.accounts.clear();
-                self.remote.clear();
-                match verdict {
-                    Ok(()) => {
-                        let _ = server.accept();
+            Event::MessageData(data) => {
+                if let Some(message) = &mut self.message {
+                    if !message.failed {
+                        if let Err(e) = message.spool.write(&data) {
+                            eprintln!("could not hold a message from {}: {e}", self.peer);
+                            message.failed = true;
+                        }
                     }
-                    Err((code, text)) => reject(server, code, text),
                 }
             }
+            Event::MessageEnd { .. } => {
+                if let Some(message) = self.message.take() {
+                    self.received(server, &message, cipher);
+                }
+                self.accounts.clear();
+                self.remote.clear();
+            }
+            Event::MessageAbort => self.message = None,
             // The core offers `PLAIN` alone, and only on a submission listener inside TLS.
             Event::Auth { initial, .. } => match initial {
                 Some(response) => self.authenticate(server, &response),
@@ -648,12 +689,36 @@ impl Connection<'_> {
                 }
             },
             Event::AuthResponse(response) => self.authenticate(server, &response),
-            // `StartTls` is handled by the caller, and messages are not asked for in pieces.
-            Event::StartTls
-            | Event::MessageStart(_)
-            | Event::MessageData(_)
-            | Event::MessageEnd { .. }
-            | Event::MessageAbort => server.shutdown(),
+            // `StartTls` is handled by the caller, and messages are only asked for in pieces.
+            Event::StartTls | Event::Message(_) => server.shutdown(),
+        }
+    }
+
+    /// Decide on a message that has arrived whole.
+    fn received(&self, server: &mut Server, message: &Receiving, cipher: Option<&str>) {
+        let Receiving {
+            incoming,
+            spool,
+            failed,
+        } = message;
+        let refusal = if *failed {
+            Some((451, "4.3.0 Message not stored, try later"))
+        } else if !spool.header_fits() {
+            Some((554, "5.6.0 Header section too large"))
+        } else {
+            None
+        };
+        if let Some((code, text)) = refusal {
+            reject(server, code, text);
+        } else if self.role.lmtp {
+            self.hand_over(server, incoming, spool, cipher);
+        } else {
+            match self.take_message(server, incoming, spool, cipher) {
+                Ok(()) => {
+                    let _ = server.accept();
+                }
+                Err((code, text)) => reject(server, code, text),
+            }
         }
     }
 
@@ -750,25 +815,23 @@ impl Connection<'_> {
     fn take_message(
         &self,
         server: &Server,
-        message: &Message,
+        message: &Incoming,
+        spool: &Spool,
         cipher: Option<&str>,
     ) -> Result<(), (u16, &'static str)> {
         let (shared, peer, accounts) = (self.shared, self.peer, &self.accounts);
-        if too_many_hops(&message.content) {
+        // The header section is all in the head.
+        if too_many_hops(spool.head()) {
             return Err((554, "5.4.6 Too many hops, or an unreadable header section"));
         }
-        if self
-            .permit
-            .message(message.content.len() as u64, Instant::now())
-            .is_err()
-        {
+        if self.permit.message(spool.len(), Instant::now()).is_err() {
             return Err((451, "4.7.0 Too much mail from you, try later"));
         }
         if accounts.is_empty() && self.remote.is_empty() {
             return Err((451, "4.3.0 Local error"));
         }
         if self.role.submission {
-            if let Some(why) = unqualified_address(&message.content) {
+            if let Some(why) = unqualified_address(spool.head()) {
                 return Err((554, why));
             }
         }
@@ -798,10 +861,16 @@ impl Connection<'_> {
         let mut added = self
             .role
             .submission
-            .then(|| missing_message_id(&message.content, &id, shared.settings.hostname.as_str()))
+            .then(|| missing_message_id(spool.head(), &id, shared.settings.hostname.as_str()))
             .flatten()
             .unwrap_or_default();
-        let assessment = self.assess_sender(message, &helo, return_path.as_deref(), now);
+        let failed = |e: &dyn std::fmt::Display| {
+            eprintln!("could not store {id} from {peer}: {e}");
+            (451, "4.3.0 Message not stored, try later")
+        };
+        let assessment = self
+            .assess_sender(message, spool, &helo, return_path.as_deref(), now)
+            .map_err(|e| failed(&e))?;
         if let Some(why) = assessment.as_ref().and_then(|a| a.refuse) {
             eprintln!("refused {id} from {peer}: {why}");
             return Err((550, why));
@@ -809,9 +878,10 @@ impl Connection<'_> {
         let dmarc = assessment.as_ref().map_or("unchecked", |a| a.dmarc);
         let results = assessment.map_or_else(Vec::new, |a| a.field);
         // Nobody else may have written results in this host's name (RFC 8601 section 5).
-        let content = strip_claimed(&message.content, &self.own_names());
+        let head = strip_claimed(spool.head(), &self.own_names());
+        let content = Content { head: &head, spool };
         // Signed last, over the message as it will be stored and sent (RFC 6376 section 5.3).
-        let signed = self.sign(&added, &content, now);
+        let signed = self.sign(&added, &content, now).map_err(|e| failed(&e))?;
         let dkim = match &signed {
             None => "",
             Some(Ok(_)) => ", signed",
@@ -828,44 +898,65 @@ impl Connection<'_> {
         let mut trace = trace_fields(&info);
         let at = trace.len() - received.len();
         trace.splice(at..at, results);
-        let failed = |e: &dyn std::fmt::Display| {
-            eprintln!("could not store {id} from {peer}: {e}");
-            (451, "4.3.0 Message not stored, try later")
-        };
-        // The queued copy is written first and committed last, so that a failure leaves nothing to be sent.
-        let queued = self
-            .stage(message, &id, &info, added.as_bytes(), &content)
+        self.keep(message, &info, &trace, added.as_bytes(), &content)
             .map_err(|e| failed(&e))?;
-        if !accounts.is_empty() {
-            shared
-                .delivery
-                .deliver(accounts, &[&trace, added.as_bytes(), &content], now)
-                .map_err(|e| failed(&e))?;
-        }
-        if let Some((staged, envelope)) = queued {
-            staged.commit(&envelope).map_err(|e| failed(&e))?;
-            if let Some(relay) = &shared.relay {
-                relay.wake();
-            }
-        }
-        // The message is taken: a report that cannot be made does not undo that.
-        if let Err(e) = self.report_delivered(message, &[&trace, added.as_bytes(), &content], &id) {
-            eprintln!("cannot report the delivery of {id}: {e}");
-        }
         eprintln!(
             "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on, dmarc {dmarc}{dkim}",
-            message.content.len(),
+            spool.len(),
             accounts.len(),
             self.remote.len()
         );
         Ok(())
     }
 
+    /// Deliver and queue an accepted message.
+    fn keep(
+        &self,
+        message: &Incoming,
+        info: &TraceInfo,
+        trace: &[u8],
+        added: &[u8],
+        content: &Content<'_>,
+    ) -> io::Result<()> {
+        let (shared, id) = (self.shared, info.id);
+        // The queued copy is written first and committed last, so that a failure leaves nothing to be sent.
+        let queued = self.stage(message, id, info, added, content)?;
+        if !self.accounts.is_empty() {
+            let stored = Joined {
+                before: &[trace, added, content.head],
+                file: content.spool.rest(),
+                after: &[],
+            };
+            shared
+                .delivery
+                .deliver_from(&self.accounts, &stored, info.now)
+                .map_err(io::Error::other)?;
+        }
+        if let Some((staged, envelope)) = queued {
+            staged.commit(&envelope)?;
+            if let Some(relay) = &shared.relay {
+                relay.wake();
+            }
+        }
+        // The message is taken: a report that cannot be made does not undo that. Such a report returns the header
+        // section alone.
+        if let Err(e) = self.report_delivered(message, &[trace, added, content.head], id) {
+            eprintln!("cannot report the delivery of {id}: {e}");
+        }
+        Ok(())
+    }
+
     /// Store a message handed over with LMTP and answer for each recipient as it fares (RFC 2033 section 4.2).
     /// The peer is this host's own mail server: the message is taken as it comes, nothing about its sender is
     /// checked, and results it wrote are left where they are.
-    fn hand_over(&self, server: &mut Server, message: &Message, cipher: Option<&str>) {
-        if too_many_hops(&message.content) {
+    fn hand_over(
+        &self,
+        server: &mut Server,
+        message: &Incoming,
+        spool: &Spool,
+        cipher: Option<&str>,
+    ) {
+        if too_many_hops(spool.head()) {
             reject(
                 server,
                 554,
@@ -904,11 +995,15 @@ impl Connection<'_> {
                 if let Some((_, stored)) = done.iter().find(|(a, _)| *a == account) {
                     return *stored;
                 }
-                let result = shared.delivery.deliver(
-                    std::slice::from_ref(&account),
-                    &[&trace, &message.content],
-                    now,
-                );
+                let copy = Joined {
+                    before: &[&trace, spool.head()],
+                    file: spool.rest(),
+                    after: &[],
+                };
+                let result =
+                    shared
+                        .delivery
+                        .deliver_from(std::slice::from_ref(&account), &copy, now);
                 if let Err(e) = &result {
                     eprintln!("could not store {id} for {account}: {e}");
                 }
@@ -927,7 +1022,7 @@ impl Connection<'_> {
         }
         eprintln!(
             "handed over {id}: {} octets, {} of {} mailbox(es) stored",
-            message.content.len(),
+            spool.len(),
             done.iter().filter(|(_, stored)| *stored).count(),
             done.len()
         );
@@ -937,7 +1032,7 @@ impl Connection<'_> {
     /// section 5.2.3). Only a submitter is offered `DSN`, so no report goes anywhere else.
     fn report_delivered(
         &self,
-        message: &Message,
+        message: &Incoming,
         stored: &[&[u8]],
         id: &str,
     ) -> Result<(), StoreError> {
@@ -985,14 +1080,20 @@ impl Connection<'_> {
     fn sign(
         &self,
         added: &str,
-        content: &[u8],
+        content: &Content<'_>,
         now: SystemTime,
-    ) -> Option<Result<String, &'static str>> {
+    ) -> io::Result<Option<Result<String, &'static str>>> {
         if !self.role.submission {
-            return None;
+            return Ok(None);
         }
-        let user = self.user.as_ref()?;
-        let message = [added.as_bytes(), content].concat();
+        let Some(user) = &self.user else {
+            return Ok(None);
+        };
+        let message = Joined {
+            before: &[added.as_bytes(), content.head],
+            file: content.spool.rest(),
+            after: &[],
+        };
         self.shared.signers.sign(&message, now, |local, domain| {
             self.shared
                 .settings
@@ -1015,18 +1116,23 @@ impl Connection<'_> {
     /// been authenticated already.
     fn assess_sender(
         &self,
-        message: &Message,
+        message: &Incoming,
+        spool: &Spool,
         helo: &str,
         mail_from: Option<&str>,
         now: SystemTime,
-    ) -> Option<Assessment> {
-        let checks = self.shared.settings.checks.as_ref()?;
+    ) -> io::Result<Option<Assessment>> {
+        let Some(checks) = &self.shared.settings.checks else {
+            return Ok(None);
+        };
         if self.role.submission {
-            return None;
+            return Ok(None);
         }
         let domain = message.mail.from.as_ref().map(|m| m.domain().as_str());
-        let resolver = self.shared.resolver.clone()?;
-        Some(assess(
+        let Some(resolver) = self.shared.resolver.clone() else {
+            return Ok(None);
+        };
+        assess(
             resolver,
             checks,
             &Subject {
@@ -1035,20 +1141,22 @@ impl Connection<'_> {
                 helo,
                 mail_from,
                 mail_from_domain: domain,
-                content: &message.content,
+                content: spool.head(),
+                rest: spool.rest(),
                 now,
             },
-        ))
+        )
+        .map(Some)
     }
 
     /// Write the copy of a message that is to be sent on, if it has recipients elsewhere.
     fn stage(
         &self,
-        message: &Message,
+        message: &Incoming,
         id: &str,
         info: &TraceInfo,
         added: &[u8],
-        content: &[u8],
+        content: &Content<'_>,
     ) -> io::Result<Option<(Staged, Envelope)>> {
         if self.remote.is_empty() {
             return Ok(None);
@@ -1056,9 +1164,12 @@ impl Connection<'_> {
         let (Some(relay), Some(user)) = (&self.shared.relay, &self.user) else {
             return Err(io::Error::other("nowhere to send it"));
         };
-        let staged = relay
-            .queue()
-            .stage(id, &[&received_field(info), added, content])?;
+        let copy = Joined {
+            before: &[&received_field(info), added, content.head],
+            file: content.spool.rest(),
+            after: &[],
+        };
+        let staged = relay.queue().stage_from(id, &copy)?;
         // What each was asked of; of an address named twice, the first request counts.
         let recipients = self
             .remote

@@ -1,27 +1,28 @@
 //! DKIM signatures on what this host's own users submit.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cryptokit::rsa::RsaPrivateKey;
-use smtpkit_dkim::{SignOptions, sign};
+use smtpkit_dkim::{SignOptions, Signer, sign};
 use smtpkit_dmarc::author_mailboxes;
 
 use crate::policy::DkimSettings;
+use crate::spool::{self, Joined};
 
 /// The most read of a key file.
 const MAX_KEY_FILE: u64 = 64 * 1024;
 
 /// One domain's key.
-struct Signer {
+struct Keyed {
     domain: String,
     selector: String,
     key: RsaPrivateKey,
 }
 
 /// The keys of the domains this host signs for.
-pub(crate) struct Signers(Vec<Signer>);
+pub(crate) struct Signers(Vec<Keyed>);
 
 impl Signers {
     /// Read the keys and make one signature with each, so that a bad key or selector stops the start and not a
@@ -29,7 +30,7 @@ impl Signers {
     pub(crate) fn load(settings: &[DkimSettings]) -> Result<Self, String> {
         let mut signers = Vec::new();
         for one in settings {
-            let signer = Signer {
+            let signer = Keyed {
                 domain: one.domain.clone(),
                 selector: one.selector.clone(),
                 key: read_key(&one.key)?,
@@ -45,35 +46,52 @@ impl Signers {
     /// The `DKIM-Signature` field for a submitted `message`, or why it gets none. `own` says whether the submitter
     /// may send as an address: a signature vouches for `From`, so it is made only when `From` is theirs.
     ///
-    /// `None` when its `From` domain has no key here.
+    /// `None` when its `From` domain has no key here. It fails only when the message cannot be read.
     pub(crate) fn sign(
         &self,
-        message: &[u8],
+        message: &Joined<'_>,
         now: SystemTime,
         own: impl Fn(&str, &str) -> bool,
-    ) -> Option<Result<String, &'static str>> {
+    ) -> io::Result<Option<Result<String, &'static str>>> {
         if self.0.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let Ok(from) = author_mailboxes(message) else {
-            return Some(Err("no single readable From field"));
+        // The header section is all in what is held.
+        let held = message.before.concat();
+        let Ok(from) = author_mailboxes(&held) else {
+            return Ok(Some(Err("no single readable From field")));
         };
-        let signer = self
+        let Some(signer) = self
             .0
             .iter()
-            .find(|s| from.iter().any(|m| m.domain == s.domain))?;
+            .find(|s| from.iter().any(|m| m.domain == s.domain))
+        else {
+            return Ok(None);
+        };
         let [author] = from.as_slice() else {
-            return Some(Err("more than one From address"));
+            return Ok(Some(Err("more than one From address")));
         };
         if !own(&author.local, &author.domain) {
-            return Some(Err("From is not the submitter's address"));
+            return Ok(Some(Err("From is not the submitter's address")));
         }
         let seconds = now.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
-        Some(sign(message, &signer.key, &signer.options(seconds)).map_err(|_| "signing failed"))
+        let failed = |_| "signing failed";
+        let mut signing = match Signer::new(&signer.key, signer.options(seconds)) {
+            Ok(signing) => signing,
+            Err(e) => return Ok(Some(Err(failed(e)))),
+        };
+        signing.update(&held);
+        if let Some(file) = message.file {
+            spool::pieces(file, |piece| {
+                signing.update(piece);
+                Ok(())
+            })?;
+        }
+        Ok(Some(signing.finish().map_err(failed)))
     }
 }
 
-impl Signer {
+impl Keyed {
     fn options(&self, timestamp: Option<u64>) -> SignOptions<'_> {
         SignOptions {
             timestamp,

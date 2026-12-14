@@ -9,17 +9,20 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io;
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use smtpkit_dkim::arc::{ChainStatus, ValidateOptions};
-use smtpkit_dkim::{PermFail, SignatureResult, Verdict, VerifyOptions};
+use smtpkit_dkim::arc::{ChainStatus, ValidateOptions, Validator};
+use smtpkit_dkim::{PermFail, SignatureResult, Verdict, Verifier, VerifyOptions};
 use smtpkit_dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
 use smtpkit_lookup::{Lookup, LookupError, ascii_form};
 use smtpkit_resolver::{Config, ConfigError, StubResolver};
 use smtpkit_spf::{Client, SpfResult};
 
 use crate::policy::CheckSettings;
+use crate::spool;
 
 /// The name of the field, without its colon.
 const FIELD: &[u8] = b"Authentication-Results";
@@ -40,8 +43,10 @@ pub(crate) struct Subject<'a> {
     pub mail_from: Option<&'a str>,
     /// The domain of the reverse path, when there is one.
     pub mail_from_domain: Option<&'a str>,
-    /// The message as it arrived.
+    /// The message as it arrived, or its beginning with the whole header section.
     pub content: &'a [u8],
+    /// The file that holds what follows `content`, of a long message.
+    pub rest: Option<&'a File>,
     /// When it arrived.
     pub now: SystemTime,
 }
@@ -61,12 +66,13 @@ pub(crate) fn resolver(settings: &CheckSettings) -> Result<StubResolver, ConfigE
     StubResolver::new(Config::new(settings.resolvers.clone()))
 }
 
-/// Run the checks, asking the configured resolvers through `resolver`.
+/// Run the checks, asking the configured resolvers through `resolver`. It fails only when the message cannot be
+/// read.
 pub(crate) fn assess(
     resolver: StubResolver,
     settings: &CheckSettings,
     subject: &Subject<'_>,
-) -> Assessment {
+) -> io::Result<Assessment> {
     let mut lookup = Bounded {
         inner: resolver,
         until: Instant::now() + settings.budget,
@@ -112,7 +118,11 @@ impl<L: Lookup> Lookup for Bounded<L> {
     }
 }
 
-fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -> Assessment {
+fn assess_with<L: Lookup>(
+    lookup: &mut L,
+    reject: bool,
+    subject: &Subject<'_>,
+) -> io::Result<Assessment> {
     let mut results = Vec::new();
 
     let mut client = Client::new(subject.peer.to_canonical(), subject.helo);
@@ -144,7 +154,7 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
         (None, _) => (helo, Some(subject.helo)),
     };
 
-    let (dkim_pass, dkim_temperror) = dkim(lookup, client.timestamp, subject.content, &mut results);
+    let (dkim_pass, dkim_temperror) = dkim(lookup, client.timestamp, subject, &mut results)?;
     let dkim_pass: Vec<&str> = dkim_pass.iter().map(String::as_str).collect();
     let dkim_temperror: Vec<&str> = dkim_temperror.iter().map(String::as_str).collect();
 
@@ -175,7 +185,7 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
     ));
     // Last, so that a long chain or a slow reverse zone cannot use up the time the other checks have. Neither feeds
     // the decision below.
-    results.extend(arc(lookup, client.timestamp, subject));
+    results.extend(arc(lookup, client.timestamp, subject)?);
     results.push(format!(
         "iprev={}\r\n\t policy.iprev={}",
         iprev(lookup, subject.peer),
@@ -199,11 +209,11 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
         None
     };
 
-    Assessment {
+    Ok(Assessment {
         field: field(subject.hostname, &results),
         refuse,
         dmarc: evaluation.result.as_str(),
-    }
+    })
 }
 
 fn dmarc_spf(result: SpfResult) -> smtpkit_dmarc::SpfResult {
@@ -219,16 +229,29 @@ fn dmarc_spf(result: SpfResult) -> smtpkit_dmarc::SpfResult {
     }
 }
 
+/// Give the whole message to `take`, a piece at a time.
+fn read(subject: &Subject<'_>, mut take: impl FnMut(&[u8])) -> io::Result<()> {
+    take(subject.content);
+    subject.rest.map_or(Ok(()), |rest| {
+        spool::pieces(rest, |piece| {
+            take(piece);
+            Ok(())
+        })
+    })
+}
+
 /// Verify the signatures, add a result for each, and give the domains that passed and that could not be checked.
 fn dkim<L: Lookup>(
     lookup: &mut L,
     now: u64,
-    content: &[u8],
+    subject: &Subject<'_>,
     results: &mut Vec<String>,
-) -> (Vec<String>, Vec<String>) {
-    let Ok(report) = smtpkit_dkim::verify(content, now, &VerifyOptions::default(), lookup) else {
+) -> io::Result<(Vec<String>, Vec<String>)> {
+    let mut verifier = Verifier::new(VerifyOptions::default());
+    read(subject, |piece| verifier.update(piece))?;
+    let Ok(report) = verifier.finish(now, lookup) else {
         results.push(resinfo("dkim", "permerror", " (unreadable message)", &[]));
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     if report.signatures.is_empty() {
         results.push(resinfo("dkim", "none", "", &[]));
@@ -252,14 +275,17 @@ fn dkim<L: Lookup>(
         .filter(|s| s.verdict == Verdict::TempFail)
         .filter_map(|s| s.domain.clone())
         .collect();
-    (passed, unchecked)
+    Ok((passed, unchecked))
 }
 
 /// The `arc` result (RFC 8617 section 6); none when the message cannot be split into fields, so that it is not
 /// known whether it has a chain.
-fn arc<L: Lookup>(lookup: &mut L, now: u64, subject: &Subject<'_>) -> Option<String> {
-    let options = ValidateOptions::default();
-    let found = smtpkit_dkim::arc::validate(subject.content, now, &options, lookup).ok()?;
+fn arc<L: Lookup>(lookup: &mut L, now: u64, subject: &Subject<'_>) -> io::Result<Option<String>> {
+    let mut validator = Validator::new(ValidateOptions::default());
+    read(subject, |piece| validator.update(piece))?;
+    let Ok(found) = validator.finish(now, lookup) else {
+        return Ok(None);
+    };
     let comment = match found.failure {
         Some(why) => format!(" ({why})"),
         None if found.testing => " (test key)".to_owned(),
@@ -273,7 +299,7 @@ fn arc<L: Lookup>(lookup: &mut L, now: u64, subject: &Subject<'_>) -> Option<Str
     if let Some(oldest) = found.oldest_pass {
         let _ = write!(out, "\r\n\t header.oldest-pass={oldest}");
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// An address as a property value. An IPv6 address holds colons, which a value may only do inside quotes (RFC 2045
@@ -548,19 +574,27 @@ mod tests {
             mail_from: None,
             mail_from_domain: None,
             content,
+            rest: None,
             now: UNIX_EPOCH,
         };
         let mut dns = smtpkit_lookup::MemoryLookup::default();
         assert_eq!(
-            arc(&mut dns, 0, &subject(b"From: a@b.test\r\n\r\n")).as_deref(),
+            arc(&mut dns, 0, &subject(b"From: a@b.test\r\n\r\n"))
+                .unwrap()
+                .as_deref(),
             Some("arc=none")
         );
         assert_eq!(
-            arc(&mut dns, 0, &subject(b"ARC-Seal: i=1; a=x\r\n\r\n")).as_deref(),
+            arc(&mut dns, 0, &subject(b"ARC-Seal: i=1; a=x\r\n\r\n"))
+                .unwrap()
+                .as_deref(),
             Some("arc=fail (incomplete or repeated ARC set)\r\n\t smtp.remote-ip=\"2001:db8::1\"")
         );
         // What cannot be split into fields may or may not have a chain.
-        assert_eq!(arc(&mut dns, 0, &subject(b"not a field\r\n")), None);
+        assert_eq!(
+            arc(&mut dns, 0, &subject(b"not a field\r\n")).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -627,9 +661,10 @@ mod tests {
             mail_from: None,
             mail_from_domain: None,
             content: b"From: a@b.test\r\n\r\n",
+            rest: None,
             now: UNIX_EPOCH,
         };
-        let field = assess_with(&mut dns, true, &subject).field;
+        let field = assess_with(&mut dns, true, &subject).unwrap().field;
         let field = String::from_utf8(field).unwrap();
         assert!(
             field.ends_with(";\r\n\tiprev=pass\r\n\t policy.iprev=\"2001:db8::7\"\r\n"),
@@ -684,9 +719,10 @@ mod tests {
             mail_from: Some("j\u{fc}rgen@B\u{fc}cher.example"),
             mail_from_domain: Some("B\u{fc}cher.example"),
             content: signed.as_bytes(),
+            rest: None,
             now: UNIX_EPOCH,
         };
-        let assessment = assess_with(&mut dns, true, &subject);
+        let assessment = assess_with(&mut dns, true, &subject).unwrap();
         let field = String::from_utf8(assessment.field).unwrap();
         for expected in [
             format!("spf=pass\r\n\t smtp.mailfrom={ASCII}"),

@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use smtpkit::{EnvelopeId, MailDsn, Notify, OriginalRecipient, RcptDsn, Return};
 
 use crate::durable::{self, sync_dir};
+use crate::spool::Joined;
+use crate::store::Source;
 
 /// Most messages waiting at once. One more is refused with a temporary failure.
 pub const MAX_QUEUED: usize = 10_000;
@@ -246,6 +248,20 @@ impl Queue {
     /// The file system's, [`io::ErrorKind::QuotaExceeded`] when [`MAX_QUEUED`] wait, and
     /// [`io::ErrorKind::InvalidInput`] for another `id`.
     pub fn stage(&self, id: &str, parts: &[&[u8]]) -> io::Result<Staged> {
+        let message = Joined {
+            before: parts,
+            file: None,
+            after: &[],
+        };
+        self.stage_from(id, &message)
+    }
+
+    /// [`stage`](Self::stage) for a message that is not held in memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`stage`](Self::stage), and those of reading `message`.
+    pub fn stage_from(&self, id: &str, message: &dyn Source) -> io::Result<Staged> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -259,9 +275,7 @@ impl Queue {
             id: id.to_owned(),
             committed: false,
         };
-        for part in parts {
-            file.write_all(part)?;
-        }
+        message.write_to(&mut file)?;
         file.sync_all()?;
         Ok(staged)
     }
@@ -320,6 +334,15 @@ impl Queue {
     /// The file system's.
     pub fn message(&self, id: &str) -> io::Result<Vec<u8>> {
         fs::read(self.path(id, "msg"))
+    }
+
+    /// The message of an entry, to be read a piece at a time.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn open_message(&self, id: &str) -> io::Result<fs::File> {
+        fs::File::open(self.path(id, "msg"))
     }
 
     /// Forget an entry: the envelope first, so that it stops existing before its message goes.

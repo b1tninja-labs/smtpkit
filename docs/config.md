@@ -292,6 +292,13 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `min-data-rate` | octets per second; 0 sets no minimum | once | 100 |
 | `data-grace` | seconds before the minimum rate applies, 0 to 2592000 | once | 60 |
 
+**Memory and disk.** A message is not held in memory: past its first mebibyte it is written to disk as it arrives, and
+stored, signed, sent on and returned in a report from there, so `max-message-size` bounds disk space, not memory. Each
+connection that is receiving uses one to a few mebibytes. Plan for `max-connections` times `max-message-size` in
+`<store>/.spool` at worst, then the delivered and queued copies. The header section, up to the empty line, may be at
+most 1048576 octets; a longer one, or a longer message with no empty line at all, is refused (`554 5.6.0`). Checking
+and signing read a long message again from disk after its last octet and before the reply.
+
 RFC 5321 section 4.5.3.2.7 says a server should wait at least five minutes for the next command. A smaller
 `command-timeout` is accepted and goes against that.
 
