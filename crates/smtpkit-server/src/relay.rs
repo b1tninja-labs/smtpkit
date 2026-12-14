@@ -5,7 +5,8 @@
 //! setting to turn either off. One message and one connection at a time.
 //!
 //! **Directly** (`direct.rs`) each recipient domain's mail exchangers are looked up and tried. The recipients of an
-//! entry are worked through one domain at a time, several entries at once, never two connections to one domain.
+//! entry are worked through one domain at a time, several entries at once, never two connections to one domain. How
+//! the sessions are shared out, so that destinations that say nothing cannot take them all, is in `schedule.rs`.
 //!
 //! When a destination cannot be reached or does not let the server in, no other message connects to it until
 //! `relay-retry` has passed (RFC 5321 section 4.5.4.1: a sender MUST delay retrying a destination that failed).
@@ -24,7 +25,6 @@
 //! domain takes no mail. Everything else, a refused login included, is tried again until the message expires, so
 //! that a mistake in the settings loses no mail.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -46,21 +46,20 @@ use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
 
 use crate::Account;
+use crate::aggregate;
 use crate::dane::Dane;
 use crate::direct::Direct;
 use crate::policy::{RelaySettings, Route, Smarthost};
 use crate::queue::{Envelope, Queue, Queued};
 use crate::report::{Action, Failed, MAX_HEADERS, Report};
 use crate::revocation::{Checker, Finding};
+use crate::schedule::{self, Limits, Schedule};
 use crate::spool::{self, Joined};
 use crate::store::Delivery;
 use crate::tlsreport::{Https, QUEUE_PREFIX, TlsReporting};
 use crate::verify::{Anchors, Judged, Verifier};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest wait for the server to say something. RFC 5321 section 4.5.3.2 allows up to ten minutes after
-/// the data.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(180);
 const TICK: Duration = Duration::from_millis(100);
 /// How often the queue is looked through when nothing new has arrived.
@@ -71,8 +70,6 @@ const MAX_RETRY: Duration = Duration::from_secs(3 * 3600);
 const MAX_CREDENTIALS: u64 = 4096;
 /// The status of RFC 8689 section 4.2.1 for a TLS session that could not be had.
 pub(crate) const NO_TLS: &str = "5.7.10";
-/// How many queue entries are worked on at once when mail goes directly to many destinations.
-const DIRECT_WORKERS: usize = 4;
 /// How much of a greeting is looked at for the server's name.
 const MAX_GREETING: usize = 512;
 
@@ -200,42 +197,34 @@ impl Attempt {
     }
 }
 
-/// What the workers share.
-#[derive(Default)]
-struct State {
-    /// The entries being worked on.
-    busy: HashSet<String>,
-    /// The destinations being worked on.
-    destinations: HashSet<String>,
-    /// Until when a destination is left alone, and why.
-    down: HashMap<String, (Instant, Option<String>)>,
-    /// Entries whose state could not be written: left alone for a while, so that nothing is sent over and over.
-    stuck: HashMap<String, Instant>,
-}
-
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    // Sets of names: whole after a panic elsewhere.
+fn lock(state: &Mutex<Schedule>) -> MutexGuard<'_, Schedule> {
+    // Maps of names: whole after a panic elsewhere.
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// An entry and its destinations taken by one worker, and given back however it ends.
+/// An entry taken by one worker, and given back however it ends.
 struct Claim<'a> {
     relay: &'a Relay,
-    state: &'a Mutex<State>,
+    state: &'a Mutex<Schedule>,
     id: String,
-    destinations: Vec<String>,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        let mut state = lock(self.state);
-        state.busy.remove(&self.id);
-        for destination in &self.destinations {
-            state.destinations.remove(destination);
-        }
-        drop(state);
+        lock(self.state).finish(&self.id);
         self.relay.wake();
     }
+}
+
+/// How long the reply awaited at `stage` may take: the minimum per-command timeouts of RFC 5321 section 4.5.3.2,
+/// which a sender SHOULD allow. It names none for `EHLO`, `STARTTLS` or `AUTH`, which are given what `MAIL` is.
+fn reply_timeout(stage: Option<Stage>) -> Duration {
+    let minutes = match stage {
+        Some(Stage::Data) => 2,
+        Some(Stage::Content) => 10,
+        _ => 5,
+    };
+    Duration::from_secs(minutes * 60)
 }
 
 /// How sure of the other end a connection has to be.
@@ -313,13 +302,16 @@ impl Relay {
         self.fresh.store(true, Ordering::SeqCst);
     }
 
+    fn limits(&self) -> Limits {
+        match self.way {
+            Way::Smarthost(..) => schedule::SMARTHOST,
+            Way::Direct(_) => schedule::DIRECT,
+        }
+    }
+
     /// Send what is due, until told to stop.
     pub(crate) fn run(&self, site: &Site) {
-        let state = Mutex::new(State::default());
-        let workers = match self.way {
-            Way::Smarthost(..) => 1,
-            Way::Direct(_) => DIRECT_WORKERS,
-        };
+        let state = Mutex::new(Schedule::default());
         thread::scope(|scope| {
             while !site.stop.load(Ordering::SeqCst) {
                 self.fresh.store(false, Ordering::SeqCst);
@@ -328,7 +320,7 @@ impl Relay {
                     Vec::new()
                 });
                 for id in ids {
-                    if site.stop.load(Ordering::SeqCst) || lock(&state).busy.len() >= workers {
+                    if site.stop.load(Ordering::SeqCst) || lock(&state).is_full(self.limits()) {
                         break;
                     }
                     let Some(claim) = self.claim(&state, id) else {
@@ -360,16 +352,10 @@ impl Relay {
         });
     }
 
-    /// Take an entry that is due and whose destinations nobody else is sending to.
-    fn claim<'a>(&'a self, state: &'a Mutex<State>, id: String) -> Option<Claim<'a>> {
-        {
-            let mut held = lock(state);
-            let now = Instant::now();
-            held.stuck.retain(|_, until| now < *until);
-            held.down.retain(|_, (until, _)| now < *until);
-            if held.busy.contains(&id) || held.stuck.contains_key(&id) {
-                return None;
-            }
+    /// Take an entry that is due, has a destination that can be sent to now, and has room.
+    fn claim<'a>(&'a self, state: &'a Mutex<Schedule>, id: String) -> Option<Claim<'a>> {
+        if lock(state).passes_over(&id, Instant::now()) {
+            return None;
         }
         let envelope = match self.queue.envelope(&id) {
             Ok(envelope) => envelope,
@@ -386,23 +372,22 @@ impl Relay {
         if envelope.next > SystemTime::now() {
             return None;
         }
-        let destinations: Vec<String> = self
-            .groups(&envelope)
-            .into_iter()
-            .map(|(destination, _)| destination)
-            .collect();
-        let mut held = lock(state);
-        if destinations.iter().any(|d| held.destinations.contains(d)) {
-            return None;
-        }
-        held.busy.insert(id.clone());
-        held.destinations.extend(destinations.iter().cloned());
-        drop(held);
-        Some(Claim {
+        let groups = self.groups(&envelope);
+        let report = id.starts_with(QUEUE_PREFIX) || id.starts_with(aggregate::QUEUE_PREFIX);
+        let destinations = groups.iter().map(|(d, _)| d.as_str());
+        let now = Instant::now();
+        let taken = lock(state).take(
+            self.limits(),
+            &id,
+            &envelope.owner,
+            report,
+            destinations,
+            now,
+        );
+        taken.then(|| Claim {
             relay: self,
             state,
             id,
-            destinations,
         })
     }
 
@@ -424,14 +409,25 @@ impl Relay {
         groups
     }
 
-    /// One attempt at each destination of one entry.
-    fn work(&self, site: &Site, id: &str, state: &Mutex<State>) -> std::io::Result<()> {
+    /// One attempt at each destination of one entry that can be sent to now.
+    fn work(&self, site: &Site, id: &str, state: &Mutex<Schedule>) -> std::io::Result<()> {
         let mut envelope = self.queue.envelope(id)?;
         // Read a piece at a time, as often as it is needed.
         let content = self.queue.open_message(id)?;
         let mut note = None;
         let report = id.starts_with(QUEUE_PREFIX);
-        for (destination, members) in self.groups(&envelope) {
+        let mut groups = self.groups(&envelope);
+        // What is quick is not kept waiting behind what is slow.
+        let now = Instant::now();
+        groups.sort_by_cached_key(|(destination, _)| lock(state).is_slow(destination, now));
+        // Destinations passed over, and recipients an attempt left waiting.
+        let (mut passed_over, mut deferred) = (false, false);
+        for (destination, members) in groups {
+            // Somebody else is sending there, or there is no room for one more slow destination.
+            if !lock(state).hold(self.limits(), id, &destination, Instant::now()) {
+                passed_over = true;
+                continue;
+            }
             let mut part = envelope.clone();
             part.recipients.retain(|r| members.contains(&r.address));
             let left_alone = lock(state)
@@ -448,9 +444,15 @@ impl Relay {
                 }
             } else {
                 // Told to stop in the middle: nothing is known of these, so nothing changes.
+                let begun = Instant::now();
                 let Some(attempt) = self.attempt(site, &destination, &part, &content, id) else {
                     return Ok(());
                 };
+                if !report {
+                    let unserved = attempt.taken.is_none() && !attempt.deferred.is_empty();
+                    let ended = Instant::now();
+                    lock(state).note(&destination, ended - begun, unserved, ended);
+                }
                 // A report is delivered by other rules: what became of it says nothing about other mail.
                 if attempt.unreachable && !report {
                     let until = Instant::now() + self.settings.retry;
@@ -473,6 +475,8 @@ impl Relay {
                     });
                 }
             }
+            lock(state).release(id);
+            deferred |= !attempt.deferred.is_empty();
             note = attempt.note.take().or(note);
             let remaining = self.report(site, id, &part, &content, attempt.outcome());
             envelope
@@ -489,6 +493,10 @@ impl Relay {
         }
         let now = SystemTime::now();
         let age = now.duration_since(envelope.queued).unwrap_or_default();
+        // Nothing that was tried is waiting: what was passed over is due, and no attempt has been made at it.
+        if passed_over && !deferred {
+            return self.queue.update(id, &envelope);
+        }
         self.report_delay(site, id, &mut envelope, &content, age, note.as_deref());
         envelope.attempts = envelope.attempts.saturating_add(1);
         let wait = if envelope.attempts <= 2 {
@@ -930,14 +938,17 @@ impl Relay {
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                     ) =>
                 {
-                    if waiting.elapsed() > REPLY_TIMEOUT {
+                    if waiting.elapsed() > reply_timeout(smtp.awaiting()) {
                         return Err(Trouble::Network("the server stopped answering".into()));
                     }
                     continue;
                 }
                 Err(e) => return Err(network(e)),
             };
-            waiting = Instant::now();
+            // The greeting is timed from the connection, so that it cannot be drawn out an octet at a time.
+            if smtp.awaiting() != Some(Stage::Greeting) {
+                waiting = Instant::now();
+            }
             if let Some((name, line)) = &mut greeting {
                 line.extend_from_slice(&buffer[..n.min(MAX_GREETING - line.len())]);
                 if let Some(named) = greeted_as(line) {
@@ -1292,4 +1303,20 @@ fn read_login(path: &PathBuf) -> Result<Login, String> {
         name: name.into(),
         password: password.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_reply_is_given_the_time_the_standard_asks_for() {
+        let minutes = |stage| reply_timeout(Some(stage)).as_secs() / 60;
+        assert_eq!(minutes(Stage::Greeting), 5);
+        assert_eq!(minutes(Stage::Mail), 5);
+        assert_eq!(minutes(Stage::Recipient), 5);
+        assert_eq!(minutes(Stage::Data), 2);
+        assert_eq!(minutes(Stage::Content), 10);
+        assert_eq!(WRITE_TIMEOUT.as_secs(), 3 * 60);
+    }
 }

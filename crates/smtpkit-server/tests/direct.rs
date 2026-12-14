@@ -7,7 +7,7 @@ mod dns;
 mod world;
 
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -538,6 +538,61 @@ fn a_destination_that_fails_is_left_alone_and_others_are_not() {
     });
     assert_eq!(down.sessions().len(), 1);
     assert_eq!(up.taken().len(), 1);
+}
+
+/// A listener that takes connections and never greets, and the connections it holds.
+fn silent() -> (u16, Arc<Mutex<Vec<TcpStream>>>) {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&held);
+    thread::spawn(move || {
+        for stream in silent.incoming() {
+            keep.lock().unwrap().push(stream.unwrap());
+        }
+    });
+    (port, held)
+}
+
+/// A silent server is waited for five minutes (RFC 5321 section 4.5.3.2.1), so it is other sessions that have to carry
+/// other mail.
+#[test]
+fn four_silent_destinations_do_not_stop_all_other_mail() {
+    let (port, held) = silent();
+    let up = Peer::start([127, 0, 0, 2], port, Script::default());
+    let mut records = vec![at("up.lab.test", [127, 0, 0, 2])];
+    for i in 0..4 {
+        records.push(at(&format!("s{i}.lab.test"), [127, 0, 0, 1]));
+    }
+    let near = Scratch::new();
+    let sender = sender(&near, &lab(&records), port, "");
+    for i in 0..4 {
+        submit(&sender, &[&format!("x@s{i}.lab.test")]);
+    }
+    until("four connections", || held.lock().unwrap().len() == 4);
+    submit(&sender, &["erin@up.lab.test"]);
+    until("delivery", || up.taken().len() == 1);
+}
+
+#[test]
+fn a_silent_domain_of_a_message_does_not_keep_later_mail_from_its_other_domain() {
+    let (port, held) = silent();
+    let up = Peer::start([127, 0, 0, 2], port, Script::default());
+    let dns = lab(&[
+        at("silent.lab.test", [127, 0, 0, 1]),
+        at("up.lab.test", [127, 0, 0, 2]),
+    ]);
+    let near = Scratch::new();
+    let sender = sender(&near, &dns, port, "");
+    submit(&sender, &["carol@silent.lab.test", "dave@up.lab.test"]);
+    until("the connection", || !held.lock().unwrap().is_empty());
+    submit(&sender, &["erin@up.lab.test"]);
+    until("the later message", || {
+        up.sessions().iter().any(|s| {
+            s.iter()
+                .any(|l| l.contains("erin@") && l.starts_with("RCPT"))
+        })
+    });
 }
 
 #[test]

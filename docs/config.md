@@ -149,8 +149,13 @@ is tried again.
   your network, so loopback, private, link-local, shared and reserved addresses are refused. `direct-private on`
   allows them, for a mail system inside your own network: every submitter can then have this server connect to any
   address and port `relay-port`.
-- The recipients of one message in one domain go in one transaction. At most 4 messages are being sent at once, and
-  never two to one domain at the same time.
+- The recipients of one message in one domain go in one transaction. Two connections are never made to one domain at
+  the same time.
+- **32 sessions** send at once, each a thread. At most 8 work for one account, so what one submitter sends cannot stop
+  what others do, and report mail (whose destinations strangers publish) shares 8 with domains that took over a minute
+  to fail within the last 6 hours. A server is given the time RFC 5321 section 4.5.3.2 asks for, at least 5 minutes for
+  a greeting, so these shares, and not short timeouts, are what keep silent servers from holding up other mail.
+  Enough accounts, or enough new silent domains over time, can still fill the sessions they may use.
 - Of a domain's `MX` records the 16 most preferred are used. One attempt connects to at most 8 addresses, at most 4
   of one exchanger, and takes at most 30 minutes.
 - Another address is tried when one cannot be connected to or does not let this server in. What the server says of the

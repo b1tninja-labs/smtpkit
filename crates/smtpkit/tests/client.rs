@@ -38,6 +38,27 @@ fn step(c: &mut Client, reply: &str) -> String {
     sent(c)
 }
 
+/// What a caller needs to limit how long each reply may take.
+#[test]
+fn the_stage_whose_reply_is_awaited_is_told() {
+    let mut c = plain(transaction(&["a@b.test"], b"x\r\n"));
+    assert_eq!(c.awaiting(), Some(Stage::Greeting));
+    for (reply, stage) in [
+        ("220 hi", Some(Stage::Hello)),
+        ("250 hi", Some(Stage::Mail)),
+        ("250 ok", Some(Stage::Recipient)),
+        ("250 ok", Some(Stage::Data)),
+        ("354 go on", Some(Stage::Content)),
+    ] {
+        step(&mut c, &format!("{reply}\r\n"));
+        assert_eq!(c.awaiting(), stage, "after {reply}");
+    }
+    // Delivered: only the answer to `QUIT` is left, which nothing waits for.
+    c.receive(b"250 taken\r\n");
+    assert!(matches!(c.poll(), Ok(Some(ClientEvent::Delivered(_)))));
+    assert_eq!(c.awaiting(), None);
+}
+
 #[test]
 fn rfc5321_d1_as_client() {
     let t = transaction(

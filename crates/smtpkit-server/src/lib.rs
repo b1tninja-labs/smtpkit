@@ -17,6 +17,7 @@ pub mod queue;
 pub mod relay;
 mod report;
 mod revocation;
+mod schedule;
 mod seal;
 mod signing;
 mod spool;

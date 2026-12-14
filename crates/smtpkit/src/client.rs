@@ -441,6 +441,23 @@ impl Client {
         }
     }
 
+    /// The stage whose reply is awaited, for a caller that limits how long each may take (RFC 5321 section 4.5.3.2);
+    /// `None` when none that matters is, the answer to `QUIT` included.
+    #[must_use]
+    pub fn awaiting(&self) -> Option<Stage> {
+        match self.state {
+            State::Greeting => Some(Stage::Greeting),
+            State::Ehlo | State::Helo => Some(Stage::Hello),
+            State::StartTls | State::AwaitingTls => Some(Stage::StartTls),
+            State::Auth => Some(Stage::Auth),
+            State::Mail | State::Drain(_) => Some(Stage::Mail),
+            State::Recipient => Some(Stage::Recipient),
+            State::Data | State::EmptyData => Some(Stage::Data),
+            State::Content => Some(Stage::Content),
+            State::Quit | State::Done => None,
+        }
+    }
+
     /// The octets to send, which are then forgotten.
     #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {

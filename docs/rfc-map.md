@@ -154,7 +154,7 @@ refusal found after data has been written down discards it, and the reply is the
 | RFC 5321 §4.2.5, §6.1 | 250 only when the message is stored |
 | RFC 5321 §4.4; RFC 3848 §1; RFC 5322 §3.3; RFC 8314 §4.3 | trace fields and their date |
 | RFC 5321 §6.3 | loop detection, at least 100 `Received` fields |
-| RFC 5321 §4.5.3.2, §7.8 | timeouts and limits |
+| RFC 5321 §4.5.3.2, §7.8 | timeouts and limits; the per-command minimums of §4.5.3.2 are what a sender waits for each reply (read 2026-12-14) |
 | RFC 4291 §2.5.1, §2.5.5.2 | grouping IPv6 peers, mapped IPv4 |
 | RFC 5321 §4.3.2, §4.5.3.1.10; RFC 3463 §3.5, §3.6 (2026-12-14; no verified errata on these) | 451 at `MAIL` and `RCPT` and `X.4.3` while the directory cannot answer; 452 and `X.5.3` past the mailboxes of one delivery |
 
