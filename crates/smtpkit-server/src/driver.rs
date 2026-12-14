@@ -17,6 +17,7 @@ use crate::policy::Settings;
 use crate::queue::{Envelope, Queued, Staged};
 use crate::relay::{Relay, Site};
 use crate::report::{Action, Failed, Report};
+use crate::seal::Sealer;
 use crate::signing::Signers;
 use crate::spool::{Joined, Spool};
 use crate::store::{Delivery, StoreError};
@@ -24,6 +25,7 @@ use crate::tls::{Identity, Received, Session, TlsError};
 use crate::trace::{
     TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields, unqualified_address,
 };
+use crate::unsubscribe;
 use smtpkit_resolver::StubResolver;
 
 /// How often a blocked read wakes to look at the clock and the stop flag.
@@ -52,6 +54,8 @@ pub enum StartError {
     Relay(String),
     /// A DKIM key could not be used. The text names no key material.
     Dkim(String),
+    /// The `seal-key` file could not be used. The text names no key material.
+    SealKey(String),
     /// The resolvers that senders are checked with could not be used.
     Resolver(String),
 }
@@ -67,6 +71,7 @@ impl std::fmt::Display for StartError {
             Self::Users(what) => f.write_str(what),
             Self::Relay(what) => write!(f, "cannot send mail on: {what}"),
             Self::Dkim(what) => write!(f, "cannot sign: {what}"),
+            Self::SealKey(what) => write!(f, "cannot seal tokens: {what}"),
             Self::Resolver(what) => write!(f, "cannot check senders: {what}"),
         }
     }
@@ -100,6 +105,7 @@ struct Shared {
     credentials: Option<Arc<dyn Credentials>>,
     relay: Option<Arc<Relay>>,
     signers: Signers,
+    sealer: Option<Sealer>,
     /// Cloned for each message that is checked.
     resolver: Option<StubResolver>,
 }
@@ -213,6 +219,13 @@ impl Host {
             .map(checks::resolver)
             .transpose()
             .map_err(|e| StartError::Resolver(e.to_string()))?;
+        let sealer = settings
+            .extras
+            .seal_key
+            .as_deref()
+            .map(Sealer::load)
+            .transpose()
+            .map_err(StartError::SealKey)?;
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -223,6 +236,7 @@ impl Host {
             credentials,
             relay,
             signers,
+            sealer,
             resolver,
         });
         let settings = &shared.settings;
@@ -838,6 +852,7 @@ impl<'a> Connection<'a> {
                 return Err((554, why));
             }
         }
+        let list_fields = self.list_fields(message, spool.head())?;
         let now = SystemTime::now();
         let id = shared.next_id(now);
         // `None` writes the null path of a delivery report.
@@ -885,7 +900,14 @@ impl<'a> Connection<'a> {
         let head = strip_claimed(spool.head(), &self.own_names());
         let content = Content { head: &head, spool };
         // Signed last, over the message as it will be stored and sent (RFC 6376 section 5.3).
-        let signed = self.sign(&added, &content, now).map_err(|e| failed(&e))?;
+        added.push_str(list_fields.as_deref().unwrap_or_default());
+        let oversigned = match list_fields {
+            Some(_) => unsubscribe::OVERSIGNED,
+            None => &[],
+        };
+        let signed = self
+            .sign(&added, &content, now, oversigned)
+            .map_err(|e| failed(&e))?;
         let dkim = match &signed {
             None => "",
             Some(Ok(_)) => ", signed",
@@ -893,6 +915,10 @@ impl<'a> Connection<'a> {
         };
         if let Some(Err(why)) = &signed {
             eprintln!("not signing {id} from {peer}: {why}");
+        }
+        // RFC 8058 section 4: list mail goes out signed or not at all.
+        if list_fields.is_some() && !matches!(signed, Some(Ok(_))) {
+            return Err((554, "5.7.0 List mail must be signed, and this cannot be"));
         }
         if let Some(Ok(field)) = &signed {
             added.insert_str(0, field);
@@ -1081,12 +1107,28 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    /// The fields a message of one of this host's lists is given, or why it is refused.
+    fn list_fields(
+        &self,
+        message: &Incoming,
+        head: &[u8],
+    ) -> Result<Option<String>, (u16, &'static str)> {
+        let lists = &self.shared.settings.extras.lists;
+        let (true, Some(sealer)) = (self.role.submission, &self.shared.sealer) else {
+            return Ok(None);
+        };
+        unsubscribe::list_of(lists, head)
+            .map(|list| unsubscribe::fields(sealer, list, &message.recipients, head))
+            .transpose()
+    }
+
     /// Sign what a submitter sends, when their `From` domain has a key.
     fn sign(
         &self,
         added: &str,
         content: &Content<'_>,
         now: SystemTime,
+        oversigned: &[&str],
     ) -> io::Result<Option<Result<String, &'static str>>> {
         if !self.role.submission {
             return Ok(None);
@@ -1099,14 +1141,15 @@ impl<'a> Connection<'a> {
             file: content.spool.rest(),
             after: &[],
         };
-        self.shared.signers.sign(&message, now, |local, domain| {
+        let own = |local: &str, domain: &str| {
             self.shared
                 .settings
                 .policy
                 .resolve_address(local, domain)
                 .as_ref()
                 == Some(user)
-        })
+        };
+        self.shared.signers.sign(&message, now, own, oversigned)
     }
 
     /// The names under which only this host may report authentication results.

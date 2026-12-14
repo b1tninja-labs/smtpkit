@@ -269,3 +269,17 @@ Choices where the text leaves room: `sp` and `np` are written with their default
 compared with the schema by reading it, not by a validator; a URI that is not `mailto` is passed over; an override in
 a `_report._dmarc` record that is not a `mailto` on the same host stops the destination. No report consumer has been
 tried.
+
+## Read for one-click unsubscription (2026-12-13)
+
+RFC 8058, Proposed Standard, current. Three verified errata (5117 and 8927 on the boundary in the §8.3 example, 5559
+editorial), none changing what a sender writes.
+
+| Text | Sections read | What it decided |
+|---|---|---|
+| RFC 8058 | §1 to §8 | one `https` URI that says whom and which list, `List-Unsubscribe-Post`, both under DKIM, a component hard to forge |
+| RFC 2369 | §2, §3.2 (no errata) | the URI in angle brackets |
+| RFC 8439 | not read here: implemented and recorded by `cryptokit` | the seal of the token |
+
+Choices: the token is the list and recipient sealed, not an identifier looked up, so nothing is stored; no `mailto`
+alternative is written; a list message that already has either field is refused rather than rewritten.

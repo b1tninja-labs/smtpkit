@@ -14,6 +14,9 @@ policy and report libraries have their own sections.
 
 `docs/config.md` describes the settings file and `docs/store.md` where mail is put.
 
+A list address can be given one-click unsubscription (RFC 8058): its mail goes out with a URI of its own for each
+recipient, DKIM signed. The server writes and reads the URI; answering it over HTTPS is the operator's part.
+
 With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port. With a users file it also takes
 submissions on ports 587 and 465, and with a smarthost configured it queues what they send elsewhere and passes it
 on over verified TLS with the certificate's revocation checked, telling the submitter when a message is delayed or given up on. Submitters may ask for delivery status

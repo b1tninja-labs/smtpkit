@@ -7,18 +7,21 @@ use std::io::{BufRead, Read};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use smtpkit_server::Account;
 use smtpkit_server::auth::{DEFAULT_ITERATIONS, random_salt, users_line};
 use smtpkit_server::driver::Host;
 use smtpkit_server::policy::Settings;
 use smtpkit_server::store::DirStore;
+use smtpkit_server::{Account, unsubscribe_address};
 
 const USAGE: &str = "usage: smtpkit-server <settings-file> [--stop-on-stdin-eof]
-       smtpkit-server hash-password <local@domain>";
+       smtpkit-server hash-password <local@domain>
+       smtpkit-server unsubscribe-address <settings-file>";
 /// No settings file needs to be larger than this.
 const MAX_SETTINGS: u64 = 1 << 20;
 /// Longest password line read.
 const MAX_PASSWORD_LINE: u64 = 1024;
+/// Longest URI line read.
+const MAX_URI_LINE: u64 = 4096;
 
 fn hash_password(account: &str) -> Result<(), String> {
     let account = account
@@ -41,11 +44,41 @@ fn hash_password(account: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn read_settings(path: &std::ffi::OsStr) -> Result<Settings, String> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_SETTINGS).read_to_string(&mut text))
+        .map_err(|e| format!("cannot read the settings: {e}"))?;
+    Settings::parse(&text).map_err(|e| e.to_string())
+}
+
+/// Read an unsubscription URI from standard input and say who it takes off which list.
+fn unsubscriber(settings: &Settings) -> Result<(), String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_URI_LINE)
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read the URI: {e}"))?;
+    let (list, recipient) = unsubscribe_address(settings, line.trim())?;
+    println!("{list} {recipient}");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.first().is_some_and(|a| a == "hash-password") {
         return match arguments.as_slice() {
             [_, account] => hash_password(account.to_str().ok_or(USAGE)?),
+            _ => Err(USAGE.into()),
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|a| a == "unsubscribe-address")
+    {
+        return match arguments.as_slice() {
+            [_, settings] => unsubscriber(&read_settings(settings)?),
             _ => Err(USAGE.into()),
         };
     }
@@ -61,11 +94,7 @@ fn run() -> Result<(), String> {
         }
     }
     let path = path.ok_or(USAGE)?;
-    let mut text = String::new();
-    std::fs::File::open(&path)
-        .and_then(|f| f.take(MAX_SETTINGS).read_to_string(&mut text))
-        .map_err(|e| format!("cannot read the settings: {e}"))?;
-    let settings = Settings::parse(&text).map_err(|e| e.to_string())?;
+    let settings = read_settings(&path)?;
     let store = DirStore::open(settings.store.clone()).map_err(|e| e.to_string())?;
     let has_tls = settings.tls.is_some();
     let host = Host::bind(settings, Arc::new(store)).map_err(|e| e.to_string())?;

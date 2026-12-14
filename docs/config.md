@@ -251,6 +251,43 @@ Mail that arrives on `listen` is never signed, and neither are delivery reports.
 The signing operation has no blinding, so a submitter able to time it precisely could learn about the key: give
 accounts to people you would trust with that.
 
+## One-click unsubscription
+
+```text
+seal-key /etc/smtpkit/seal-key
+unsubscribe news@example.org https://lists.example.org/u/
+```
+
+Mail submitted with that address in `From` is list mail. It is given
+
+```text
+List-Unsubscribe: <https://lists.example.org/u/TOKEN>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+```
+
+and a DKIM signature that covers both, as RFC 8058 section 4 requires; the address's domain therefore needs a `dkim`
+line. The token stands for the list address and the one recipient, sealed with `seal-key`, so the URI shows neither.
+A list message is refused (`554`) when
+
+- it has more or fewer than one recipient: each needs a URI of its own, so the list software sends one message each;
+- it has a `List-Unsubscribe` or `List-Unsubscribe-Post` field already;
+- it cannot be signed, as when its `From` names a second address or is not the submitter's own.
+
+Which mail is list mail is decided by `From` alone, compared with the address as written, ignoring case: list an alias
+separately. Other mail is untouched.
+
+**The server serves no HTTPS and keeps no list of who has unsubscribed.** What answers the URI is yours. RFC 8058
+section 3.1 asks it to take the `POST` as the whole request (no confirmation page, cookie or login) and never to answer
+with a redirect; section 3.2 asks mail programs to `POST` only when their user agrees. To learn who a URI takes off
+which list, give it on standard input to
+
+    smtpkit-server unsubscribe-address server.conf
+
+which prints the list address and the recipient, or fails when this server did not make it. A token does not expire.
+
+`seal-key` is 64 hexadecimal digits (`openssl rand -hex 32`); keep it readable by the server alone. Changing it makes
+every URI already sent unusable.
+
 ## Checking senders
 
 With one or more `resolver` lines, mail that arrives on `listen` and `listen-tls` is checked with SPF, DKIM, DMARC,
@@ -326,6 +363,8 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `relay-delay-notice` | seconds a message waits before its submitter is told, 0 to 2592000; 0 tells nothing | once | 14400 |
 | `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
 | `dkim` | domain, selector and PEM file of an RSA key, the rest of the line | once a domain, at most 64; needs a submission listener | none: nothing is signed |
+| `seal-key` | file of 64 hexadecimal digits, the rest of the line | once, with `unsubscribe` | none |
+| `unsubscribe` | a list address and the `https://` prefix of its unsubscription URIs, at most 200 characters | once an address, at most 64; needs a `dkim` key for its domain | none |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |
 | `dmarc` | `record` or `reject` | once; needs `resolver` | `record` |
 | `domain` | a local domain | one or more, required | |

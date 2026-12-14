@@ -18,7 +18,7 @@ certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version =
 mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
 # Reads the DKIM signing keys: tlskit-pki's loader gives a key of another cryptokit build.
 pemkit = { path = "../../../pemkit", version = "0.1.0" }
-cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["rsa", "bignum", "sha2"] }
+cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["rsa", "bignum", "sha2", "chacha"] }
 # SPF, DKIM and DMARC on what arrives, over the DNS resolver; DKIM also signs what is submitted.
 smtpkit-dkim = { path = "../smtpkit-dkim", version = "0.1.0" }
 smtpkit-dmarc = { path = "../smtpkit-dmarc", version = "0.1.0" }

@@ -108,8 +108,4 @@ fn mail_feedback() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "mail.unsubscribe"]
-fn mail_unsubscribe() {
-    unimplemented!();
-}
+// mail.unsubscribe: built, see ROADMAP.md.

@@ -19,6 +19,7 @@ use smtpkit::{Domain, Recipient};
 use smtpkit_lookup::ascii_form;
 
 use crate::Account;
+use crate::extras::{self, Extras};
 use crate::limits::LimitsConfig;
 
 /// Longest configuration text, in octets. It bounds every list the text can build.
@@ -83,6 +84,8 @@ pub struct Settings {
     pub checks: Option<CheckSettings>,
     /// The keys that sign submitted mail, at most one a domain.
     pub dkim: Vec<DkimSettings>,
+    /// What is done about the mail of this host's users once it has left (`extras.rs`).
+    pub extras: Extras,
 }
 
 /// The DKIM key that signs what is submitted from one local domain.
@@ -281,6 +284,7 @@ struct Draft {
     resolvers: Vec<SocketAddr>,
     dkim: Vec<(usize, DkimSettings)>,
     reject: Option<bool>,
+    extras: extras::Draft,
 }
 
 /// The `relay-` keys and `queue`, as given.
@@ -437,6 +441,7 @@ impl Draft {
                     return Err(Problem::BadValue);
                 }
             }
+            "seal-key" | "unsubscribe" => self.extras.line(number, key, value)?,
             _ => self.single(number, key, value)?,
         }
         Ok(())
@@ -588,6 +593,13 @@ impl Draft {
             return Err(at(postmaster_line, Problem::UnknownTarget));
         }
 
+        let delivers = |a: &Account| routes.contains_key(a);
+        let signed = |domain: &str| self.dkim.iter().any(|(_, k)| k.domain == domain);
+        let extras = self
+            .extras
+            .finish(delivers, signed)
+            .map_err(|(line, problem)| SettingsError { line, problem })?;
+
         Ok(Settings {
             hostname,
             listen: self.listen,
@@ -609,6 +621,7 @@ impl Draft {
             relay,
             checks,
             dkim: self.dkim.into_iter().map(|(_, k)| k).collect(),
+            extras,
         })
     }
 }
@@ -627,7 +640,7 @@ fn address(list: &mut Vec<SocketAddr>, value: &str) -> Result<(), Problem> {
 }
 
 /// The rest of a line as a path.
-fn path(value: &str) -> Result<PathBuf, Problem> {
+pub(crate) fn path(value: &str) -> Result<PathBuf, Problem> {
     if value.is_empty() || value.len() > MAX_STORE_PATH || value.contains('\0') {
         return Err(Problem::BadValue);
     }
@@ -643,7 +656,7 @@ fn domain_name(value: &str) -> Result<Domain, Problem> {
 }
 
 /// `local@domain` as an account.
-fn account(value: &str) -> Result<Account, Problem> {
+pub(crate) fn account(value: &str) -> Result<Account, Problem> {
     let (local, domain) = value.split_once('@').ok_or(Problem::BadValue)?;
     Account::new(local, domain).map_err(|_| Problem::BadValue)
 }

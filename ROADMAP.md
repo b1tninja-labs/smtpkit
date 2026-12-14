@@ -164,7 +164,7 @@ TLS reports, DMARC aggregate reports and reading feedback reports are built; the
 | [open] | `mail.tlsrpt`: TLS failures when sending are reported to domains that ask. | RFC 8460 §3, §5.3 to §5.5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_tlsrpt` |
 | [ok] | `mail.feedback.parse`: a feedback report is read into its fields and the reported message or header section, with no I/O; a message that deviates from the format is refused. | RFC 5965 §2, §3, §4 | `crates/smtpkit-feedback/tests/feedback.rs::the_full_report_of_appendix_b` |
 | [open] | `mail.feedback`: abuse feedback reports about this host's mail are read: the host takes them in, checks who sent them and that the reported mail was its own. | RFC 5965 §8.2; RFC 6650 §4.4 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_feedback` |
-| [open] | `mail.unsubscribe`: bulk mail carries one-click `List-Unsubscribe`, signed with DKIM. | RFC 8058 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_unsubscribe` |
+| [ok] | `mail.unsubscribe`: bulk mail carries one-click `List-Unsubscribe`, signed with DKIM. Bulk mail is what a configured list address submits, one recipient a message; the HTTPS endpoint is the operator's. | RFC 8058 §3.1, §4; RFC 2369 §2, §3.2 | `crates/smtpkit-server/tests/reports.rs::list_mail_carries_a_signed_one_click_unsubscription_of_its_own` |
 
 Not rows, because no RFC defines them here: DKIM2 (no draft of it is stored in `primarysource`; the datatracker was not
 checked), BIMI and sender rewriting for forwarded mail (SRS).

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cryptokit::rsa::RsaPrivateKey;
-use smtpkit_dkim::{SignOptions, Signer, sign};
+use smtpkit_dkim::{DEFAULT_OVERSIGNED_FIELDS, SignOptions, Signer, sign};
 use smtpkit_dmarc::author_mailboxes;
 
 use crate::policy::DkimSettings;
@@ -52,6 +52,7 @@ impl Signers {
         message: &Joined<'_>,
         now: SystemTime,
         own: impl Fn(&str, &str) -> bool,
+        oversigned: &[&str],
     ) -> io::Result<Option<Result<String, &'static str>>> {
         if self.0.is_empty() {
             return Ok(None);
@@ -76,7 +77,16 @@ impl Signers {
         }
         let seconds = now.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
         let failed = |_| "signing failed";
-        let mut signing = match Signer::new(&signer.key, signer.options(seconds)) {
+        let oversigned: Vec<&str> = DEFAULT_OVERSIGNED_FIELDS
+            .iter()
+            .chain(oversigned)
+            .copied()
+            .collect();
+        let options = SignOptions {
+            oversigned_fields: &oversigned,
+            ..signer.options(seconds)
+        };
+        let mut signing = match Signer::new(&signer.key, options) {
             Ok(signing) => signing,
             Err(e) => return Ok(Some(Err(failed(e)))),
         };
