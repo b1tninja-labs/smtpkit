@@ -187,6 +187,24 @@ fn the_policy_of_a_dmarc_report_destination_is_applied_and_not_kept() {
     assert_eq!(kept.count(), 0);
 }
 
+/// The greeting comes before TLS, so anybody on the path writes it. Under `enforce` it must not end the message.
+#[test]
+fn a_greeting_with_this_hosts_name_ends_nothing_that_an_enforced_policy_protects() {
+    let certificates = Certificates::new();
+    let policy = certificates.policy_host("200 OK", &body("enforce", "mail.lab.test"));
+    let script = Script {
+        greeting: Some("220 mx.example.org ESMTP"),
+        ..Script::default()
+    };
+    let peer = Peer::start([127, 0, 0, 1], 0, script);
+    let near = Scratch::new();
+    let extra = format!("relay-retry 600\n{}", certificates.settings(&policy));
+    let dns = lab(&published());
+    let sender = sender(&near, &dns, peer.port, &extra);
+    submit(&sender, &["carol@far.lab.test"]);
+    held(&near, &peer);
+}
+
 fn lab(records: &[Record]) -> dns::Server {
     dns::Server::zones(vec![dns::zone("lab.test", records)])
 }

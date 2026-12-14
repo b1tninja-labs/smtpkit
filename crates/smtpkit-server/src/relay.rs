@@ -262,7 +262,8 @@ pub(crate) struct Hop<'a> {
     /// The `TLSA` records to judge by, under [`Demand::Dane`].
     pub dane: Option<&'a Arc<Dane>>,
     pub implicit_tls: bool,
-    /// This host's name, when a server that greets with it is to be taken for this host.
+    /// This host's name, when a server that greets with it is to be taken for this host. The greeting is read in
+    /// clear, so where TLS is demanded it only holds the message back.
     pub myself: Option<&'a str>,
     /// When the whole session has to be over.
     pub deadline: Option<Instant>,
@@ -941,7 +942,16 @@ impl Relay {
                 line.extend_from_slice(&buffer[..n.min(MAX_GREETING - line.len())]);
                 if let Some(named) = greeted_as(line) {
                     if named.eq_ignore_ascii_case(name) {
-                        return Err(Trouble::Loop);
+                        // Anybody on the path can write this. Where a session has to be protected from them, it must
+                        // not end a message for good.
+                        return Err(match hop.demand {
+                            Demand::Opportunistic | Demand::Clear => Trouble::Loop,
+                            Demand::Verified | Demand::Dane | Demand::Encrypted => {
+                                Trouble::Network(
+                                    "the server greets, in clear, with this host's name".into(),
+                                )
+                            }
+                        });
                     }
                     greeting = None;
                 }

@@ -143,6 +143,8 @@ is tried again.
   by `direct-address` lines, and by the name a server greets with. A `listen` on `0.0.0.0` or `[::]` does not say
   which addresses the host has: **behind an address translator, or with several addresses, write them on
   `direct-address` lines** (at most 16).
+  The greeting is read before TLS, so anybody on the path can write it: where TLS is demanded (`REQUIRETLS`, an
+  `enforce` policy, `TLSA` records) a greeting with this host's name makes the message wait, and never fails it.
 - **Only public addresses are connected to.** Anybody can publish an `MX` or address record that names a host inside
   your network, so loopback, private, link-local, shared and reserved addresses are refused. `direct-private on`
   allows them, for a mail system inside your own network: every submitter can then have this server connect to any

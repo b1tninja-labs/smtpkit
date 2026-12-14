@@ -3,7 +3,8 @@
 //! The `MX` records of the domain are looked up and tried in order of preference, equal ones in random order. A domain
 //! without `MX` records is its own exchanger (the "implicit MX"); one with a null MX (RFC 7505) takes no mail. An
 //! exchanger that is this host, by name, by address or by the name it greets with, ends the list: records of its
-//! preference and worse are not used, and with none left the message has looped.
+//! preference and worse are not used, and with none left the message has looped. A greeting is in clear: where TLS is
+//! demanded, one with this host's name only fails that address for now.
 //!
 //! **The addresses come from a stranger's DNS**, so only public ones are connected to unless `direct-private` is on,
 //! and the address is looked at again once connected. Names are resolved only by the configured resolvers, never by
