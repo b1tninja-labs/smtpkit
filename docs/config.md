@@ -317,6 +317,35 @@ A reporter that strips unknown header fields from what it quotes cannot be check
 are reports about mail sent before this was configured, or under another `seal-key`. A message over 1 MiB is
 delivered without being read as a report, and LMTP and submission are not looked at.
 
+## DMARC aggregate reports
+
+```text
+resolver 127.0.0.1:53
+dmarc-report dmarc@example.org
+```
+
+`dmarc-report` is the address reports are sent from (RFC 9990). It must deliver to a mailbox here, where bounces go,
+and it needs `resolver`, `relay-host` and a `dkim` key for its domain: a report that cannot be signed is not sent.
+
+**Counted**: every message arriving on `listen` and `listen-tls` that was checked, delivered or refused by
+`dmarc reject`, under a domain whose DMARC record names a `mailto:` address in `rua`. A message that passes DMARC and
+whose subject begins `Report Domain:` is left out, so that two reporting hosts do not report each other's reports
+for ever. Kept: the sending host's address, the domains, selectors and results, in memory, within 1000 domains, 10 000
+rows and 8 MiB of text. No address of a person, subject or content is kept or sent, and nothing is written to disk
+before the report itself is queued.
+
+**Sent**: at the end of each UTC day, and when the server stops, one report to each domain's destinations. The server
+that dies loses what it had counted. A destination outside the domain's organization gets one only if it says in the
+DNS that it takes them (RFC 9990 section 4); one that could not be checked is asked about twice more, an hour apart.
+No day sends to more than 1000 recipients, or to more than 50 of one destination domain, and nothing is queued while
+the queue holds 5000 messages or more. A destination in a domain this server holds is delivered to here; the others
+go to the smarthost's queue like other mail, DKIM signed and marked `Auto-Submitted: auto-generated`, and are retried
+and given up as it is. Whether they travel on beyond the smarthost over TLS is the smarthost's affair.
+
+`dmarc record`, the default, refuses nothing, and the report then says `none` for mail that failed, with why. What a
+domain can make this server send is one report a day about mail that claimed to be from it, to addresses it names.
+A server that stops takes up to about half a minute, plus one message's `resolver` time, to make its last reports.
+
 ## Checking senders
 
 With one or more `resolver` lines, mail that arrives on `listen` and `listen-tls` is checked with SPF, DKIM, DMARC,
@@ -395,6 +424,7 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `seal-key` | file of 64 hexadecimal digits, the rest of the line | once, with `unsubscribe` or `feedback` | none |
 | `feedback` | the local address abuse reports arrive at | once; needs `resolver`, `relay-host`, `seal-key` and `feedback-reporter` | none: reports are only mail |
 | `feedback-reporter` | a domain whose signed reports count, subdomains included | with `feedback`, at most 64 | |
+| `dmarc-report` | the local address DMARC aggregate reports are sent from | once; needs `resolver`, `relay-host` and a `dkim` key for its domain | none: no reports |
 | `unsubscribe` | a list address and the `https://` prefix of its unsubscription URIs, at most 200 characters | once an address, at most 64; needs a `dkim` key for its domain | none |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |
 | `dmarc` | `record` or `reject` | once; needs `resolver` | `record` |

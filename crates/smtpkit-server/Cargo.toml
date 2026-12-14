@@ -22,6 +22,8 @@ cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features =
 # SPF, DKIM and DMARC on what arrives, over the DNS resolver; DKIM also signs what is submitted.
 smtpkit-dkim = { path = "../smtpkit-dkim", version = "0.1.0" }
 smtpkit-dmarc = { path = "../smtpkit-dmarc", version = "0.1.0" }
+# DMARC aggregate reports about what arrives.
+smtpkit-dmarc-report = { path = "../smtpkit-dmarc-report", version = "0.1.0" }
 # Feedback reports about what was sent.
 smtpkit-feedback = { path = "../smtpkit-feedback", version = "0.1.0" }
 smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }

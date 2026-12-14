@@ -21,6 +21,7 @@ use smtpkit_lookup::{Lookup, LookupError, ascii_form};
 use smtpkit_resolver::{Config, ConfigError, StubResolver};
 use smtpkit_spf::{Client, SpfResult};
 
+use crate::aggregate::Seen;
 use crate::policy::CheckSettings;
 use crate::spool;
 
@@ -61,6 +62,8 @@ pub(crate) struct Assessment {
     pub dmarc: &'static str,
     /// The domains whose DKIM signatures passed.
     pub signed: Vec<String>,
+    /// What an aggregate report is told.
+    pub seen: Seen,
 }
 
 /// The resolver that every message's checks clone, so that they share its memory of failed lookups.
@@ -80,6 +83,14 @@ pub(crate) fn assess(
         until: Instant::now() + settings.budget,
     };
     assess_with(&mut lookup, settings.reject, subject)
+}
+
+/// `resolver`, answering nothing more after `budget` from now.
+pub(crate) fn bounded(resolver: StubResolver, budget: std::time::Duration) -> impl Lookup {
+    Bounded {
+        inner: resolver,
+        until: Instant::now() + budget,
+    }
 }
 
 /// A lookup that answers nothing once the time for one message is used up.
@@ -156,7 +167,8 @@ fn assess_with<L: Lookup>(
         (None, _) => (helo, Some(subject.helo)),
     };
 
-    let (signed, dkim_temperror) = dkim(lookup, client.timestamp, subject, &mut results)?;
+    let (signatures, signed, dkim_temperror) =
+        dkim(lookup, client.timestamp, subject, &mut results)?;
     let dkim_pass: Vec<&str> = signed.iter().map(String::as_str).collect();
     let dkim_temperror: Vec<&str> = dkim_temperror.iter().map(String::as_str).collect();
 
@@ -216,6 +228,14 @@ fn assess_with<L: Lookup>(
         refuse,
         dmarc: evaluation.result.as_str(),
         signed,
+        seen: Seen {
+            spf: spf_domain.map(|domain| (ascii_form(domain).into_owned(), dmarc_spf(spf))),
+            envelope_from: subject
+                .mail_from_domain
+                .map_or_else(String::new, |d| ascii_form(d).into_owned()),
+            signatures,
+            evaluation,
+        },
     })
 }
 
@@ -243,18 +263,21 @@ fn read(subject: &Subject<'_>, mut take: impl FnMut(&[u8])) -> io::Result<()> {
     })
 }
 
-/// Verify the signatures, add a result for each, and give the domains that passed and that could not be checked.
+/// What [`dkim`] found: each signature, the domains that passed and those that could not be checked.
+type Signatures = (Vec<SignatureResult>, Vec<String>, Vec<String>);
+
+/// Verify the signatures, add a result for each, and give what was found.
 fn dkim<L: Lookup>(
     lookup: &mut L,
     now: u64,
     subject: &Subject<'_>,
     results: &mut Vec<String>,
-) -> io::Result<(Vec<String>, Vec<String>)> {
+) -> io::Result<Signatures> {
     let mut verifier = Verifier::new(VerifyOptions::default());
     read(subject, |piece| verifier.update(piece))?;
     let Ok(report) = verifier.finish(now, lookup) else {
         results.push(resinfo("dkim", "permerror", " (unreadable message)", &[]));
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     if report.signatures.is_empty() {
         results.push(resinfo("dkim", "none", "", &[]));
@@ -278,7 +301,7 @@ fn dkim<L: Lookup>(
         .filter(|s| s.verdict == Verdict::TempFail)
         .filter_map(|s| s.domain.clone())
         .collect();
-    Ok((passed, unchecked))
+    Ok((report.signatures, passed, unchecked))
 }
 
 /// The `arc` result (RFC 8617 section 6); none when the message cannot be split into fields, so that it is not
@@ -340,7 +363,7 @@ fn iprev<L: Lookup>(lookup: &mut L, peer: IpAddr) -> &'static str {
 }
 
 /// The result codes of RFC 8601 section 2.7.1.
-fn dkim_result(signature: &SignatureResult) -> &'static str {
+pub(crate) fn dkim_result(signature: &SignatureResult) -> &'static str {
     match signature.verdict {
         Verdict::Pass => "pass",
         Verdict::TempFail => "temperror",

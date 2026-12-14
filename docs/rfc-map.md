@@ -295,3 +295,12 @@ Choices: the origin is vetted with DKIM against a list, one of the schemes §8.2
 sealed header field and not by re-verifying its DKIM signature, which a header-only or redacted copy cannot pass;
 a report that is set aside is still delivered, not refused.
 
+## Read for sending aggregate reports (2026-12-13)
+
+| Text | Sections read | What it decided |
+|---|---|---|
+| RFC 9990 (no errata) | §3.1.1.9, §3.5, §4, §7 | a day per period, DKIM so the report passes DMARC, external destinations checked, recipients left out of rows |
+
+Choices: reports go by mail only, through the queue to the smarthost, so the TLS the report asks of its transport is
+assured only as far as the smarthost; what is counted is not kept across a restart.
+

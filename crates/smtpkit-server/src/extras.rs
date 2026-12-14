@@ -1,5 +1,5 @@
-//! The settings of what the server does about mail after it has left, and reports about it: one-click
-//! unsubscription and feedback reports. All of it is off unless configured (`docs/config.md`).
+//! The settings of the reports the server takes in and sends, and of one-click unsubscription. All of it is off
+//! unless configured (`docs/config.md`).
 
 use std::path::PathBuf;
 
@@ -40,6 +40,8 @@ pub struct Extras {
     pub lists: Vec<ListSettings>,
     /// How feedback reports are taken in; without it, they are mail like any other.
     pub feedback: Option<FeedbackSettings>,
+    /// The address DMARC aggregate reports are sent from; without it, none are made.
+    pub dmarc_report: Option<Account>,
 }
 
 /// What the lines said, with the line of each entry.
@@ -49,6 +51,7 @@ pub(crate) struct Draft {
     lists: Vec<(usize, ListSettings)>,
     feedback: Option<(usize, Account)>,
     reporters: Vec<String>,
+    dmarc_report: Option<(usize, Account)>,
 }
 
 /// An `https` URI with a host, of characters that stand in `<...>` in a header field as they are.
@@ -84,6 +87,12 @@ impl Draft {
                 }
                 let url = url.to_owned();
                 self.lists.push((number, ListSettings { address, url }));
+            }
+            "dmarc-report" => {
+                let address = (number, account(value)?);
+                if self.dmarc_report.replace(address).is_some() {
+                    return Err(Problem::Repeated);
+                }
             }
             "feedback" => {
                 if self.feedback.replace((number, account(value)?)).is_some() {
@@ -149,7 +158,22 @@ impl Draft {
         if (!self.lists.is_empty() || feedback.is_some()) && self.seal_key.is_none() {
             return Err((None, Problem::Missing("seal-key")));
         }
+        if let Some((line, from)) = &self.dmarc_report {
+            if !delivers(from) {
+                return Err((Some(*line), Problem::UnknownTarget));
+            }
+            // RFC 9990 section 3.5.2: what is checked arrives here, and what is sent has to pass DMARC.
+            let needed = [
+                (checks, "resolver"),
+                (relays, "relay-host"),
+                (signed(from.domain()), "dkim"),
+            ];
+            if let Some((_, key)) = needed.iter().find(|(met, _)| !met) {
+                return Err((None, Problem::Missing(key)));
+            }
+        }
         Ok(Extras {
+            dmarc_report: self.dmarc_report.map(|(_, from)| from),
             feedback,
             seal_key: self.seal_key,
             lists: self.lists.into_iter().map(|(_, l)| l).collect(),

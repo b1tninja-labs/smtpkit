@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use smtpkit::{Config, ConfigError, Event, Incoming, Mailbox, Recipient, Reply, Secret, Server};
 
 use crate::Account;
+use crate::aggregate::{Outbox, Reporting, Seen};
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
 use crate::checks::{self, Assessment, Subject, assess, strip_claimed};
 use crate::feedback::{self, Finding};
@@ -107,8 +108,28 @@ struct Shared {
     relay: Option<Arc<Relay>>,
     signers: Signers,
     sealer: Option<Sealer>,
+    /// Present when DMARC aggregate reports are sent.
+    reporting: Option<Arc<Reporting>>,
     /// Cloned for each message that is checked.
     resolver: Option<StubResolver>,
+}
+
+/// Asks a running [`Host`] that sends DMARC aggregate reports to send what it has counted now rather than at the end
+/// of the day.
+#[derive(Clone)]
+pub struct ReportHandle(Arc<Reporting>);
+
+impl ReportHandle {
+    /// Send what has been counted.
+    pub fn send_now(&self) {
+        self.0.send_now();
+    }
+}
+
+impl std::fmt::Debug for ReportHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReportHandle")
+    }
 }
 
 /// What a listener is for.
@@ -227,6 +248,11 @@ impl Host {
             .map(Sealer::load)
             .transpose()
             .map_err(StartError::SealKey)?;
+        let reporting = settings
+            .extras
+            .dmarc_report
+            .clone()
+            .map(|from| Arc::new(Reporting::new(from, SystemTime::now())));
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -238,6 +264,7 @@ impl Host {
             relay,
             signers,
             sealer,
+            reporting,
             resolver,
         });
         let settings = &shared.settings;
@@ -291,10 +318,17 @@ impl Host {
         StopHandle(Arc::clone(&self.shared.stop))
     }
 
+    /// A handle that has DMARC aggregate reports sent early; `None` where none are sent.
+    #[must_use]
+    pub fn report_handle(&self) -> Option<ReportHandle> {
+        self.shared.reporting.clone().map(ReportHandle)
+    }
+
     /// Accept and serve until stopped, then wait for the open connections to end.
     pub fn run(self) {
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
         let sender = self.start_sender();
+        let reporter = self.start_reporter();
         while !self.shared.stop.load(Ordering::SeqCst) {
             let mut idle = true;
             for (listener, role) in &self.listeners {
@@ -317,6 +351,13 @@ impl Host {
             // A panicked connection has already been reported by the panic hook.
             let _ = t.join();
         }
+        // Nothing more will arrive: what has been counted is reported, and queued, before the server ends.
+        if let Some(reporting) = &self.shared.reporting {
+            reporting.finish();
+        }
+        if let Some(reporter) = reporter {
+            let _ = reporter.join();
+        }
         if let Some(sender) = sender {
             let _ = sender.join();
         }
@@ -337,6 +378,32 @@ impl Host {
             .spawn(move || relay.run(&site))
             // Mail is still queued, and is sent after a restart.
             .map_err(|e| eprintln!("cannot start the sending thread: {e}"))
+            .ok()
+    }
+
+    /// The thread that sends the DMARC aggregate reports, when they are sent.
+    fn start_reporter(&self) -> Option<JoinHandle<()>> {
+        let shared = Arc::clone(&self.shared);
+        let reporting = Arc::clone(shared.reporting.as_ref()?);
+        thread::Builder::new()
+            .name("smtp-report".into())
+            .spawn(move || {
+                // The settings require all three.
+                let (Some(relay), Some(resolver), Some(checks)) =
+                    (&shared.relay, &shared.resolver, &shared.settings.checks)
+                else {
+                    return;
+                };
+                let outbox = Outbox {
+                    hostname: shared.settings.hostname.as_str(),
+                    policy: &shared.settings.policy,
+                    signers: &shared.signers,
+                    relay,
+                    delivery: &*shared.delivery,
+                };
+                reporting.run(&outbox, || checks::bounded(resolver.clone(), checks.budget));
+            })
+            .map_err(|e| eprintln!("cannot start the reporting thread: {e}"))
             .ok()
     }
 
@@ -892,13 +959,15 @@ impl<'a> Connection<'a> {
             .assess_sender(message, spool, &helo, return_path.as_deref(), now)
             .map_err(|e| failed(&e))?;
         if let Some(why) = assessment.as_ref().and_then(|a| a.refuse) {
+            self.count(assessment.as_ref().map(|a| &a.seen), spool, true);
             eprintln!("refused {id} from {peer}: {why}");
             return Err((550, why));
         }
         let dmarc = assessment.as_ref().map_or("unchecked", |a| a.dmarc);
-        let signed_by = assessment
+        // What the reports are told, once the message is kept.
+        let checked = assessment
             .as_ref()
-            .map_or_else(Vec::new, |a| a.signed.clone());
+            .map(|a| (a.signed.clone(), a.seen.clone()));
         added.push_str(&self.origin_field(&id, now).unwrap_or_default());
         let results = assessment.map_or_else(Vec::new, |a| a.field);
         // Nobody else may have written results in this host's name (RFC 8601 section 5).
@@ -941,7 +1010,7 @@ impl<'a> Connection<'a> {
             accounts.len(),
             self.remote.len()
         );
-        self.read_feedback(spool, &signed_by, &id);
+        self.report_on(checked, spool, &id);
         Ok(())
     }
 
@@ -1111,6 +1180,20 @@ impl<'a> Connection<'a> {
             now,
         )?;
         Ok(())
+    }
+
+    /// What the reports make of a message that has been kept: it is counted, and read if it is a report itself.
+    fn report_on(&self, checked: Option<(Vec<String>, Seen)>, spool: &Spool, id: &str) {
+        let (signed, seen) = checked.map_or((Vec::new(), None), |(s, seen)| (s, Some(seen)));
+        self.count(seen.as_ref(), spool, false);
+        self.read_feedback(spool, &signed, id);
+    }
+
+    /// Count a message that was checked for the aggregate report of its author's domain.
+    fn count(&self, seen: Option<&Seen>, spool: &Spool, refused: bool) {
+        if let (Some(reporting), Some(seen)) = (&self.shared.reporting, seen) {
+            reporting.count(seen, self.peer, spool.head(), refused);
+        }
     }
 
     /// The field by which a report about a message that is sent on can be told to be about one from here.

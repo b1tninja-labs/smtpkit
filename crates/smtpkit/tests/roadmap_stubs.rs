@@ -62,11 +62,7 @@
 
 // mail.host.checks: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.dmarc.aggregate"]
-fn mail_dmarc_aggregate() {
-    unimplemented!();
-}
+// mail.dmarc.aggregate: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "mail.dmarc.failure"]

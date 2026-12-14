@@ -4,6 +4,7 @@
 mod common;
 #[path = "../../smtpkit-resolver/tests/common/mod.rs"]
 mod dns;
+mod inflate;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use common::{Secured, clear_reply, connect, data, start_tls};
 use cryptokit::rsa::RsaPrivateKey;
 use dnskit::wire::{Rdata, Record};
-use smtpkit::base64_encode;
+use smtpkit::{base64_decode, base64_encode};
 use smtpkit_dkim::{SignOptions, VerifyOptions, sign, verify};
 use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
@@ -369,7 +370,7 @@ fn signed_by(domain: &str, message: &str) -> String {
 }
 
 /// Hand `message` to the server on its port 25, as a stranger does, and check that it is taken.
-fn send_in_clear(address: SocketAddr, from: &str, to: &str, message: &str) {
+fn send_in_clear(address: SocketAddr, from: &str, to: &str, message: &str, reply: &str) {
     let mut stream = connect(address);
     assert!(clear_reply(&mut stream).starts_with("220"));
     for (command, expected) in [
@@ -377,7 +378,7 @@ fn send_in_clear(address: SocketAddr, from: &str, to: &str, message: &str) {
         (format!("MAIL FROM:<{from}>\r\n"), "250"),
         (format!("RCPT TO:<{to}>\r\n"), "250"),
         ("DATA\r\n".to_owned(), "354"),
-        (format!("{message}.\r\n"), "250"),
+        (format!("{message}.\r\n"), reply),
     ] {
         stream.write_all(command.as_bytes()).unwrap();
         let reply = clear_reply(&mut stream);
@@ -494,7 +495,7 @@ fn a_feedback_report_about_mail_sent_on_is_checked_and_said() {
     let port25 = server.addresses[0];
     let report = complaint(&arrived);
     let from = "fbl@remote.example";
-    send_in_clear(port25, from, "abuse@example.org", &report);
+    send_in_clear(port25, from, "abuse@example.org", &report, "250");
     let line = server.says("set aside: no listed reporter signed it");
     assert!(!line.contains("kept private"), "{line}");
     send_in_clear(
@@ -502,6 +503,7 @@ fn a_feedback_report_about_mail_sent_on_is_checked_and_said() {
         from,
         "abuse@example.org",
         &signed_by("remote.example", &report),
+        "250",
     );
     let line = server.says("feedback report from remote.example: Abuse, 1 incident(s)");
     assert!(line.contains("submitted by alice@example.org"), "{line}");
@@ -511,11 +513,154 @@ fn a_feedback_report_about_mail_sent_on_is_checked_and_said() {
         from,
         "abuse@example.org",
         &signed_by("remote.example", &made_up),
+        "250",
     );
     server.says("set aside: the reported message is not shown to be from here");
     // Each is in the mailbox like any other mail, and nothing was sent about any of them.
     assert_eq!(near.delivered("example.org", "alice").len(), 3);
     assert_eq!(near.queued(), Vec::<String>::new());
+}
+
+/// What the gzip attachment of a report message holds.
+fn attached(message: &str) -> String {
+    let (_, part) = message
+        .split_once("Content-Type: application/gzip")
+        .unwrap_or_else(|| panic!("no attachment: {message}"));
+    let (_, body) = part.split_once("\r\n\r\n").unwrap();
+    let encoded: String = body
+        .split("\r\n")
+        .take_while(|line| !line.starts_with("--"))
+        .collect();
+    let packed = base64_decode(encoded.as_bytes()).unwrap();
+    String::from_utf8(inflate::gunzip(&packed)).unwrap()
+}
+
+#[test]
+fn what_arrives_is_reported_to_the_domains_that_ask() {
+    let (_, record) = their_key();
+    let asks = "v=DMARC1; p=reject; rua=mailto:carol@remote.example,mailto:alice@example.org";
+    let dns = dns::Server::zones(vec![
+        dns::zone(
+            "test",
+            &[
+                txt("_dmarc.lab.test", asks),
+                txt("sel._domainkey.lab.test", &record),
+                // It names a destination that has not agreed to it.
+                txt(
+                    "_dmarc.other.test",
+                    "v=DMARC1; p=none; rua=mailto:dan@remote.example",
+                ),
+            ],
+        ),
+        dns::zone(
+            "example",
+            &[txt("lab.test._report._dmarc.remote.example", "v=DMARC1")],
+        ),
+        dns::zone(
+            "org",
+            &[txt("lab.test._report._dmarc.example.org", "v=DMARC1")],
+        ),
+    ]);
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0);
+    let extra = format!(
+        "resolver {}\ndmarc reject\nalias dmarc@example.org alice@example.org\ndmarc-report dmarc@example.org\n",
+        dns.address
+    );
+    let text = sender_text(&near.0, other.addresses[1].port(), &extra);
+    let settings = Settings::parse(&text).unwrap();
+    let host = Host::bind(settings, Arc::new(DirStore::open(near.0.clone()).unwrap())).unwrap();
+    let reports = host.report_handle().unwrap();
+    let sender = Running::run(host);
+
+    let port25 = sender.addresses[0];
+    let message = |from: &str| format!("From: <{from}>\r\nSubject: s\r\n\r\nkept private\r\n");
+    let to = "alice@example.org";
+    let refused = message("x@lab.test");
+    send_in_clear(port25, "x@lab.test", to, &refused, "550");
+    let good = signed_by("lab.test", &message("y@lab.test"));
+    send_in_clear(port25, "y@lab.test", to, &good, "250");
+    let unasked = message("z@other.test");
+    send_in_clear(port25, "z@other.test", to, &unasked, "250");
+    let delivered = near.delivered("example.org", "alice").len();
+    assert_eq!(delivered, 2);
+
+    reports.send_now();
+    until("report", || {
+        !far.delivered("remote.example", "carol").is_empty()
+            && near.delivered("example.org", "alice").len() > delivered
+    });
+    let arrived = &far.delivered("remote.example", "carol")[0];
+    assert!(
+        field(arrived, "Subject").starts_with("Report Domain: lab.test Submitter: mx.example.org"),
+        "{arrived}"
+    );
+    assert_eq!(field(arrived, "Auto-Submitted"), "auto-generated");
+    assert_eq!(field(arrived, "From"), "dmarc@example.org");
+    let [(domain, _)] = &signatures(arrived)[..] else {
+        panic!("one signature: {arrived}");
+    };
+    assert_eq!(domain, "example.org");
+    let xml = attached(arrived);
+    for held in [
+        "<source_ip>127.0.0.1</source_ip>",
+        "<disposition>reject</disposition>",
+        "<disposition>pass</disposition>",
+        "<header_from>lab.test</header_from>",
+    ] {
+        assert!(xml.contains(held), "{held} in {xml}");
+    }
+    for left_out in ["x@lab.test", "y@lab.test", "alice@", "kept private"] {
+        assert!(!xml.contains(left_out), "{left_out} in {xml}");
+    }
+    // The destination here has it too; the one that did not agree has nothing.
+    let here = near.delivered("example.org", "alice");
+    assert_eq!(
+        here.iter()
+            .filter(|m| m.contains("Subject: Report Domain: lab.test"))
+            .count(),
+        1
+    );
+    assert_eq!(far.delivered("remote.example", "dan"), Vec::<String>::new());
+
+    // What is counted when the server is stopped is still reported.
+    send_in_clear(port25, "x@lab.test", to, &refused, "550");
+    drop(sender);
+    let sent = far.delivered("remote.example", "carol").len() - 1;
+    assert_eq!(sent + near.queued().len(), 1);
+    assert_eq!(far.delivered("remote.example", "dan"), Vec::<String>::new());
+}
+
+#[test]
+fn dmarc_report_settings() {
+    let store = std::env::temp_dir();
+    let parse = |extra: &str| Settings::parse(&sender_text(&store, 1, extra));
+    let resolver = "resolver 127.0.0.1:53\n";
+    let from = "dmarc-report news@example.org\n";
+    assert!(parse(&format!("{resolver}{from}")).is_ok());
+    let problem = |extra: &str| parse(extra).unwrap_err().problem;
+    assert_eq!(problem(from), Problem::Missing("resolver"));
+    let nobody = format!("{resolver}dmarc-report nobody@example.org\n");
+    assert_eq!(problem(&nobody), Problem::UnknownTarget);
+    assert_eq!(
+        problem(&format!("{resolver}{from}{from}")),
+        Problem::Repeated
+    );
+    // Without a smarthost there is no way out.
+    let alone = text(
+        &store,
+        &format!("{resolver}dmarc-report alice@example.org\n"),
+    );
+    assert_eq!(
+        Settings::parse(&alone).unwrap_err().problem,
+        Problem::Missing("relay-host")
+    );
+    // Without a key the report would fail its own domain's check.
+    let other = format!(
+        "{resolver}domain second.example\nalias d@second.example alice@example.org\n\
+         dmarc-report d@second.example\n"
+    );
+    assert_eq!(problem(&other), Problem::Missing("dkim"));
 }
 
 #[test]

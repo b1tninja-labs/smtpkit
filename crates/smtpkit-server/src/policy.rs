@@ -441,7 +441,7 @@ impl Draft {
                     return Err(Problem::BadValue);
                 }
             }
-            "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" => {
+            "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" | "dmarc-report" => {
                 self.extras.line(number, key, value)?;
             }
             _ => self.single(number, key, value)?,

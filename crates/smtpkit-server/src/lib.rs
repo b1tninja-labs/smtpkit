@@ -1,6 +1,7 @@
 //! The hosted SMTP server around the sans-I/O [`smtpkit`] core: the only crate here that does I/O.
 
 pub mod account;
+mod aggregate;
 pub mod auth;
 mod checks;
 pub mod driver;
@@ -23,4 +24,5 @@ mod unsubscribe;
 mod verify;
 
 pub use account::{Account, AccountError};
+pub use aggregate::{MAX_MESSAGES, MAX_PER_DESTINATION};
 pub use unsubscribe::unsubscribe_address;

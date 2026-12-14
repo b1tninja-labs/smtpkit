@@ -91,8 +91,9 @@ DNSSEC.
 
 ## Policies and reports
 
-Libraries with no I/O. **The server does not use them yet**: it fetches no policy and collects, reads and sends no
-report. None has been tried against another implementation.
+Libraries with no I/O. The server uses two: `smtpkit-dmarc-report`, to send DMARC aggregate reports about what
+arrives, and `smtpkit-feedback`, to read abuse reports; both only when configured (`docs/config.md`). It fetches no
+MTA-STS policy and sends no TLS report. None of them has been tried against another implementation.
 
 | Crate | What it does | Left to the caller |
 |---|---|---|
