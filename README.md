@@ -12,7 +12,9 @@ policy and report libraries have their own sections.
 
     cargo run -p smtpkit-server -- server.conf
 
-`docs/config.md` describes the settings file and `docs/store.md` where mail is put.
+`docs/config.md` describes the settings file and `docs/store.md` where mail is put. A program that uses the server as a
+library can supply its own store (`store::Delivery`), password check (`auth::Credentials`) and directory of addresses
+(`directory::Directory`).
 
 A list address can be given one-click unsubscription (RFC 8058): its mail goes out with a URI of its own for each
 recipient, DKIM signed. The server writes and reads the URI; answering it over HTTPS is the operator's part.

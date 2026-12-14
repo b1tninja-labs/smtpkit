@@ -1,5 +1,6 @@
 //! The sockets: listeners, one thread per connection, deadlines, and the calls into policy, limits, trace and store.
 
+use std::cell::Cell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use crate::Account;
 use crate::aggregate::{Outbox, Reporting, Seen};
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
 use crate::checks::{self, Assessment, Subject, assess, strip_claimed};
+use crate::directory::{Addresses, Directory, Resolution, SendAs};
 use crate::feedback::{self, Finding};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
@@ -22,7 +24,7 @@ use crate::report::{Action, Failed, Report};
 use crate::seal::Sealer;
 use crate::signing::Signers;
 use crate::spool::{Joined, Spool};
-use crate::store::{Delivery, StoreError};
+use crate::store::{Delivery, MAX_RECIPIENTS, StoreError};
 use crate::tls::{Identity, Received, Session, TlsError};
 use crate::tlsreport::TlsReporting;
 use crate::trace::{
@@ -102,6 +104,7 @@ impl StopHandle {
 struct Shared {
     settings: Settings,
     delivery: Arc<dyn Delivery>,
+    directory: Arc<dyn Directory>,
     stop: Arc<AtomicBool>,
     sequence: AtomicU64,
     identity: Option<Identity>,
@@ -175,6 +178,14 @@ impl Shared {
         config
     }
 
+    /// Who the local addresses belong to.
+    fn addresses(&self) -> Addresses<'_> {
+        Addresses {
+            policy: &self.settings.policy,
+            directory: &*self.directory,
+        }
+    }
+
     /// A name for one message, for the trace field and the log.
     fn next_id(&self, now: SystemTime) -> String {
         let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -214,6 +225,24 @@ impl Host {
         settings: Settings,
         delivery: Arc<dyn Delivery>,
         credentials: Option<Arc<dyn Credentials>>,
+    ) -> Result<Self, StartError> {
+        let directory = Arc::new(settings.policy.clone());
+        Self::bind_with_directory(settings, delivery, credentials, directory)
+    }
+
+    /// As [`bind_with`](Self::bind_with), asking `directory` who the local addresses belong to in place of the
+    /// `mailbox` and `alias` lines. The `domain` and `postmaster` lines still hold, and the addresses that other
+    /// settings name (`feedback`, `dmarc-report`, `tls-report`, `unsubscribe`) still have to be among the `mailbox`
+    /// and `alias` lines. [`crate::directory`] says what the server keeps for itself.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`].
+    pub fn bind_with_directory(
+        settings: Settings,
+        delivery: Arc<dyn Delivery>,
+        credentials: Option<Arc<dyn Credentials>>,
+        directory: Arc<dyn Directory>,
     ) -> Result<Self, StartError> {
         if settings.listen.is_empty() && settings.listen_lmtp.is_empty() {
             return Err(StartError::NoListener);
@@ -270,6 +299,7 @@ impl Host {
         let shared = Arc::new(Shared {
             settings,
             delivery,
+            directory,
             stop: Arc::new(AtomicBool::new(false)),
             sequence: AtomicU64::new(0),
             identity,
@@ -421,7 +451,7 @@ impl Host {
                 };
                 let outbox = Outbox {
                     hostname: shared.settings.hostname.as_str(),
-                    policy: &shared.settings.policy,
+                    addresses: shared.addresses(),
                     signers: &shared.signers,
                     relay,
                     delivery: &*shared.delivery,
@@ -448,7 +478,7 @@ impl Host {
                 };
                 let outbox = Outbox {
                     hostname: shared.settings.hostname.as_str(),
-                    policy: &shared.settings.policy,
+                    addresses: shared.addresses(),
                     signers: &shared.signers,
                     relay,
                     delivery: &*shared.delivery,
@@ -522,6 +552,8 @@ struct Connection<'a> {
     user: Option<Account>,
     /// The mailboxes of the transaction under way.
     accounts: Vec<Account>,
+    /// What each accepted local recipient resolved to. The directory is not asked twice about one.
+    resolved: Vec<(Recipient, Vec<Account>)>,
     /// Its recipients elsewhere, which are sent on.
     remote: Vec<String>,
     /// The message being received.
@@ -761,6 +793,7 @@ impl<'a> Connection<'a> {
             role,
             user: None,
             accounts: Vec::new(),
+            resolved: Vec::new(),
             remote: Vec::new(),
             message: None,
         }
@@ -783,13 +816,14 @@ impl<'a> Connection<'a> {
     fn answer(&mut self, server: &mut Server, event: Event, cipher: Option<&str>) {
         match event {
             Event::Mail(mail) => {
-                self.accounts.clear();
-                self.remote.clear();
-                if self.may_send_as(mail.from.as_ref()) {
+                self.forget_recipients();
+                match self.may_send_as(mail.from.as_ref()) {
                     // A decision is pending, so accepting cannot fail.
-                    let _ = server.accept();
-                } else {
-                    reject(server, 550, "5.7.1 Not your address");
+                    SendAs::Allowed => {
+                        let _ = server.accept();
+                    }
+                    SendAs::Refused => reject(server, 550, "5.7.1 Not your address"),
+                    SendAs::TryLater => reject(server, 451, TRY_ADDRESS_LATER),
                 }
             }
             Event::Recipient(to) => self.recipient(server, &to),
@@ -814,8 +848,7 @@ impl<'a> Connection<'a> {
                 if let Some(message) = self.message.take() {
                     self.received(server, &message, cipher);
                 }
-                self.accounts.clear();
-                self.remote.clear();
+                self.forget_recipients();
             }
             Event::MessageAbort => self.message = None,
             // The core offers `PLAIN` alone, and only on a submission listener inside TLS.
@@ -859,28 +892,67 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// A submitter sends as an address that delivers to their own mailbox, or with the null path of a report
-    /// (RFC 6409 section 6.1). Mail arriving from elsewhere may name anyone.
-    fn may_send_as(&self, from: Option<&Mailbox>) -> bool {
+    /// A submitter sends as an address the directory says is theirs (in the configuration file's table, one that
+    /// delivers to their own mailbox), or with the null path of a report (RFC 6409 section 6.1). Mail arriving from
+    /// elsewhere may name anyone.
+    fn may_send_as(&self, from: Option<&Mailbox>) -> SendAs {
         if !self.role.submission {
-            return true;
+            return SendAs::Allowed;
         }
         let Some(user) = &self.user else {
-            return false;
+            return SendAs::Refused;
         };
-        from.is_none_or(|from| {
-            let from = Recipient::Mailbox(from.clone());
-            self.shared.settings.policy.resolve(&from).as_ref() == Some(user)
+        from.map_or(SendAs::Allowed, |from| {
+            self.shared.addresses().may_send_as(
+                user,
+                &from.local_unquoted(),
+                from.domain().as_str(),
+            )
         })
     }
 
+    fn forget_recipients(&mut self) {
+        self.accounts.clear();
+        self.resolved.clear();
+        self.remote.clear();
+    }
+
+    /// The accounts an accepted recipient resolved to; none for one that is elsewhere.
+    fn accounts_of(&self, to: &Recipient) -> &[Account] {
+        self.resolved
+            .iter()
+            .find(|(known, _)| known == to)
+            .map_or(&[], |(_, accounts)| accounts)
+    }
+
     fn recipient(&mut self, server: &mut Server, to: &Recipient) {
-        if let Some(account) = self.shared.settings.policy.resolve(to) {
-            if !self.accounts.contains(&account) {
-                self.accounts.push(account);
-            }
-            let _ = server.accept();
-        } else if let Some(remote) = self.elsewhere(to) {
+        match self.shared.addresses().recipient(to) {
+            Resolution::Deliver(accounts) => self.local_recipient(server, to, accounts),
+            Resolution::TryLater => reject(server, 451, TRY_ADDRESS_LATER),
+            Resolution::Unknown => self.other_recipient(server, to),
+        }
+    }
+
+    /// Take a recipient that is delivered here, unless the transaction then has more mailboxes than one delivery
+    /// takes: 452, so that the client sends the rest in another (RFC 5321 section 4.5.3.1.10).
+    fn local_recipient(&mut self, server: &mut Server, to: &Recipient, accounts: Vec<Account>) {
+        let new: Vec<Account> = accounts
+            .iter()
+            .filter(|a| !self.accounts.contains(a))
+            .cloned()
+            .collect();
+        if self.accounts.len() + new.len() > MAX_RECIPIENTS {
+            reject(server, 452, "4.5.3 Too many recipients");
+            return;
+        }
+        self.accounts.extend(new);
+        self.resolved.push((to.clone(), accounts));
+        let _ = server.accept();
+    }
+
+    /// A recipient that is not delivered here: it is sent on, or refused.
+    fn other_recipient(&mut self, server: &mut Server, to: &Recipient) {
+        if let Some(remote) = self.elsewhere(to) {
             if !self.remote.contains(&remote) {
                 self.remote.push(remote);
             }
@@ -1162,26 +1234,31 @@ impl<'a> Connection<'a> {
         // An account named twice gets one copy, and both names the same answer.
         let mut done: Vec<(Account, bool)> = Vec::new();
         for to in &message.recipients {
-            let account = shared.settings.policy.resolve(to);
-            let stored = account.is_some_and(|account| {
-                if let Some((_, stored)) = done.iter().find(|(a, _)| *a == account) {
-                    return *stored;
-                }
+            let accounts = self.accounts_of(to);
+            let new: Vec<Account> = accounts
+                .iter()
+                .filter(|a| !done.iter().any(|(d, _)| d == *a))
+                .cloned()
+                .collect();
+            if !new.is_empty() {
                 let copy = Joined {
                     before: &[&trace, spool.head()],
                     file: spool.rest(),
                     after: &[],
                 };
-                let result =
-                    shared
-                        .delivery
-                        .deliver_from(std::slice::from_ref(&account), &copy, now);
+                let result = shared.delivery.deliver_from(&new, &copy, now);
                 if let Err(e) = &result {
-                    eprintln!("could not store {id} for {account}: {e}");
+                    for account in &new {
+                        eprintln!("could not store {id} for {account}: {e}");
+                    }
                 }
-                done.push((account, result.is_ok()));
-                result.is_ok()
-            });
+                done.extend(new.into_iter().map(|a| (a, result.is_ok())));
+            }
+            // A group is stored when every one of its mailboxes has the message.
+            let stored = !accounts.is_empty()
+                && accounts
+                    .iter()
+                    .all(|a| done.iter().any(|(d, ok)| d == a && *ok));
             let (code, text) = if stored {
                 (250, "2.0.0 OK")
             } else {
@@ -1216,7 +1293,7 @@ impl<'a> Connection<'a> {
             .recipients
             .iter()
             .zip(&message.recipient_dsn)
-            .filter(|(to, dsn)| dsn.on_success() && policy.resolve(to).is_some())
+            .filter(|(to, dsn)| dsn.on_success() && !self.accounts_of(to).is_empty())
             .map(|(to, dsn)| Failed {
                 recipient: to.to_string(),
                 status: "2.0.0".into(),
@@ -1278,7 +1355,6 @@ impl<'a> Connection<'a> {
 
     /// Say what a report that has arrived at the `feedback` address is worth. It has been delivered already.
     fn read_feedback(&self, spool: &Spool, signed: &[String], id: &str) {
-        let policy = &self.shared.settings.policy;
         let settings = &self.shared.settings.extras.feedback;
         let (false, Some(settings), Some(sealer)) =
             (self.role.submission, settings, &self.shared.sealer)
@@ -1286,8 +1362,11 @@ impl<'a> Connection<'a> {
             return;
         };
         let address = &settings.address;
-        let mailbox = policy.resolve_address(address.local(), address.domain());
-        if !mailbox.is_some_and(|m| self.accounts.contains(&m)) {
+        let found = self
+            .shared
+            .addresses()
+            .resolve(address.local(), address.domain());
+        if !may_have_arrived(&found, &self.accounts) {
             return;
         }
         if spool.len() > feedback::MAX_MESSAGE {
@@ -1335,15 +1414,20 @@ impl<'a> Connection<'a> {
             file: content.spool.rest(),
             after: &[],
         };
+        let unsaid = Cell::new(false);
         let own = |local: &str, domain: &str| {
-            self.shared
-                .settings
-                .policy
-                .resolve_address(local, domain)
-                .as_ref()
-                == Some(user)
+            let answer = self.shared.addresses().may_send_as(user, local, domain);
+            unsaid.set(answer == SendAs::TryLater);
+            answer == SendAs::Allowed
         };
-        self.shared.signers.sign(&message, now, own, oversigned)
+        let signed = self.shared.signers.sign(&message, now, own, oversigned);
+        // Neither sent unsigned nor refused for good on an answer that was not given.
+        if unsaid.get() {
+            return Err(io::Error::other(
+                "the directory cannot say whose the From address is",
+            ));
+        }
+        signed
     }
 
     /// The names under which only this host may report authentication results.
@@ -1442,9 +1526,67 @@ impl<'a> Connection<'a> {
     }
 }
 
+/// The reply while the directory cannot answer (RFC 3463 section 3.5, `X.4.3`).
+const TRY_ADDRESS_LATER: &str = "4.4.3 Cannot look the address up, try later";
+
+/// Whether a message stored for `accounts` may have arrived at an address the directory says this of. While it cannot
+/// say, it may have: reading it as a feedback report only writes a log line.
+fn may_have_arrived(found: &Resolution, accounts: &[Account]) -> bool {
+    match found {
+        Resolution::Deliver(found) => found.iter().any(|a| accounts.contains(a)),
+        Resolution::TryLater => true,
+        Resolution::Unknown => false,
+    }
+}
+
 fn reject(server: &mut Server, code: u16, text: &str) {
     if let Ok(reply) = Reply::new(code, text) {
         // Without a pending decision there is nothing to refuse.
         let _ = server.reject(&reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory::Directory;
+
+    /// A directory that answers one thing of every address.
+    struct Says(Resolution);
+
+    impl Directory for Says {
+        fn resolve(&self, _: &str, _: &str) -> Resolution {
+            self.0.clone()
+        }
+
+        fn may_send_as(&self, _: &Account, _: &str, _: &str) -> SendAs {
+            SendAs::Refused
+        }
+    }
+
+    #[test]
+    fn a_report_address_that_cannot_be_looked_up_does_not_hide_a_report() {
+        let settings = Settings::parse(
+            "hostname mx.example.org\nlisten 127.0.0.1:0\nstore s\ndomain example.org\n\
+             mailbox alice@example.org\npostmaster alice@example.org\n",
+        )
+        .unwrap();
+        let alice = Account::new("alice", "example.org").unwrap();
+        let bob = Account::new("bob", "example.org").unwrap();
+        let here = std::slice::from_ref(&alice);
+        for (says, read) in [
+            (Resolution::Deliver(vec![bob.clone(), alice.clone()]), true),
+            (Resolution::Deliver(vec![bob]), false),
+            (Resolution::Unknown, false),
+            (Resolution::TryLater, true),
+        ] {
+            let directory = Says(says.clone());
+            let addresses = Addresses {
+                policy: &settings.policy,
+                directory: &directory,
+            };
+            let found = addresses.resolve("abuse", "example.org");
+            assert_eq!(may_have_arrived(&found, here), read, "{says:?}");
+        }
     }
 }

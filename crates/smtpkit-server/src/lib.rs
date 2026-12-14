@@ -6,6 +6,7 @@ pub mod auth;
 mod checks;
 mod dane;
 mod direct;
+pub mod directory;
 pub mod driver;
 mod durable;
 pub mod extras;

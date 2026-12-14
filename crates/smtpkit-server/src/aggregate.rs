@@ -31,12 +31,12 @@ use smtpkit_lookup::Lookup;
 
 use crate::Account;
 use crate::checks::dkim_result;
-use crate::policy::Policy;
+use crate::directory::{Addresses, Resolution};
 use crate::queue::{Envelope, MAX_QUEUED, Queued};
 use crate::relay::Relay;
 use crate::signing::Signers;
 use crate::spool::Joined;
-use crate::store::Delivery;
+use crate::store::{Delivery, MAX_RECIPIENTS};
 
 /// A reporting period: a UTC day.
 const PERIOD: u64 = 86_400;
@@ -109,7 +109,7 @@ impl Sent {
 /// Where a finished report goes, and as whom.
 pub(crate) struct Outbox<'a> {
     pub hostname: &'a str,
-    pub policy: &'a Policy,
+    pub addresses: Addresses<'a>,
     pub signers: &'a Signers,
     pub relay: &'a Relay,
     pub delivery: &'a dyn Delivery,
@@ -484,19 +484,35 @@ pub(crate) fn send_report(
     let Ok(Some(Ok(signature))) = outbox.signers.sign(&whole, now, own, oversigned) else {
         return Err("it could not be signed".into());
     };
-    let (here, elsewhere): (Vec<&Address>, Vec<&Address>) =
-        to.iter().partition(|a| outbox.policy.serves(a.domain()));
-    let mailboxes: Vec<Account> = here
+    let (here, elsewhere): (Vec<&Address>, Vec<&Address>) = to
         .iter()
-        .filter_map(|a| {
-            let (local, domain) = a.as_str().split_once('@')?;
-            outbox.policy.resolve_address(local, domain)
-        })
-        .collect();
-    if !mailboxes.is_empty() {
-        let return_path = format!("Return-Path: <{from}>\r\n");
-        let parts: [&[u8]; 3] = [return_path.as_bytes(), signature.as_bytes(), &message];
-        if let Err(e) = outbox.delivery.deliver(&mailboxes, &parts, now) {
+        .partition(|a| outbox.addresses.policy.serves(a.domain()));
+    let mut mailboxes: Vec<Account> = Vec::new();
+    for address in here {
+        let Some((local, domain)) = address.as_str().split_once('@') else {
+            continue;
+        };
+        let found = match outbox.addresses.resolve(local, domain) {
+            Resolution::Deliver(found) => found,
+            // A report is made once: the postmaster has it rather than nobody.
+            Resolution::TryLater => {
+                eprintln!(
+                    "report {id}: an address here cannot be looked up, so the postmaster gets it"
+                );
+                vec![outbox.addresses.policy.postmaster().clone()]
+            }
+            Resolution::Unknown => continue,
+        };
+        for account in found {
+            if !mailboxes.contains(&account) {
+                mailboxes.push(account);
+            }
+        }
+    }
+    let return_path = format!("Return-Path: <{from}>\r\n");
+    let parts: [&[u8]; 3] = [return_path.as_bytes(), signature.as_bytes(), &message];
+    for some in mailboxes.chunks(MAX_RECIPIENTS) {
+        if let Err(e) = outbox.delivery.deliver(some, &parts, now) {
             eprintln!("report {id} not delivered here: {e}");
         }
     }

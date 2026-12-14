@@ -95,6 +95,9 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory: on port 25 with every check, submission with signing, LMTP, local delivery, sending on, and a report that returns the message. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit-server/tests/memory.rs::memory_for_a_message_does_not_grow_with_the_message` |
 | [ok] | `smtp.host.stream.refused`: a message refused after part of it has been written down (size, line ends, disk) delivers and leaves nothing. | RFC 5321 §4.2.5, §6.1 | `crates/smtpkit-server/tests/stream.rs::a_late_refusal_delivers_and_leaves_nothing` |
 | [ok] | `smtp.host.stream.header`: the header section, which is held in memory, may be at most 1 MiB; a longer one is refused. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit-server/tests/stream.rs::a_header_section_over_a_mebibyte_is_refused` |
+| [ok] | `smtp.host.directory`: a program supplies who the local addresses belong to (`Directory`), the table of the configuration file being one implementation; none can drop postmaster. | RFC 5321 §4.5.1 | `crates/smtpkit-server/tests/directory.rs::no_directory_can_drop_the_postmaster` |
+| [ok] | `smtp.host.directory.later`: an address that cannot be looked up is answered 451, never as unknown. | RFC 5321 §4.3.2; RFC 3463 §3.5 | `crates/smtpkit-server/tests/directory.rs::an_address_that_cannot_be_looked_up_is_tried_again_and_never_unknown` |
+| [ok] | `smtp.host.directory.many`: an address is at most 100 mailboxes and a transaction at most 1000, answered 452 beyond. | RFC 5321 §4.5.3.1.10 | `crates/smtpkit-server/tests/directory.rs::a_transaction_takes_no_more_mailboxes_than_one_delivery` |
 
 ## Direct delivery
 

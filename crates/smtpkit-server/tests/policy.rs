@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 use smtpkit::{Config, Domain, Event, Mailbox, Recipient, Server};
+use smtpkit_server::Account;
+use smtpkit_server::directory::{Directory, Resolution, SendAs};
 use smtpkit_server::policy::{Policy, Problem, Settings, SettingsError};
 
 /// The example of `docs/config.md`.
@@ -48,6 +50,27 @@ fn local_recipients_and_aliases_resolve() {
         resolve(&p, "sales@example.org").as_deref(),
         Some("bob@example.org")
     );
+}
+
+#[test]
+fn the_table_is_a_directory() {
+    let p = settings().policy;
+    let account = |local| Account::new(local, "example.org").unwrap();
+    let (alice, bob) = (account("alice"), account("bob"));
+    let resolve = |local| Directory::resolve(&p, local, "example.org");
+    assert_eq!(resolve("SALES"), Resolution::Deliver(vec![bob.clone()]));
+    assert_eq!(
+        resolve("postmaster"),
+        Resolution::Deliver(vec![alice.clone()])
+    );
+    assert_eq!(resolve("nobody"), Resolution::Unknown);
+    for (user, local, answer) in [
+        (&bob, "sales", SendAs::Allowed),
+        (&alice, "sales", SendAs::Refused),
+        (&alice, "nobody", SendAs::Refused),
+    ] {
+        assert_eq!(p.may_send_as(user, local, "example.org"), answer, "{local}");
+    }
 }
 
 #[test]

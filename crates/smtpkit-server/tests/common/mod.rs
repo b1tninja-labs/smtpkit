@@ -137,6 +137,7 @@ impl Secured {
     }
 }
 
+#[allow(dead_code)] // Not every test binary offers STARTTLS.
 pub fn start_tls(address: SocketAddr) -> Secured {
     let mut stream = connect(address);
     assert!(clear_reply(&mut stream).starts_with("220 "));

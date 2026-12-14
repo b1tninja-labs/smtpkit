@@ -616,6 +616,31 @@ Every local domain accepts `postmaster` (RFC 5321 section 4.5.1). A domain deliv
 mailbox or alias when it has one, and otherwise to the mailbox of the `postmaster` line. The recipient
 `<Postmaster>`, without a domain, always goes to the `postmaster` line.
 
+## A program's own directory
+
+The `smtpkit-server` program delivers by the `mailbox` and `alias` lines. A program built on the library can answer
+who an address belongs to itself: it implements `directory::Directory` and binds with `Host::bind_with_directory`.
+The table of this file is the server's own implementation of that trait.
+
+- The directory is asked about each recipient of a local domain, and, for a submitter, whether they may send as an
+  address (the envelope sender, and `From` before it is signed). It is given the local part without its quoting, in the
+  case the client wrote, and the domain in lower case A-labels. A stranger chose the local part.
+- An address is one mailbox or a group of at most 100. It can also be unknown (refused for good), or one that cannot be
+  looked up now: `451 4.4.3` at `MAIL` and `RCPT`, and `451` for a message whose `From` cannot be judged. An answer of
+  no mailbox, or of more than 100, counts as that too.
+- A transaction holds at most 1000 mailboxes, the most one delivery takes; the recipient that would pass that is
+  answered `452 4.5.3`.
+- Over LMTP a group answers `250` only when every one of its mailboxes has the message. A retry then gives those that
+  already had it a second copy.
+- What stays with the server: only the `domain` lines name local domains; `<Postmaster>` goes to the `postmaster` line;
+  and `postmaster` at a local domain goes there too unless the directory names mailboxes for it.
+- A report this server makes for an address here that cannot be looked up is put in the `postmaster` mailbox.
+- The `postmaster`, `feedback`, `dmarc-report`, `tls-report` and `unsubscribe` lines still have to name addresses of
+  the `mailbox` and `alias` lines. A `users` file read by `Host::bind` is checked against the `mailbox` lines;
+  `bind_with_directory` reads none, and the program passes its own credentials.
+- The calls are made on the thread of a connection and the server sets no deadline on them: a directory that asks
+  another host bounds that itself and answers that it cannot say.
+
 ## What is refused
 
 Every other recipient, except those an authenticated submitter names when a smarthost or `direct on` is configured.

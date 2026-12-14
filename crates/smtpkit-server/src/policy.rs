@@ -1,5 +1,7 @@
 //! The configuration file, and who the server accepts mail for.
 //!
+//! [`Policy`] is the server's own [`Directory`]; a program may supply another (see [`crate::directory`]).
+//!
 //! The format is described in `docs/config.md`.
 //!
 //! **Case.** RFC 5321 section 2.4 makes a local part case sensitive and section 4.1.2 asks a receiving host not to
@@ -20,6 +22,7 @@ use smtpkit::{Domain, Recipient};
 use smtpkit_lookup::ascii_form;
 
 use crate::Account;
+use crate::directory::{Directory, Resolution, SendAs};
 use crate::extras::{self, Extras};
 use crate::limits::LimitsConfig;
 
@@ -246,6 +249,22 @@ impl Policy {
         }
         (wanted.local() == "postmaster" && self.domains.contains(wanted.domain()))
             .then(|| self.postmaster.clone())
+    }
+}
+
+/// The routing table of the configuration file: each mailbox to itself, each alias to its mailbox.
+impl Directory for Policy {
+    fn resolve(&self, local: &str, domain: &str) -> Resolution {
+        self.resolve_address(local, domain)
+            .map_or(Resolution::Unknown, |a| Resolution::Deliver(vec![a]))
+    }
+
+    fn may_send_as(&self, user: &Account, local: &str, domain: &str) -> SendAs {
+        if self.resolve_address(local, domain).as_ref() == Some(user) {
+            SendAs::Allowed
+        } else {
+            SendAs::Refused
+        }
     }
 }
 

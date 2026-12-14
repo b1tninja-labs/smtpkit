@@ -22,9 +22,10 @@ use smtpkit::{base64_decode, base64_encode};
 use smtpkit_dkim::{SignOptions, VerifyOptions, sign, verify};
 use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
-use smtpkit_server::auth::users_line;
+use smtpkit_server::auth::{Users, users_line};
+use smtpkit_server::directory::{Directory, Resolution, SendAs};
 use smtpkit_server::driver::{Host, StartError, StopHandle};
-use smtpkit_server::policy::{Problem, Settings};
+use smtpkit_server::policy::{Policy, Problem, Settings};
 use smtpkit_server::queue::Queue;
 use smtpkit_server::store::DirStore;
 use smtpkit_server::unsubscribe_address;
@@ -629,6 +630,74 @@ fn what_arrives_is_reported_to_the_domains_that_ask() {
     let sent = far.delivered("remote.example", "carol").len() - 1;
     assert_eq!(sent + near.queued().len(), 1);
     assert_eq!(far.delivered("remote.example", "dan"), Vec::<String>::new());
+}
+
+/// The configuration file's table, except that `reports@` cannot be looked up.
+struct ReportsDown(Policy);
+
+impl Directory for ReportsDown {
+    fn resolve(&self, local: &str, domain: &str) -> Resolution {
+        if local == "reports" {
+            return Resolution::TryLater;
+        }
+        Directory::resolve(&self.0, local, domain)
+    }
+
+    fn may_send_as(&self, user: &Account, local: &str, domain: &str) -> SendAs {
+        self.0.may_send_as(user, local, domain)
+    }
+}
+
+#[test]
+fn a_report_for_an_address_here_that_cannot_be_looked_up_goes_to_the_postmaster() {
+    let dns = dns::Server::zones(vec![
+        dns::zone(
+            "test",
+            &[txt(
+                "_dmarc.lab.test",
+                "v=DMARC1; p=none; rua=mailto:reports@example.org",
+            )],
+        ),
+        dns::zone(
+            "org",
+            &[txt("lab.test._report._dmarc.example.org", "v=DMARC1")],
+        ),
+    ]);
+    let near = Scratch::new();
+    // No report leaves: nothing has to listen where the smarthost would be.
+    let extra = format!(
+        "resolver {}
+dmarc-report news@example.org
+",
+        dns.address
+    );
+    let settings = Settings::parse(&sender_text(&near.0, 1, &extra)).unwrap();
+    let users = std::fs::read_to_string(near.0.join("users")).unwrap();
+    let directory = Arc::new(ReportsDown(settings.policy.clone()));
+    let host = Host::bind_with_directory(
+        settings,
+        Arc::new(DirStore::open(near.0.clone()).unwrap()),
+        Some(Arc::new(Users::parse(&users).unwrap())),
+        directory,
+    )
+    .unwrap();
+    let reports = host.report_handle().unwrap();
+    let server = Running::run(host);
+
+    let message = "From: <x@lab.test>\r\nSubject: s\r\n\r\nbody\r\n";
+    send_in_clear(
+        server.addresses[0],
+        "x@lab.test",
+        "alice@example.org",
+        message,
+        "250",
+    );
+    reports.send_now();
+    until("report", || {
+        near.delivered("example.org", "alice")
+            .iter()
+            .any(|m| m.contains("Subject: Report Domain: lab.test"))
+    });
 }
 
 #[test]
