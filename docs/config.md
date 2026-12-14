@@ -424,6 +424,36 @@ A reporter that strips unknown header fields from what it quotes cannot be check
 are reports about mail sent before this was configured, or under another `seal-key`. A message over 1 MiB is
 delivered without being read as a report, and LMTP and submission are not looked at.
 
+## TLS reports
+
+```text
+direct on
+dkim example.org sel /etc/smtpkit/dkim.pem
+alias tlsrpt@example.org alice@example.org
+tls-report tlsrpt@example.org
+```
+
+`tls-report` is the address reports are sent from (RFC 8460). It needs `direct on` (only sessions with recipients'
+exchangers are reported, not those with a smarthost), a mailbox here to deliver to, and a `dkim` key for its domain.
+Publish that key's record without a service type that excludes `tlsrpt`: `s=tlsrpt`, or none.
+
+**Counted**: for each recipient domain, every session of direct delivery that reached a verdict on TLS, under the
+`TLSA` records, else the MTA-STS policy, else no policy: success, or why it failed (no `STARTTLS`, a certificate that
+would not do, a failed handshake, a policy that could not be fetched, a `TLSA` question that failed). Connections that
+could not be made are left out. Kept: names and addresses of exchangers, policies and results, in memory, for at most
+1000 domains a day. No mail address, subject or content is kept or sent. A server that is stopped sends what it has
+counted; one that dies loses it.
+
+**Sent**: within four hours after each UTC day ends, to each domain whose `_smtp._tls` record names a destination.
+
+- `mailto:` goes through the queue like other mail, DKIM signed. It is delivered **whatever the destination's MTA-STS
+  policy or `TLSA` records say**, with TLS where offered, as the RFC requires; its session is not counted.
+- `https:` is one `POST` of the compressed report, to addresses delivery may use (`direct-private`), over TLS verified
+  against `relay-ca` (revocation is not asked about), following no redirect. A failure is tried again, after 1, 2, 4
+  and 8 hours; what waits is lost with the server.
+- No day sends to more than 1000 destinations, or to more than 50 of one destination domain or host, and nothing is
+  queued while the queue holds 5000 messages or more.
+
 ## DMARC aggregate reports
 
 ```text
@@ -538,6 +568,7 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `seal-key` | file of 64 hexadecimal digits, the rest of the line | once, with `unsubscribe` or `feedback` | none |
 | `feedback` | the local address abuse reports arrive at | once; needs `resolver`, `relay-host` or `direct on`, `seal-key` and `feedback-reporter` | none: reports are only mail |
 | `feedback-reporter` | a domain whose signed reports count, subdomains included | with `feedback`, at most 64 | |
+| `tls-report` | the local address TLS reports are sent from | once; needs `direct on` and a `dkim` key for its domain | none: no reports |
 | `dmarc-report` | the local address DMARC aggregate reports are sent from | once; needs `resolver`, `relay-host` or `direct on`, and a `dkim` key for its domain | none: no reports |
 | `unsubscribe` | a list address and the `https://` prefix of its unsubscription URIs, at most 200 characters | once an address, at most 64; needs a `dkim` key for its domain | none |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |

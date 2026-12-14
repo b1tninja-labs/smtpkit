@@ -4,6 +4,7 @@
 mod common;
 #[path = "../../smtpkit-resolver/tests/common/mod.rs"]
 mod dns;
+mod inflate;
 mod pki;
 mod world;
 
@@ -260,6 +261,48 @@ fn without_dane_on_no_answer_is_taken_for_validated() {
     until("report", || near.reports().len() == 1);
     assert!(near.reports()[0].contains("Status: 5.7.30\r\n"));
     assert_eq!(far.delivered("far.lab.test", "carol").len(), 1);
+}
+
+#[test]
+fn a_mismatch_is_reported_under_the_tlsa_policy() {
+    let certificates = Certificates::new();
+    let (near, far) = (Scratch::new(), Scratch::new());
+    let other = certificates.exchanger(&far, "leaf.pem");
+    let port = other.addresses[0].port();
+    let mut signed = zone(port, &[wrong()]);
+    signed.records.push(dns::record(
+        "_smtp._tls.far.lab.test",
+        Rdata::Txt(vec![b"v=TLSRPTv1; rua=mailto:alice@example.org".to_vec()]),
+    ));
+    let dns = resolver(signed);
+    let extra = format!(
+        "{DANE}dkim example.org sel {}\ntls-report alice@example.org\n",
+        common::data("throwaway-dkim-key.pem")
+    );
+    let sender = sender(&near, &dns, port, &extra);
+    submit(&sender, &["carol@far.lab.test"]);
+    waiting(&near);
+    sender.reports.as_ref().unwrap().send_now();
+    until("report", || near.reports().len() == 1);
+    let report = &near.reports()[0];
+    let (_, attachment) = report
+        .split_once("Content-Type: application/tlsrpt+gzip")
+        .unwrap();
+    let (_, body) = attachment.split_once("\r\n\r\n").unwrap();
+    let encoded: String = body
+        .split("\r\n")
+        .take_while(|line| !line.starts_with("--"))
+        .collect();
+    let packed = smtpkit::base64_decode(encoded.as_bytes()).unwrap();
+    let json = String::from_utf8(inflate::gunzip(&packed)).unwrap();
+    for wanted in [
+        "\"policy-type\":\"tlsa\"",
+        "\"3 1 1 0707",
+        "\"result-type\":\"certificate-not-trusted\"",
+        "\"total-failure-session-count\":1",
+    ] {
+        assert!(json.contains(wanted), "{wanted} not in {json}");
+    }
 }
 
 /// The message is held from a peer without TLS, which is told nothing of it.

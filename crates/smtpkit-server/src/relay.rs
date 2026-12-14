@@ -41,6 +41,7 @@ use smtpkit::{
     RcptDsn, Recipient, Reply, Return, Stage, TlsPolicy,
 };
 use smtpkit_lookup::ascii_form;
+use tlskit::Alert;
 use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
 
@@ -53,6 +54,7 @@ use crate::report::{Action, Failed, MAX_HEADERS, Report};
 use crate::revocation::{Checker, Finding};
 use crate::spool::{self, Joined};
 use crate::store::Delivery;
+use crate::tlsreport::{Https, QUEUE_PREFIX, TlsReporting};
 use crate::verify::{Anchors, Judged, Verifier};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,6 +118,8 @@ pub(crate) struct Site {
     pub stop: Arc<AtomicBool>,
     /// The addresses this server listens on, so that it can tell when it is about to send to itself.
     pub listening: Vec<SocketAddr>,
+    /// Present when TLS reports are made.
+    pub reports: Option<Arc<TlsReporting>>,
 }
 
 /// What an attempt ended with, for the reports.
@@ -146,6 +150,8 @@ pub(crate) struct Attempt {
     pub(crate) tls_begun: bool,
     /// The connection got inside TLS.
     pub(crate) secured: bool,
+    /// Why the certificate was not accepted, whether or not that ended the session.
+    pub(crate) certificate: Option<Alert>,
     /// Some of the message has been sent: another server is not tried, or two might take it.
     pub(crate) sent: bool,
     /// It failed in a way that any other message to the destination would fail too.
@@ -423,13 +429,14 @@ impl Relay {
         // Read a piece at a time, as often as it is needed.
         let content = self.queue.open_message(id)?;
         let mut note = None;
+        let report = id.starts_with(QUEUE_PREFIX);
         for (destination, members) in self.groups(&envelope) {
             let mut part = envelope.clone();
             part.recipients.retain(|r| members.contains(&r.address));
             let left_alone = lock(state)
                 .down
                 .get(&destination)
-                .filter(|(until, _)| Instant::now() < *until)
+                .filter(|(until, _)| !report && Instant::now() < *until)
                 .map(|(_, note)| note.clone());
             let mut attempt = if let Some(why) = left_alone {
                 // No connection: the recipients wait, and expire, as if this attempt had failed.
@@ -440,10 +447,12 @@ impl Relay {
                 }
             } else {
                 // Told to stop in the middle: nothing is known of these, so nothing changes.
-                let Some(attempt) = self.attempt(site, &destination, &part, &content) else {
+                let Some(attempt) = self.attempt(site, &destination, &part, &content, report)
+                else {
                     return Ok(());
                 };
-                if attempt.unreachable {
+                // A report is delivered by other rules: what became of it says nothing about other mail.
+                if attempt.unreachable && !report {
                     let until = Instant::now() + self.settings.retry;
                     lock(state)
                         .down
@@ -647,6 +656,14 @@ impl Relay {
         Ok(())
     }
 
+    /// What TLS reports are posted with, when mail goes to the recipients' exchangers.
+    pub(crate) fn https(&self) -> Option<Https> {
+        match &self.way {
+            Way::Direct(direct) => Some(direct.https(self.anchors.clone())),
+            Way::Smarthost(..) => None,
+        }
+    }
+
     /// How certificates that have to be verified are asked about.
     pub(crate) fn revocation(&self) -> &Checker {
         &self.revocation
@@ -659,12 +676,15 @@ impl Relay {
         destination: &str,
         envelope: &Envelope,
         content: &File,
+        report: bool,
     ) -> Option<Attempt> {
         match &self.way {
             Way::Smarthost(smarthost, login) => {
                 self.through(site, smarthost, login.as_ref(), envelope, content)
             }
-            Way::Direct(direct) => direct.deliver(self, site, destination, envelope, content),
+            Way::Direct(direct) => {
+                direct.deliver(self, site, destination, envelope, content, report)
+            }
         }
     }
 
@@ -935,6 +955,9 @@ impl Relay {
                     let handled = session.handle_input(&buffer[..n]);
                     // Handshake flights, or the alert that says why not.
                     let sent = write_by(&mut stream, &session.take_output(), deadline);
+                    if attempt.certificate.is_none() {
+                        attempt.certificate = refusal(&judged);
+                    }
                     handled.map_err(|e| {
                         let note = format!("TLS: {e}");
                         if secured {
@@ -1015,6 +1038,12 @@ impl Relay {
             sent.map_err(network)?;
         }
     }
+}
+
+/// What the certificate was refused for, when it was.
+fn refusal(judged: &Judged) -> Option<Alert> {
+    let held = judged.lock().unwrap_or_else(PoisonError::into_inner);
+    held.as_ref().and_then(|r| r.as_ref().err().copied())
 }
 
 /// The name a server greets with, empty when there is none, once `line` holds its first line or as much as is looked

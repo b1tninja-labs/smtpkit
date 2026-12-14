@@ -92,10 +92,10 @@ DNSSEC; with `dane on` the server believes what a validating resolver on the sam
 
 ## Policies and reports
 
-Libraries with no I/O. The server uses three: `smtpkit-dmarc-report`, to send DMARC aggregate reports about what
-arrives, `smtpkit-feedback`, to read abuse reports, and `smtpkit-mtasts`, to honour policies when delivering
-directly; each only when configured (`docs/config.md`). It sends no TLS report. None of them has been tried against
-another implementation.
+Libraries with no I/O. The server uses four: `smtpkit-dmarc-report`, to send DMARC aggregate reports about what
+arrives, `smtpkit-feedback`, to read abuse reports, `smtpkit-mtasts`, to honour policies when delivering directly,
+and `smtpkit-tlsrpt`, to report on the TLS of those deliveries; each only when configured (`docs/config.md`). None of
+them has been tried against another implementation.
 
 | Crate | What it does | Left to the caller |
 |---|---|---|

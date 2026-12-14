@@ -168,6 +168,7 @@ dependencies = [
  "smtpkit-mtasts",
  "smtpkit-resolver",
  "smtpkit-spf",
+ "smtpkit-tlsrpt",
  "tlskit",
  "tlskit-io",
  "tlskit-pki",

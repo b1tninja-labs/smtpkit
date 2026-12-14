@@ -50,7 +50,7 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 |---|---|---|---|
 | 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; `smtpkit-server` fetches over DNS and HTTPS, checks the certificates and asks `Client` for `TlsPolicy::Required` |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395) | `smtpkit-server` applies it in direct delivery with the `AD` bit of a resolver on loopback; it validates nothing itself |
-| 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; counting sessions, signing and sending belong to the delivery agent |
+| 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; `smtpkit-server` counts the sessions of direct delivery, signs and sends |
 
 ## Read for DANE (2026-12-13)
 
@@ -264,6 +264,12 @@ the endpoint); held 5889 and 6241; reported 8303; rejected 8582.
 | 3339 | §5.6 | the report's date and time |
 | 7493 | §2 | I-JSON: UTF-8, no noncharacter, the range of numbers |
 | 8259 | §7 (verified erratum 5318) | escaping in strings |
+
+In `smtpkit-server` (also §4.1 to §4.3 and §5.3 to §5.6): reports go out within four hours of the day's end; `https`
+destinations are verified, though §3 allows ignoring certificate errors; `dane-required` does not arise, `tlsa-invalid`
+is for records none of which is usable, and an expired certificate is reported as `certificate-not-trusted`.
+`sending-mta-ip` and `receiving-mx-helo` are left out. Retries of §5.5 are for `https`; a report by mail is retried as
+the queue retries mail.
 
 Choices where the text leaves room: `mx-host` is written as an array, as §4.4 says it is (appendix B shows a string,
 held erratum 6241); the report covers the caller's two seconds inclusive; a destination with an unencoded `!` is passed

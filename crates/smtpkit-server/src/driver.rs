@@ -24,6 +24,7 @@ use crate::signing::Signers;
 use crate::spool::{Joined, Spool};
 use crate::store::{Delivery, StoreError};
 use crate::tls::{Identity, Received, Session, TlsError};
+use crate::tlsreport::TlsReporting;
 use crate::trace::{
     TraceInfo, missing_message_id, received_field, too_many_hops, trace_fields, unqualified_address,
 };
@@ -110,19 +111,26 @@ struct Shared {
     sealer: Option<Sealer>,
     /// Present when DMARC aggregate reports are sent.
     reporting: Option<Arc<Reporting>>,
+    /// Present when TLS reports are sent.
+    tls_reporting: Option<Arc<TlsReporting>>,
     /// Cloned for each message that is checked.
     resolver: Option<StubResolver>,
 }
 
-/// Asks a running [`Host`] that sends DMARC aggregate reports to send what it has counted now rather than at the end
-/// of the day.
+/// Asks a running [`Host`] that sends aggregate reports, DMARC or TLS, to send what it has counted now rather than at
+/// the end of the day.
 #[derive(Clone)]
-pub struct ReportHandle(Arc<Reporting>);
+pub struct ReportHandle(Option<Arc<Reporting>>, Option<Arc<TlsReporting>>);
 
 impl ReportHandle {
     /// Send what has been counted.
     pub fn send_now(&self) {
-        self.0.send_now();
+        if let Some(reporting) = &self.0 {
+            reporting.send_now();
+        }
+        if let Some(reporting) = &self.1 {
+            reporting.send_now();
+        }
     }
 }
 
@@ -253,6 +261,11 @@ impl Host {
             .dmarc_report
             .clone()
             .map(|from| Arc::new(Reporting::new(from, SystemTime::now())));
+        let tls_reporting = settings
+            .extras
+            .tls_report
+            .clone()
+            .map(|from| Arc::new(TlsReporting::new(from, SystemTime::now())));
         let limiter = Limiter::new(settings.limits.clone());
         let shared = Arc::new(Shared {
             settings,
@@ -265,6 +278,7 @@ impl Host {
             signers,
             sealer,
             reporting,
+            tls_reporting,
             resolver,
         });
         let settings = &shared.settings;
@@ -318,10 +332,12 @@ impl Host {
         StopHandle(Arc::clone(&self.shared.stop))
     }
 
-    /// A handle that has DMARC aggregate reports sent early; `None` where none are sent.
+    /// A handle that has aggregate reports sent early; `None` where none are sent.
     #[must_use]
     pub fn report_handle(&self) -> Option<ReportHandle> {
-        self.shared.reporting.clone().map(ReportHandle)
+        let dmarc = self.shared.reporting.clone();
+        let tls = self.shared.tls_reporting.clone();
+        (dmarc.is_some() || tls.is_some()).then_some(ReportHandle(dmarc, tls))
     }
 
     /// Accept and serve until stopped, then wait for the open connections to end.
@@ -329,6 +345,7 @@ impl Host {
         let mut threads: Vec<JoinHandle<()>> = Vec::new();
         let sender = self.start_sender();
         let reporter = self.start_reporter();
+        let tls_reporter = self.start_tls_reporter();
         while !self.shared.stop.load(Ordering::SeqCst) {
             let mut idle = true;
             for (listener, role) in &self.listeners {
@@ -355,6 +372,12 @@ impl Host {
         if let Some(reporting) = &self.shared.reporting {
             reporting.finish();
         }
+        if let Some(reporting) = &self.shared.tls_reporting {
+            reporting.finish();
+        }
+        if let Some(reporter) = tls_reporter {
+            let _ = reporter.join();
+        }
         if let Some(reporter) = reporter {
             let _ = reporter.join();
         }
@@ -373,6 +396,7 @@ impl Host {
             delivery: Arc::clone(&self.shared.delivery),
             stop: Arc::clone(&self.shared.stop),
             listening: self.local_addrs().unwrap_or_default(),
+            reports: self.shared.tls_reporting.clone(),
         };
         thread::Builder::new()
             .name("smtp-relay".into())
@@ -405,6 +429,33 @@ impl Host {
                 reporting.run(&outbox, || checks::bounded(resolver.clone(), checks.budget));
             })
             .map_err(|e| eprintln!("cannot start the reporting thread: {e}"))
+            .ok()
+    }
+
+    /// The thread that sends the TLS reports, when they are sent.
+    fn start_tls_reporter(&self) -> Option<JoinHandle<()>> {
+        let shared = Arc::clone(&self.shared);
+        let reporting = Arc::clone(shared.tls_reporting.as_ref()?);
+        thread::Builder::new()
+            .name("smtp-tlsrpt".into())
+            .spawn(move || {
+                // The settings require direct delivery.
+                let Some(relay) = &shared.relay else {
+                    return;
+                };
+                let Some(https) = relay.https() else {
+                    return;
+                };
+                let outbox = Outbox {
+                    hostname: shared.settings.hostname.as_str(),
+                    policy: &shared.settings.policy,
+                    signers: &shared.signers,
+                    relay,
+                    delivery: &*shared.delivery,
+                };
+                reporting.run(&outbox, &https);
+            })
+            .map_err(|e| eprintln!("cannot start the TLS reporting thread: {e}"))
             .ok()
     }
 

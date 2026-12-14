@@ -561,7 +561,8 @@ impl Draft {
                 }
             }
             "direct-address" => self.relay.line(key, value)?,
-            "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" | "dmarc-report" => {
+            "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" | "dmarc-report"
+            | "tls-report" => {
                 self.extras.line(number, key, value)?;
             }
             _ => self.single(number, key, value)?,
@@ -727,7 +728,15 @@ impl Draft {
         let signed = |domain: &str| self.dkim.iter().any(|(_, k)| k.domain == domain);
         let extras = self
             .extras
-            .finish(delivers, signed, relay.is_some(), checks.is_some())
+            .finish(
+                delivers,
+                signed,
+                relay.is_some(),
+                relay
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.route, Route::Direct(_))),
+                checks.is_some(),
+            )
             .map_err(|(line, problem)| SettingsError { line, problem })?;
 
         Ok(Settings {

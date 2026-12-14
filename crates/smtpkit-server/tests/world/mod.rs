@@ -16,7 +16,7 @@ use dnskit::wire::Rdata;
 use smtpkit::base64_encode;
 use smtpkit_server::Account;
 use smtpkit_server::auth::users_line;
-use smtpkit_server::driver::{Host, StopHandle};
+use smtpkit_server::driver::{Host, ReportHandle, StopHandle};
 use smtpkit_server::policy::Settings;
 use smtpkit_server::queue::Queue;
 use smtpkit_server::store::DirStore;
@@ -79,6 +79,8 @@ impl Drop for Scratch {
 
 pub struct Running {
     pub addresses: Vec<SocketAddr>,
+    /// Sends aggregate reports now, where the server makes any.
+    pub reports: Option<ReportHandle>,
     stop: StopHandle,
     thread: Option<JoinHandle<()>>,
 }
@@ -89,6 +91,7 @@ impl Running {
         let host = Host::bind(settings, Arc::new(DirStore::open(store).unwrap())).unwrap();
         Self {
             addresses: host.local_addrs().unwrap(),
+            reports: host.report_handle(),
             stop: host.stop_handle(),
             thread: Some(thread::spawn(move || host.run())),
         }
@@ -372,6 +375,18 @@ pub fn waiting(store: &Scratch) {
 pub struct PolicyHost {
     pub port: u16,
     requests: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// Where the header section of `request` ends and how long the body it announces is.
+fn framing(request: &[u8]) -> Option<(usize, usize)> {
+    let end = request.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .map_or(0, |v| v.trim().parse().unwrap());
+    Some((end, length))
 }
 
 impl PolicyHost {
@@ -382,6 +397,8 @@ impl PolicyHost {
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&requests);
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let kept_bodies = Arc::clone(&bodies);
         let answer = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
@@ -393,7 +410,8 @@ impl PolicyHost {
                 let mut tls = identity.session().unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 4096];
-                while !request.ends_with(b"\r\n\r\n") {
+                let whole = |r: &[u8]| framing(r).is_some_and(|(end, n)| r.len() >= end + n);
+                while !whole(&request) {
                     let n = stream.read(&mut buffer).unwrap_or(0);
                     if n == 0 {
                         break;
@@ -405,7 +423,9 @@ impl PolicyHost {
                         break;
                     }
                 }
-                if request.ends_with(b"\r\n\r\n") {
+                if whole(&request) {
+                    let (end, _) = framing(&request).unwrap();
+                    kept_bodies.lock().unwrap().push(request.split_off(end));
                     let request = String::from_utf8_lossy(&request).into_owned();
                     kept.lock().unwrap().push(request);
                     let _ = tls.send(answer.as_bytes());
@@ -414,7 +434,16 @@ impl PolicyHost {
                 }
             }
         });
-        Self { port, requests }
+        Self {
+            port,
+            requests,
+            bodies,
+        }
+    }
+
+    /// The bodies of the requests.
+    pub fn bodies(&self) -> Vec<Vec<u8>> {
+        self.bodies.lock().unwrap().clone()
     }
 
     pub fn requests(&self) -> Vec<String> {

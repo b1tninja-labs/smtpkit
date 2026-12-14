@@ -84,18 +84,18 @@ struct Waiting {
 
 /// What one day has sent already.
 #[derive(Default)]
-struct Sent {
+pub(crate) struct Sent {
     messages: usize,
     to: HashMap<String, usize>,
 }
 
 impl Sent {
-    /// Whether one more may go to `address`, which is then counted.
-    fn allow(&mut self, address: &Address) -> bool {
+    /// Whether one more may go to `domain`, which is then counted.
+    pub(crate) fn allow(&mut self, domain: &str) -> bool {
         if self.messages >= MAX_MESSAGES {
             return false;
         }
-        let domain = address.domain().to_ascii_lowercase();
+        let domain = domain.to_ascii_lowercase();
         let to = self.to.entry(domain).or_default();
         if *to >= MAX_PER_DESTINATION {
             return false;
@@ -397,7 +397,11 @@ impl Reporting {
         waiting: &mut Vec<Waiting>,
     ) {
         let found = destinations(lookup, &one.domain, &one.rua);
-        let to: Vec<Address> = found.to.into_iter().filter(|a| sent.allow(a)).collect();
+        let to: Vec<Address> = found
+            .to
+            .into_iter()
+            .filter(|a| sent.allow(a.domain()))
+            .collect();
         if !to.is_empty() {
             self.send(outbox, &one.report, &to);
         }
@@ -446,86 +450,101 @@ impl Reporting {
                 return;
             }
         };
-        // RFC 3834: nothing is to answer it.
-        let message = [&b"Auto-Submitted: auto-generated\r\n"[..], &message].concat();
-        let whole = Joined {
-            before: &[&message],
-            file: None,
-            after: &[],
-        };
-        let own = |local: &str, domain: &str| {
-            local.eq_ignore_ascii_case(self.from.local()) && domain == self.from.domain()
-        };
-        // Section 3.5.2: it has to pass DMARC, so it does not go unsigned.
-        let Ok(Some(Ok(signature))) = outbox.signers.sign(&whole, now, own, &[]) else {
-            eprintln!("DMARC report not sent: it could not be signed");
-            return;
-        };
-        let (here, elsewhere): (Vec<&Address>, Vec<&Address>) =
-            to.iter().partition(|a| outbox.policy.serves(a.domain()));
-        let mailboxes: Vec<Account> = here
-            .iter()
-            .filter_map(|a| {
-                let (local, domain) = a.as_str().split_once('@')?;
-                outbox.policy.resolve_address(local, domain)
-            })
-            .collect();
-        if !mailboxes.is_empty() {
-            let return_path = format!("Return-Path: <{from}>\r\n");
-            let parts: [&[u8]; 3] = [return_path.as_bytes(), signature.as_bytes(), &message];
-            if let Err(e) = outbox.delivery.deliver(&mailboxes, &parts, now) {
-                eprintln!("DMARC report not delivered here: {e}");
-            }
-        }
-        if !elsewhere.is_empty() {
-            let parts = [signature.as_bytes(), &message];
-            if let Err(e) = self.queue(outbox.relay, &parts, &elsewhere, now) {
-                eprintln!("DMARC report not queued: {e}");
-                return;
-            }
-        }
-        eprintln!(
-            "DMARC report {message_id}: {} mailbox(es) here, {} recipient(s) elsewhere",
-            mailboxes.len(),
-            elsewhere.len()
-        );
-    }
-
-    fn queue(
-        &self,
-        relay: &Relay,
-        parts: &[&[u8]],
-        to: &[&Address],
-        now: SystemTime,
-    ) -> std::io::Result<()> {
-        // Reports never take the room that users' mail needs.
-        if relay.queue().ids()?.len() >= MAX_QUEUED / 2 {
-            return Err(std::io::Error::other("the queue is half full"));
-        }
         let n = self.sequence.fetch_add(1, Ordering::Relaxed);
         let id = format!("dmarc-{:x}-{:x}-{n:x}", seconds(now), std::process::id());
-        let envelope = Envelope {
-            from: Some(self.from.to_string()),
-            owner: self.from.to_string(),
-            queued: now,
-            attempts: 0,
-            next: now,
-            dsn: MailDsn::default(),
-            recipients: to
-                .iter()
-                .map(|a| Queued {
-                    address: a.as_str().to_owned(),
-                    dsn: RcptDsn::default(),
-                })
-                .collect(),
-            // Nobody waits to hear that a report is waiting.
-            delayed: true,
-            requiretls: false,
-        };
-        relay.queue().stage(&id, parts)?.commit(&envelope)?;
-        relay.wake();
-        Ok(())
+        let to: Vec<&Address> = to.iter().collect();
+        if let Err(e) = send_report(outbox, &self.from, &message, &to, &id, &[], now) {
+            eprintln!("DMARC report {message_id} not sent: {e}");
+        }
     }
+}
+
+/// Sign the report `message` from `from` and hand it over: to the mailboxes here, and for elsewhere to the queue, as
+/// the entry `id`. `oversigned` names fields the signature has to cover beyond the usual ones.
+pub(crate) fn send_report(
+    outbox: &Outbox<'_>,
+    from: &Account,
+    message: &[u8],
+    to: &[&Address],
+    id: &str,
+    oversigned: &[&str],
+    now: SystemTime,
+) -> Result<(), String> {
+    // RFC 3834: nothing is to answer it.
+    let message = [&b"Auto-Submitted: auto-generated\r\n"[..], message].concat();
+    let whole = Joined {
+        before: &[&message],
+        file: None,
+        after: &[],
+    };
+    let own = |local: &str, domain: &str| {
+        local.eq_ignore_ascii_case(from.local()) && domain == from.domain()
+    };
+    // A report has to pass DMARC (RFC 9990 section 3.5.2) or be signed (RFC 8460 section 3): never unsigned.
+    let Ok(Some(Ok(signature))) = outbox.signers.sign(&whole, now, own, oversigned) else {
+        return Err("it could not be signed".into());
+    };
+    let (here, elsewhere): (Vec<&Address>, Vec<&Address>) =
+        to.iter().partition(|a| outbox.policy.serves(a.domain()));
+    let mailboxes: Vec<Account> = here
+        .iter()
+        .filter_map(|a| {
+            let (local, domain) = a.as_str().split_once('@')?;
+            outbox.policy.resolve_address(local, domain)
+        })
+        .collect();
+    if !mailboxes.is_empty() {
+        let return_path = format!("Return-Path: <{from}>\r\n");
+        let parts: [&[u8]; 3] = [return_path.as_bytes(), signature.as_bytes(), &message];
+        if let Err(e) = outbox.delivery.deliver(&mailboxes, &parts, now) {
+            eprintln!("report {id} not delivered here: {e}");
+        }
+    }
+    if !elsewhere.is_empty() {
+        let parts = [signature.as_bytes(), &message];
+        queue(outbox.relay, from, id, &parts, &elsewhere, now).map_err(|e| e.to_string())?;
+    }
+    eprintln!(
+        "report {id}: {} mailbox(es) here, {} recipient(s) elsewhere",
+        mailboxes.len(),
+        elsewhere.len()
+    );
+    Ok(())
+}
+
+fn queue(
+    relay: &Relay,
+    from: &Account,
+    id: &str,
+    parts: &[&[u8]],
+    to: &[&Address],
+    now: SystemTime,
+) -> std::io::Result<()> {
+    // Reports never take the room that users' mail needs.
+    if relay.queue().ids()?.len() >= MAX_QUEUED / 2 {
+        return Err(std::io::Error::other("the queue is half full"));
+    }
+    let envelope = Envelope {
+        from: Some(from.to_string()),
+        owner: from.to_string(),
+        queued: now,
+        attempts: 0,
+        next: now,
+        dsn: MailDsn::default(),
+        recipients: to
+            .iter()
+            .map(|a| Queued {
+                address: a.as_str().to_owned(),
+                dsn: RcptDsn::default(),
+            })
+            .collect(),
+        // Nobody waits to hear that a report is waiting.
+        delayed: true,
+        requiretls: false,
+    };
+    relay.queue().stage(id, parts)?.commit(&envelope)?;
+    relay.wake();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -643,10 +662,12 @@ mod tests {
         let mut sent = Sent::default();
         let to = |domain: usize| Address::new(&format!("r@d{domain}.test")).unwrap();
         for _ in 0..MAX_PER_DESTINATION {
-            assert!(sent.allow(&to(0)));
+            assert!(sent.allow(to(0).domain()));
         }
-        assert!(!sent.allow(&to(0)));
-        let more = (1..=MAX_MESSAGES).filter(|&i| sent.allow(&to(i))).count();
+        assert!(!sent.allow(to(0).domain()));
+        let more = (1..=MAX_MESSAGES)
+            .filter(|&i| sent.allow(to(i).domain()))
+            .count();
         assert_eq!(more, MAX_MESSAGES - MAX_PER_DESTINATION);
     }
 }

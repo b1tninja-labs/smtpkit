@@ -24,6 +24,7 @@
 //! sender, a recipient or the message is its domain's answer, and once content has been sent no other server is
 //! tried, so that a message is not delivered twice.
 
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -36,6 +37,8 @@ use smtpkit::Stage;
 use smtpkit_lookup::{LookupError, ascii_form};
 use smtpkit_mtasts::Mode;
 use smtpkit_resolver::{Config, StubResolver};
+use smtpkit_tlsrpt::{FailureDetail, Policy as ReportPolicy, PolicyType, ResultType};
+use tlskit::Alert;
 use tlskit::tls::Random;
 use tlskit_io::random::OsRandom;
 
@@ -46,6 +49,7 @@ use crate::relay::{
     Attempt, CONNECT_TIMEOUT, Demand, Hop, NO_TLS, Relay, Site, Trouble, prepare, refused_whole,
 };
 use crate::sts::{Applied, Sts};
+use crate::tlsreport::{Https, TlsReporting};
 use crate::verify::Anchors;
 
 /// The most `MX` records used, the most preferred ones.
@@ -332,6 +336,15 @@ impl Direct {
         })
     }
 
+    /// What TLS reports are posted with.
+    pub(crate) fn https(&self, anchors: Anchors) -> Https {
+        Https {
+            anchors,
+            private: self.private,
+            dns: self.resolver.clone(),
+        }
+    }
+
     /// Whether `address` is one this host is known by, on the port mail is sent to.
     fn is_self(&self, address: IpAddr, listening: &[SocketAddr]) -> bool {
         let address = address.to_canonical();
@@ -349,21 +362,32 @@ impl Direct {
         domain: &str,
         envelope: &Envelope,
         content: &File,
+        report: bool,
     ) -> Option<Attempt> {
+        // A TLS report is delivered whatever MTA-STS and DANE say, and is not itself counted (RFC 8460 section 3).
+        let dane = self.dane && !report;
+        let reports = site.reports.as_deref().filter(|_| !report);
         let deadline = Instant::now() + ATTEMPT_BUDGET;
         let mut dns = self.resolver.clone();
         let mut exchangers = match exchangers(&mut dns, domain, site.hostname.as_str()) {
             Ok(exchangers) => exchangers,
             Err(why) => return Some(why.attempt(envelope)),
         };
+        let mut unfetched = None;
         let policy = match &self.sts {
-            Some(sts) => sts.applied(&mut dns, relay.revocation(), domain),
-            None => Applied::Nothing,
+            Some(sts) if !report => {
+                sts.applied(&mut dns, relay.revocation(), domain, &mut unfetched)
+            }
+            _ => Applied::Nothing,
         };
+        if let (Some(reports), Some(kind)) = (reports, unfetched) {
+            let unknown = report_policy(PolicyType::Sts, Vec::new(), Vec::new());
+            reports.count(domain, &unknown, &[FailureDetail::new(kind)]);
+        }
         // A bounce is not held back (RFC 8689 section 4.2.1).
         let required = envelope.requiretls && envelope.from.is_some();
         // What a resolver that is not trusted for it says of validation counts for nothing.
-        exchangers.secure &= self.dane;
+        exchangers.secure &= dane;
         // An MX answer that was not validated needs a policy to vouch for the name.
         let vouched = required && !exchangers.implicit && !exchangers.secure;
         if let Some(attempt) = unvouched(&policy, envelope).filter(|_| vouched) {
@@ -384,6 +408,8 @@ impl Direct {
             domain,
             policy: &policy,
             listed_only: enforced || vouched,
+            dane,
+            reports,
         };
         let job = Job {
             relay,
@@ -396,6 +422,7 @@ impl Direct {
                 Demand::Opportunistic
             },
             dane: None,
+            watch: None,
             deadline,
         };
         let mut failures = Failures {
@@ -459,6 +486,10 @@ impl Direct {
                 rules.domain
             );
             failures.unlisted = true;
+            if let Some(reports) = rules.reports {
+                let flaw = unnamed(name);
+                reports.count(rules.domain, &rules.reported(None), &[flaw]);
+            }
             return Host::Next;
         }
         let allowed = |ip: &IpAddr| permitted(*ip, self.private);
@@ -466,7 +497,7 @@ impl Direct {
         if !exchanger.addresses.iter().any(allowed) {
             return Host::Next;
         }
-        let records = if self.dane {
+        let records = if rules.dane {
             let asked = dane::Host {
                 name,
                 expanded: exchanger.expanded.as_deref(),
@@ -478,12 +509,38 @@ impl Direct {
                 Err(e) => {
                     eprintln!("{name}: the TLSA records could not be looked up: {e:?}");
                     failures.unanswered = true;
+                    if let Some(reports) = rules.reports {
+                        let policy = report_policy(PolicyType::Tlsa, Vec::new(), Vec::new());
+                        let mut flaw = FailureDetail::new(ResultType::DnssecInvalid);
+                        flaw.receiving_mx_hostname = Some(name.to_owned());
+                        reports.count(rules.domain, &policy, &[flaw]);
+                    }
                     return Host::Next;
                 }
             }
         } else {
             None
         };
+        let reported = rules.reports.map(|_| rules.reported(records.as_deref()));
+        let watch = rules
+            .reports
+            .zip(reported.as_ref())
+            .map(|(reports, policy)| {
+                let unusable = records.as_ref().is_some_and(|r| r.records.is_empty());
+                Watch {
+                    reports,
+                    domain: rules.domain,
+                    policy,
+                    authenticates: policy.kind != PolicyType::NoPolicyFound && !unusable,
+                    flaw: if unusable {
+                        Some(ResultType::TlsaInvalid)
+                    } else if unlisted {
+                        Some(ResultType::ValidationFailure)
+                    } else {
+                        None
+                    },
+                }
+            });
         let job = &Job {
             demand: match &records {
                 Some(records) if !records.records.is_empty() => Demand::Dane,
@@ -491,6 +548,7 @@ impl Direct {
                 _ => job.demand,
             },
             dane: records.as_ref(),
+            watch: watch.as_ref(),
             ..*job
         };
         let usable = exchanger.addresses.iter().copied().filter(allowed);
@@ -520,6 +578,9 @@ impl Direct {
     fn at_address(&self, job: &Job<'_>, name: &str, ip: IpAddr, failures: &mut Failures) -> Next {
         let envelope = job.envelope;
         let (mut attempt, mut result) = self.session(job, name, ip, job.demand);
+        if let Some(watch) = job.watch {
+            watch.session(&result, &attempt, job.demand, name, ip);
+        }
         // The handshake failed and TLS was only hoped for: once more without it.
         let handshake = matches!(result, Err(Trouble::Tls(_) | Trouble::Network(_)))
             && attempt.tls_begun
@@ -651,6 +712,8 @@ struct Job<'a> {
     demand: Demand,
     /// The `TLSA` records of the exchanger being tried.
     dane: Option<&'a Arc<Dane>>,
+    /// Where what a session comes to is counted.
+    watch: Option<&'a Watch<'a>>,
     deadline: Instant,
 }
 
@@ -662,6 +725,147 @@ struct Rules<'a> {
     policy: &'a Applied,
     /// Only exchangers the policy names are used.
     listed_only: bool,
+    /// `TLSA` records are looked for.
+    dane: bool,
+    reports: Option<&'a TlsReporting>,
+}
+
+/// The most of a policy that a report quotes: records or lines, their length, and `mx` patterns.
+const MAX_QUOTED: usize = 32;
+const MAX_QUOTED_LINE: usize = 256;
+
+impl Rules<'_> {
+    /// The policy a session is reported under (RFC 8460 section 4.2): the `TLSA` records where there are any, else
+    /// the MTA-STS policy, else none.
+    fn reported(&self, records: Option<&Dane>) -> ReportPolicy {
+        if let Some(records) = records {
+            let quoted = records.records.iter().take(MAX_QUOTED).map(|r| {
+                let data = r.data.iter().take(MAX_QUOTED_LINE / 2);
+                data.fold(
+                    format!("{} {} {} ", r.usage, r.selector, r.matching),
+                    |mut text, octet| {
+                        // Writing to a `String` cannot fail.
+                        let _ = write!(text, "{octet:02x}");
+                        text
+                    },
+                )
+            });
+            return report_policy(PolicyType::Tlsa, quoted.collect(), Vec::new());
+        }
+        match self.policy {
+            Applied::Policy { policy, .. } => {
+                let cut = |line: &String| line.chars().take(MAX_QUOTED_LINE).collect();
+                report_policy(
+                    PolicyType::Sts,
+                    policy.lines.iter().take(MAX_QUOTED).map(cut).collect(),
+                    policy.mx.iter().take(MAX_QUOTED).map(cut).collect(),
+                )
+            }
+            _ => report_policy(PolicyType::NoPolicyFound, Vec::new(), Vec::new()),
+        }
+    }
+}
+
+fn report_policy(kind: PolicyType, strings: Vec<String>, mx_host: Vec<String>) -> ReportPolicy {
+    ReportPolicy {
+        kind,
+        strings,
+        mx_host,
+    }
+}
+
+/// An exchanger the policy does not name.
+fn unnamed(name: &str) -> FailureDetail {
+    let mut flaw = FailureDetail::new(ResultType::ValidationFailure);
+    flaw.receiving_mx_hostname = Some(name.to_owned());
+    flaw.failure_reason_code = Some("the policy does not name this host".into());
+    flaw
+}
+
+/// Counts the sessions with one exchanger.
+struct Watch<'a> {
+    reports: &'a TlsReporting,
+    domain: &'a str,
+    policy: &'a ReportPolicy,
+    /// The policy says what certificate the server has to have.
+    authenticates: bool,
+    /// What is wrong however the handshake goes.
+    flaw: Option<ResultType>,
+}
+
+/// What a session came to, for a report.
+#[derive(Clone, Copy)]
+enum Tls {
+    Success,
+    Failure(ResultType),
+}
+
+/// What a session says about TLS with a server: nothing, a success, or how it failed (RFC 8460 section 4.3). Failures
+/// to connect and the like are left out (section 4.3.4).
+fn outcome_of(
+    result: &Result<(), Trouble>,
+    attempt: &Attempt,
+    demand: Demand,
+    authenticates: bool,
+) -> Option<Tls> {
+    let kind = |alert: Alert| match alert {
+        Alert::UnknownCa => ResultType::CertificateNotTrusted,
+        Alert::BadCertificate => ResultType::CertificateHostMismatch,
+        Alert::CertificateExpired => ResultType::CertificateExpired,
+        _ => ResultType::ValidationFailure,
+    };
+    let failed = |kind| Some(Tls::Failure(kind));
+    match result {
+        Err(Trouble::Stopped | Trouble::Local(_) | Trouble::Loop) => None,
+        _ if attempt.secured => Some(
+            attempt
+                .certificate
+                .filter(|_| authenticates)
+                .map_or(Tls::Success, |alert| Tls::Failure(kind(alert))),
+        ),
+        Err(Trouble::Tls(_)) => failed(
+            attempt
+                .certificate
+                .map_or(ResultType::ValidationFailure, kind),
+        ),
+        // An opportunistic handshake asks nothing that could fail for a reason of this side.
+        Err(Trouble::Network(_)) if attempt.tls_begun && demand == Demand::Opportunistic => {
+            failed(ResultType::ValidationFailure)
+        }
+        Err(Trouble::Smtp(
+            ClientError::TlsUnavailable | ClientError::Refused(Stage::StartTls, _),
+        )) => failed(ResultType::StartTlsNotSupported),
+        Ok(()) if !attempt.tls_begun => failed(ResultType::StartTlsNotSupported),
+        _ => None,
+    }
+}
+
+impl Watch<'_> {
+    fn session(
+        &self,
+        result: &Result<(), Trouble>,
+        attempt: &Attempt,
+        demand: Demand,
+        name: &str,
+        ip: IpAddr,
+    ) {
+        let Some(outcome) = outcome_of(result, attempt, demand, self.authenticates) else {
+            return;
+        };
+        let kind = match outcome {
+            Tls::Failure(kind) => Some(kind),
+            Tls::Success => self.flaw,
+        };
+        let failure = kind.map(|kind| {
+            let mut failure = FailureDetail::new(kind);
+            failure.receiving_mx_hostname = Some(name.to_owned());
+            failure.receiving_ip = Some(ip);
+            failure.failure_reason_code = attempt.certificate.map(|a| format!("{a:?}"));
+            failure
+        });
+        self.reports
+            .count(self.domain, self.policy, failure.as_slice());
+    }
 }
 
 /// What follows from one exchanger.

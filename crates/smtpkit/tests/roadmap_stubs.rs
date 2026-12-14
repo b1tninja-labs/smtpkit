@@ -84,11 +84,7 @@ fn mail_host_arc_seal() {
 
 // mail.dane: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.tlsrpt"]
-fn mail_tlsrpt() {
-    unimplemented!();
-}
+// mail.tlsrpt: built, see ROADMAP.md.
 
 // mail.feedback: built, see ROADMAP.md.
 

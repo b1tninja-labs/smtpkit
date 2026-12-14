@@ -27,6 +27,7 @@ use smtpkit_mtasts::{
     policy_url, record_name,
 };
 use smtpkit_resolver::StubResolver;
+use smtpkit_tlsrpt::ResultType;
 
 use crate::revocation::{Checker, Finding};
 use crate::verify::{Anchors, Judged, Verifier};
@@ -76,13 +77,14 @@ fn now() -> u64 {
 }
 
 /// Addresses from the configured resolvers, never from the system's.
-struct Addresses {
-    dns: StubResolver,
-    port: u16,
+pub(crate) struct Addresses {
+    pub dns: StubResolver,
+    /// The port to connect to in place of the URL's.
+    pub port: Option<u16>,
 }
 
 impl Resolver for Addresses {
-    fn resolve(&self, host: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
+    fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let mut dns = self.dns.clone();
         let v6 = dns.ipv6(host).unwrap_or_default();
         let v4 = dns.ipv4(host).unwrap_or_default();
@@ -91,7 +93,7 @@ impl Resolver for Addresses {
             .map(IpAddr::from)
             .chain(v4.into_iter().map(IpAddr::from))
             .take(8)
-            .map(|ip| SocketAddr::new(ip, self.port))
+            .map(|ip| SocketAddr::new(ip, self.port.unwrap_or(port)))
             .collect();
         if all.is_empty() {
             return Err(io::ErrorKind::NotFound.into());
@@ -179,6 +181,7 @@ impl Sts {
         dns: &mut StubResolver,
         revocation: &Checker,
         domain: &str,
+        failed: &mut Option<ResultType>,
     ) -> Applied {
         if record_name(domain).is_none() {
             return Applied::Nothing;
@@ -219,8 +222,9 @@ impl Sts {
                             id: id.to_owned(),
                             fetched: now,
                         }),
-                        Err(why) => {
+                        Err((kind, why)) => {
                             eprintln!("MTA-STS policy of {domain}: {why}");
+                            *failed = Some(kind);
                             self.remember_failure(domain, id);
                             None
                         }
@@ -289,9 +293,11 @@ impl Sts {
         dns: &StubResolver,
         revocation: &Checker,
         domain: &str,
-    ) -> Result<Policy, String> {
-        let url = policy_url(domain).ok_or("not a domain name")?;
-        let url = Url::parse(&url).map_err(|_| "not a usable URL")?;
+    ) -> Result<Policy, (ResultType, String)> {
+        let unfetched = |why: &str| (ResultType::StsPolicyFetchError, why.to_owned());
+        let untrusted = |why: &str| (ResultType::StsWebpkiInvalid, why.to_owned());
+        let url = policy_url(domain).ok_or_else(|| unfetched("not a domain name"))?;
+        let url = Url::parse(&url).map_err(|_| unfetched("not a usable URL"))?;
         let config = Config {
             limits: Limits {
                 max_body: MAX_POLICY + 1,
@@ -311,7 +317,7 @@ impl Sts {
         let client = Client::new(config)
             .with_resolver(Box::new(Addresses {
                 dns: dns.clone(),
-                port: self.port,
+                port: Some(self.port),
             }))
             .with_address_filter(Box::new(move |ip| crate::direct::permitted(ip, private)))
             .with_tls(Box::new(TlskitConnector::new(move |host: &str| {
@@ -319,24 +325,36 @@ impl Sts {
             })));
         let response = client
             .send(&Request::get(&url, "text/plain"))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                // The handshake's judgement, when it came to one, says whether it was the certificate.
+                let refused = judged
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(Result::is_err);
+                if refused {
+                    untrusted(&e.to_string())
+                } else {
+                    unfetched(&e.to_string())
+                }
+            })?;
         // Before the answer is believed.
         let accepted = judged
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .and_then(Result::ok)
-            .ok_or("the certificate was not judged")?;
+            .ok_or_else(|| untrusted("the certificate was not judged"))?;
         if revocation.check(&accepted) != Finding::Good {
-            return Err(
-                "the certificate is revoked, or its status could not be established".into(),
-            );
+            return Err(untrusted(
+                "the certificate is revoked, or its status could not be established",
+            ));
         }
         Policy::from_response(
             response.status,
             response.header("content-type"),
             &response.body,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| (ResultType::StsPolicyInvalid, e.to_string()))
     }
 }

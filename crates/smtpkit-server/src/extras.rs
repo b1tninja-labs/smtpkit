@@ -42,6 +42,8 @@ pub struct Extras {
     pub feedback: Option<FeedbackSettings>,
     /// The address DMARC aggregate reports are sent from; without it, none are made.
     pub dmarc_report: Option<Account>,
+    /// The address TLS reports (RFC 8460) are sent from; without it, none are made.
+    pub tls_report: Option<Account>,
 }
 
 /// What the lines said, with the line of each entry.
@@ -52,6 +54,7 @@ pub(crate) struct Draft {
     feedback: Option<(usize, Account)>,
     reporters: Vec<String>,
     dmarc_report: Option<(usize, Account)>,
+    tls_report: Option<(usize, Account)>,
 }
 
 /// An `https` URI with a host, of characters that stand in `<...>` in a header field as they are.
@@ -94,6 +97,12 @@ impl Draft {
                     return Err(Problem::Repeated);
                 }
             }
+            "tls-report" => {
+                let address = (number, account(value)?);
+                if self.tls_report.replace(address).is_some() {
+                    return Err(Problem::Repeated);
+                }
+            }
             "feedback" => {
                 if self.feedback.replace((number, account(value)?)).is_some() {
                     return Err(Problem::Repeated);
@@ -115,13 +124,15 @@ impl Draft {
     }
 
     /// Check what refers to the rest of the settings. `delivers` says whether an address is a local one, `signed`
-    /// whether a domain has a DKIM key, `relays` whether mail is sent on and `checks` whether senders are checked.
+    /// whether a domain has a DKIM key, `relays` whether mail is sent on, `direct` whether that is to the recipients'
+    /// exchangers and `checks` whether senders are checked.
     /// The error names a line, or a missing key.
     pub(crate) fn finish(
         self,
         delivers: impl Fn(&Account) -> bool,
         signed: impl Fn(&str) -> bool,
         relays: bool,
+        direct: bool,
         checks: bool,
     ) -> Result<Extras, (Option<usize>, Problem)> {
         for (line, list) in &self.lists {
@@ -172,7 +183,18 @@ impl Draft {
                 return Err((None, Problem::Missing(key)));
             }
         }
+        if let Some((line, from)) = &self.tls_report {
+            if !delivers(from) {
+                return Err((Some(*line), Problem::UnknownTarget));
+            }
+            // RFC 8460 section 3: only sessions with exchangers are reported, and a report by mail is signed.
+            let needed = [(direct, "direct"), (signed(from.domain()), "dkim")];
+            if let Some((_, key)) = needed.iter().find(|(met, _)| !met) {
+                return Err((None, Problem::Missing(key)));
+            }
+        }
         Ok(Extras {
+            tls_report: self.tls_report.map(|(_, from)| from),
             dmarc_report: self.dmarc_report.map(|(_, from)| from),
             feedback,
             seal_key: self.seal_key,

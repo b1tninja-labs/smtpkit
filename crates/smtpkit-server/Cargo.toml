@@ -27,8 +27,9 @@ smtpkit-dmarc-report = { path = "../smtpkit-dmarc-report", version = "0.1.0" }
 # Feedback reports about what was sent.
 smtpkit-feedback = { path = "../smtpkit-feedback", version = "0.1.0" }
 smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
-# The sender's side of MTA-STS.
+# The sender's side of MTA-STS, and TLS reports about what it sends.
 smtpkit-mtasts = { path = "../smtpkit-mtasts", version = "0.1.0" }
+smtpkit-tlsrpt = { path = "../smtpkit-tlsrpt", version = "0.1.0" }
 smtpkit-resolver = { path = "../smtpkit-resolver", version = "0.1.0" }
 smtpkit-spf = { path = "../smtpkit-spf", version = "0.1.0" }
 tlskit = { path = "../../../tlskit", version = "0.2.0" }

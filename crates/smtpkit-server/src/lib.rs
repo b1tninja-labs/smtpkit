@@ -22,6 +22,7 @@ mod spool;
 pub mod store;
 mod sts;
 pub mod tls;
+mod tlsreport;
 pub mod trace;
 mod unsubscribe;
 mod verify;
