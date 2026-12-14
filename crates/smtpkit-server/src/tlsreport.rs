@@ -344,8 +344,8 @@ impl TlsReporting {
                             }
                         }
                         Destination::Https(url) => {
-                            // Counted by the host the report would be posted to.
-                            if sent.allow(authority(&url)) {
+                            // Counted by the host the report would be posted to, however the URI is written.
+                            if host_of(&url).is_some_and(|host| sent.allow(&host)) {
                                 Self::post(
                                     https,
                                     Waiting {
@@ -419,8 +419,31 @@ impl TlsReporting {
 /// How the name of a queue entry that holds a TLS report begins.
 pub(crate) const QUEUE_PREFIX: &str = "tlsrpt-";
 
-/// The authority of a URI: what stands between `//` and the path.
-fn authority(url: &str) -> &str {
-    let rest = url.split_once("//").map_or(url, |(_, rest)| rest);
-    rest.split(['/', '?']).next().unwrap_or(rest)
+/// The host a `POST` to `url` would go to, without port, path or fragment; `None` where nothing could be posted.
+fn host_of(url: &str) -> Option<String> {
+    Url::parse(url).ok().map(|url| url.host_text())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daily cap for one destination must hold however its URI is written.
+    #[test]
+    fn one_https_host_is_one_destination_however_the_uri_is_written() {
+        let mut sent = Sent::default();
+        let mut allowed = 0;
+        for i in 0..500 {
+            let uri = match i % 6 {
+                0 => format!("https://victim.example#{i}"),
+                1 => format!("https://victim.example:{}/", 1000 + i),
+                2 => format!("https://victim.example:{}#x", 2000 + i),
+                3 => format!("https://victim.example./{i}"),
+                4 => format!("https://VICTIM.example?{i}"),
+                _ => format!("HTTPS://victim%2Eexample/{i}"),
+            };
+            allowed += usize::from(host_of(&uri).is_some_and(|host| sent.allow(&host)));
+        }
+        assert_eq!(allowed, crate::aggregate::MAX_PER_DESTINATION);
+    }
 }

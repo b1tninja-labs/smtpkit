@@ -95,7 +95,8 @@ impl Sent {
         if self.messages >= MAX_MESSAGES {
             return false;
         }
-        let domain = domain.to_ascii_lowercase();
+        // A name is one destination however it is written.
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
         let to = self.to.entry(domain).or_default();
         if *to >= MAX_PER_DESTINATION {
             return false;
