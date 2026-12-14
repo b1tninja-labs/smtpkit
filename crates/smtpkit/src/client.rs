@@ -18,7 +18,7 @@ use mxkit_sasl::{ClientMechanism, Secret as SaslSecret};
 
 use crate::address::{Domain, Mailbox, Recipient};
 use crate::command::{Command, CommandError, MAX_COMMAND_LINE, Secret};
-use crate::data::{DataError, MAX_TEXT_LINE, write_data};
+use crate::data::{ContentInfo, DataError, DataWriter, MAX_TEXT_LINE, write_data};
 use crate::dsn::{MailDsn, RcptDsn};
 use crate::ehlo::Extensions;
 use crate::param::Param;
@@ -170,6 +170,10 @@ pub struct Outcome {
 pub enum ClientEvent {
     /// Send nothing more, perform the TLS handshake, then call [`Client::tls_started`].
     StartTls,
+    /// Only for a client made by [`Client::streamed`]: the server is ready for the message. Give it with
+    /// [`Client::send_content`] in pieces, sending the output between them, then call
+    /// [`Client::finish_content`].
+    SendContent,
     /// The message was accepted. `QUIT` is in the output.
     Delivered(Outcome),
     /// Every recipient was refused, so nothing was sent. `QUIT` is in the output.
@@ -196,6 +200,14 @@ enum State {
     EmptyData,
     Quit,
     Done,
+}
+
+/// A message being given piece by piece.
+enum Sending {
+    /// Behind `DATA`, dot-stuffed.
+    Data(DataWriter),
+    /// In a `BDAT` chunk: the octets still owed, and whether a CRLF is to follow them.
+    Chunk { left: u64, add: bool },
 }
 
 /// The authentication a client was given to perform.
@@ -238,6 +250,11 @@ pub struct Client {
     bdat: bool,
     /// The LMTP replies to the data read so far.
     data_replies: Vec<(Recipient, Reply)>,
+    /// What is known of a message that is not held here; `None` when the transaction holds it.
+    streamed: Option<ContentInfo>,
+    sending: Option<Sending>,
+    /// [`ClientEvent::SendContent`] is owed.
+    announce: bool,
 }
 
 impl fmt::Debug for Client {
@@ -280,6 +297,38 @@ impl Client {
         Ok(Self::prepared(config, transaction, true))
     }
 
+    /// As [`new`](Self::new) or, with `binary`, [`binary`](Self::binary), for a message that is not held in
+    /// memory: `info` says what a [`ContentScan`](crate::ContentScan) found in it. The client asks for the message
+    /// with [`ClientEvent::SendContent`] when the server is ready for it, and puts on the wire what it would have
+    /// put there had it been given whole.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NoRecipients`], or [`ClientError::Content`] for content that may not be sent.
+    pub fn streamed(
+        config: ClientConfig,
+        from: Option<Mailbox>,
+        recipients: Vec<Recipient>,
+        info: ContentInfo,
+        binary: bool,
+    ) -> Result<Self, ClientError> {
+        if recipients.is_empty() {
+            return Err(ClientError::NoRecipients);
+        }
+        if !binary {
+            info.text.map_err(ClientError::Content)?;
+        }
+        let transaction = Transaction {
+            from,
+            recipients,
+            content: Vec::new(),
+        };
+        let mut client = Self::prepared(config, transaction, binary);
+        client.eight_bit = info.eight_bit;
+        client.streamed = Some(info);
+        Ok(client)
+    }
+
     fn prepared(config: ClientConfig, transaction: Transaction, binary: bool) -> Self {
         let mailboxes = transaction
             .recipients
@@ -312,6 +361,9 @@ impl Client {
             binary,
             chunking: false,
             bdat: false,
+            streamed: None,
+            sending: None,
+            announce: false,
         }
     }
 
@@ -435,7 +487,64 @@ impl Client {
             if let Some(event) = self.handle(reply)? {
                 return Ok(Some(event));
             }
+            if core::mem::take(&mut self.announce) {
+                return Ok(Some(ClientEvent::SendContent));
+            }
         }
+    }
+
+    /// The next piece of the message asked for by [`ClientEvent::SendContent`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when no message is asked for or this is more than [`ContentInfo`] said, and
+    /// [`ClientError::Content`] for content that may not be sent. The client is then finished: close the connection
+    /// without sending anything more, so that the server does not take what it has.
+    pub fn send_content(&mut self, piece: &[u8]) -> Result<(), ClientError> {
+        let result = match &mut self.sending {
+            Some(Sending::Data(writer)) => writer
+                .push(piece, &mut self.output)
+                .map_err(ClientError::Content),
+            Some(Sending::Chunk { left, .. }) => match left.checked_sub(piece.len() as u64) {
+                Some(rest) => {
+                    *left = rest;
+                    self.output.extend_from_slice(piece);
+                    Ok(())
+                }
+                None => Err(ClientError::State),
+            },
+            None => Err(ClientError::State),
+        };
+        result.map_err(|e| self.broken(e))
+    }
+
+    /// The whole message has been given to [`send_content`](Self::send_content).
+    ///
+    /// # Errors
+    ///
+    /// As [`send_content`](Self::send_content); also [`ClientError::State`] when less was given than
+    /// [`ContentInfo`] said.
+    pub fn finish_content(&mut self) -> Result<(), ClientError> {
+        let result = match self.sending.take() {
+            Some(Sending::Data(writer)) => writer
+                .finish(&mut self.output)
+                .map_err(ClientError::Content),
+            Some(Sending::Chunk { left: 0, add }) => {
+                if add {
+                    self.output.extend_from_slice(b"\r\n");
+                }
+                Ok(())
+            }
+            _ => Err(ClientError::State),
+        };
+        result.map_err(|e| self.broken(e))
+    }
+
+    /// Nothing more may be written: not even `QUIT`, which would be read as part of the message.
+    fn broken(&mut self, error: ClientError) -> ClientError {
+        self.output.clear();
+        self.sending = None;
+        self.fail(error)
     }
 
     fn fail(&mut self, error: ClientError) -> ClientError {
@@ -517,12 +626,21 @@ impl Client {
                     None => self.all_refused().map(Some),
                 };
             }
+            State::Data if reply.code() == 354 && self.streamed.is_some() => {
+                self.sending = Some(Sending::Data(DataWriter::new(MAX_TEXT_LINE)));
+                self.announce = true;
+                self.state = State::Content;
+            }
             State::Data if reply.code() == 354 => {
                 write_data(&self.transaction.content, MAX_TEXT_LINE, &mut self.output)
                     .map_err(|e| self.fail(ClientError::Content(e)))?;
                 self.state = State::Content;
             }
             State::Data => return Err(self.abandon(refused(Stage::Data, reply))),
+            // An answer before the message is out: nothing more can be written into the middle of it.
+            State::Content if self.sending.is_some() => {
+                return Err(self.broken(refused(Stage::Content, reply)));
+            }
             State::Content if self.lmtp => return self.lmtp_reply(reply),
             State::Content if reply.is_positive() => {
                 self.send(&Command::Quit, State::Quit)?;
@@ -657,16 +775,8 @@ impl Client {
 
     fn mail(&mut self) -> Result<(), ClientError> {
         let ext = &self.extensions;
-        let content = &self.transaction.content;
-        // A missing final CRLF is added on the wire and counts (RFC 1870 section 5).
-        let added = if content.is_empty() || content.ends_with(b"\r\n") {
-            0
-        } else {
-            2
-        };
-        // Binary content goes as it is.
-        let added = if self.binary { 0 } else { added };
-        let length = content.len() as u64 + added;
+        let (size, add) = self.size();
+        let length = size + if add { 2 } else { 0 };
         let mut params = Vec::new();
         if self.requiretls {
             if self.tls && ext.require_tls {
@@ -718,6 +828,17 @@ impl Client {
         self.group(Some(Command::Mail { from, params }))
     }
 
+    /// The octets of the message, and whether a CRLF is added to them on the wire: to text that lacks its last one,
+    /// and it counts (RFC 1870 section 5). Binary content goes as it is.
+    fn size(&self) -> (u64, bool) {
+        let content = &self.transaction.content;
+        let held = || (content.len() as u64, content.ends_with(b"\r\n"));
+        let (size, ended) = self
+            .streamed
+            .map_or_else(held, |info| (info.length, info.ends_with_crlf));
+        (size, !self.binary && size > 0 && !ended)
+    }
+
     /// The `RCPT` of the recipient at `index`, or `DATA` past the last.
     fn envelope_command(&self, index: usize) -> Command {
         let Some(to) = self.transaction.recipients.get(index) else {
@@ -749,10 +870,14 @@ impl Client {
 
     /// The whole message as one last chunk (RFC 3030 section 2).
     fn chunk(&mut self) -> Result<(), ClientError> {
-        let content = &self.transaction.content;
-        let add = !self.binary && !content.is_empty() && !content.ends_with(b"\r\n");
-        let size = content.len() as u64 + if add { 2 } else { 0 };
+        let (length, add) = self.size();
+        let size = length + if add { 2 } else { 0 };
         self.send(&Command::Bdat { size, last: true }, State::Content)?;
+        if self.streamed.is_some() {
+            self.sending = Some(Sending::Chunk { left: length, add });
+            self.announce = true;
+            return Ok(());
+        }
         self.output.extend_from_slice(&self.transaction.content);
         if add {
             self.output.extend_from_slice(b"\r\n");

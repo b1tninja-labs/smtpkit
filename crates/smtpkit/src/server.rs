@@ -4,7 +4,13 @@
 //! [`Event`], then send [`Server::take_output`]. Commands a client pipelined wait, unread, while a decision is
 //! pending. A decision that is not made is a refusal: calling [`Server::poll`] again refuses a sender or
 //! recipient permanently, and a message or authentication temporarily.
+//!
+//! A message is handed over whole ([`Event::Message`]), or, after [`Server::stream_messages`], in pieces as it
+//! arrives, so that the memory a message takes does not grow with it: [`Event::MessageStart`], any number of
+//! [`Event::MessageData`], then [`Event::MessageEnd`], which is answered as a whole message is, or
+//! [`Event::MessageAbort`].
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,7 +22,7 @@ use crate::address::{Domain, Mailbox, Recipient};
 use crate::command::{
     Command, CommandError, MAX_AUTH_LINE, MAX_EXTENDED_COMMAND_LINE, Secret, is_mechanism,
 };
-use crate::data::{DataError, DataReader, MAX_TEXT_LINE};
+use crate::data::{DataError, DataPiece, DataReader, MAX_TEXT_LINE, TextCheck};
 use crate::dsn::{EnvelopeId, MailDsn, Notify, OriginalRecipient, RcptDsn, Return};
 use crate::ehlo::Extensions;
 use crate::param::{Param, xtext_decode};
@@ -25,6 +31,8 @@ use crate::reply::Reply;
 /// Octets that may wait unread before the connection is dropped. A caller that polls after every read never
 /// comes near it.
 const MAX_PENDING_INPUT: usize = 1 << 20;
+/// The most octets one [`Event::MessageData`] carries, a line apart.
+const PIECE: usize = 64 * 1024;
 /// The smallest recipient limit RFC 5321 section 4.5.3.1.8 allows.
 const MIN_RECIPIENTS: usize = 100;
 /// RFC 4954 section 9: a server that drops a connection for failed authentication should not do so before this many.
@@ -215,6 +223,43 @@ impl fmt::Debug for Message {
     }
 }
 
+/// The envelope of a message whose content is about to arrive in pieces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    /// The reverse path and declarations.
+    pub mail: MailFrom,
+    /// The accepted recipients, in order.
+    pub recipients: Vec<Recipient>,
+    /// What each of the recipients, in the same order, asked of reports.
+    pub recipient_dsn: Vec<RcptDsn>,
+}
+
+/// Some octets of a message, as [`Message::content`] holds them. `Debug` shows their number only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MessageData(Vec<u8>);
+
+impl MessageData {
+    /// The octets.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl core::ops::Deref for MessageData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for MessageData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MessageData({} octets)", self.0.len())
+    }
+}
+
 /// Something the caller has to decide or do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -227,6 +272,19 @@ pub enum Event {
     /// [`answer_recipient`](Server::answer_recipient) for one at a time, or [`accept`](Server::accept) and
     /// [`reject`](Server::reject) for all that are still unanswered.
     Message(Message),
+    /// After [`Server::stream_messages`], in place of [`Event::Message`]: message data is coming. Nothing is
+    /// decided here.
+    MessageStart(Incoming),
+    /// The next octets of the message started.
+    MessageData(MessageData),
+    /// The message is complete, `size` octets in all the pieces together. Decide as for [`Event::Message`].
+    MessageEnd {
+        /// Octets of the message.
+        size: u64,
+    },
+    /// The message started will not be completed, because it was refused, reset or cut off: throw away what was
+    /// stored of it. Nothing is to be decided.
+    MessageAbort,
     /// The 220 to `STARTTLS` is in the output: send it, perform the TLS handshake, then call
     /// [`tls_started`](Server::tls_started). Do not pass ciphertext to [`receive`](Server::receive).
     StartTls,
@@ -262,7 +320,7 @@ struct Transaction {
     recipients: Vec<Recipient>,
     dsn: Vec<RcptDsn>,
     /// What `BDAT` has brought so far; `None` before the first chunk.
-    chunks: Option<Vec<u8>>,
+    chunks: Option<Chunks>,
     /// A chunk failed or `DATA` did not fit: nothing but `RSET` or a new greeting goes on (RFC 3030 section 2).
     failed: bool,
 }
@@ -281,13 +339,37 @@ struct Chunk {
     refusal: Option<Refusal>,
 }
 
-/// The header section with the CRLF that ends its last line, or everything when no empty line ends it.
-fn header_section(content: &[u8]) -> &[u8] {
-    if content.starts_with(b"\r\n") {
-        return &[];
+/// The message `BDAT` is bringing.
+struct Chunks {
+    /// The content, when the message is handed over whole.
+    content: Vec<u8>,
+    /// Octets received, those already handed out included.
+    size: u64,
+    /// The last two of them.
+    last: [u8; 2],
+    /// The rules of message text: all of it, or the header section of a binary message.
+    check: TextCheck,
+}
+
+impl Chunks {
+    fn new(binary: bool, max_line: usize) -> Self {
+        Self {
+            content: Vec::new(),
+            size: 0,
+            last: [0; 2],
+            check: if binary {
+                TextCheck::header_section(max_line)
+            } else {
+                TextCheck::new(max_line)
+            },
+        }
     }
-    let end = content.windows(4).position(|w| w == b"\r\n\r\n");
-    end.map_or(content, |at| &content[..at + 2])
+}
+
+/// The content of a message that has ended: the whole of it, or only its length when it went out in pieces.
+enum Content {
+    Whole(Vec<u8>),
+    Streamed(u64),
 }
 
 /// One connection, as the server sees it.
@@ -309,6 +391,12 @@ pub struct Server {
     owed: usize,
     /// One of the replies already given to it was a refusal.
     refused_one: bool,
+    /// Messages are handed over in pieces.
+    streaming: bool,
+    /// A message has been started and neither ended nor aborted.
+    open: bool,
+    /// Events not yet taken by [`Server::poll`].
+    events: VecDeque<Event>,
 }
 
 impl fmt::Debug for Server {
@@ -370,6 +458,9 @@ impl Server {
             commands: 0,
             owed: 0,
             refused_one: false,
+            streaming: false,
+            open: false,
+            events: VecDeque::new(),
         })
     }
 
@@ -391,6 +482,13 @@ impl Server {
         Ok(server)
     }
 
+    /// Hand messages over in pieces ([`Event::MessageStart`] and what follows) instead of whole
+    /// ([`Event::Message`]). Call it before any input is given. The pieces of a message put together are the
+    /// content it would have had, and the replies are the same.
+    pub fn stream_messages(&mut self) {
+        self.streaming = true;
+    }
+
     /// How many command lines have been read, so a caller can bound them over time.
     #[must_use]
     pub fn commands_received(&self) -> u64 {
@@ -409,12 +507,25 @@ impl Server {
                     .is_some_and(|t| t.chunks.is_some()))
     }
 
-    /// How many octets of the peer's are held: what waits unread, and what `BDAT` has brought of a message still
-    /// being sent. A chunk that is refused is not held.
+    /// How many octets of the peer's are held: what waits unread, and what has been collected of a message still
+    /// being sent or waits to be taken by [`poll`](Self::poll). A chunk that is refused is not held. Where messages
+    /// are streamed, this does not grow with the message.
     #[must_use]
     pub fn held(&self) -> usize {
         let chunks = self.transaction.as_ref().and_then(|t| t.chunks.as_ref());
-        self.input.len() + chunks.map_or(0, Vec::len)
+        let data = match &self.state {
+            State::Data(reader) => reader.held(),
+            _ => 0,
+        };
+        let waiting: usize = self
+            .events
+            .iter()
+            .map(|e| match e {
+                Event::MessageData(octets) => octets.len(),
+                _ => 0,
+            })
+            .sum();
+        self.input.len() + chunks.map_or(0, |c| c.content.len()) + data + waiting
     }
 
     /// Append octets received from the transport. Octets offered between [`Event::StartTls`] and
@@ -491,6 +602,7 @@ impl Server {
         self.helo = None;
         self.extended = false;
         self.authenticated = false;
+        self.abort_message();
         self.transaction = None;
         self.input = LineBuffer::new();
         self.state = State::Command;
@@ -621,29 +733,35 @@ impl Server {
     }
 
     /// Process waiting input up to the next thing the caller must handle. `None` means more input is needed,
-    /// TLS is awaited or the connection is closed.
+    /// TLS is awaited or the connection is closed. A connection that closed may still have an
+    /// [`Event::MessageAbort`] to give.
     pub fn poll(&mut self) -> Option<Event> {
+        // What was found already comes first: a decision is not missing before it has been asked for.
+        if let Some(event) = self.events.pop_front() {
+            return Some(event);
+        }
         self.refuse_undecided();
         loop {
+            if let Some(event) = self.events.pop_front() {
+                return Some(event);
+            }
             let step = match self.state {
                 State::Command | State::Refused(_) => {
                     self.input.next_line(MAX_EXTENDED_COMMAND_LINE)
                 }
                 State::AuthLine => self.input.next_line(MAX_AUTH_LINE),
+                // A refused message is answered here, and pipelined commands may follow it.
                 State::Data(_) => {
-                    let event = self.poll_data();
-                    // A refused message is answered here, and pipelined commands may follow it.
-                    if event.is_none() && matches!(self.state, State::Command) {
+                    if self.poll_data() {
                         continue;
                     }
-                    return event;
+                    return None;
                 }
                 State::Chunk(_) => {
-                    let event = self.poll_chunk();
-                    if event.is_none() && matches!(self.state, State::Command) {
+                    if self.poll_chunk() {
                         continue;
                     }
-                    return event;
+                    return None;
                 }
                 _ => return None,
             };
@@ -660,16 +778,34 @@ impl Server {
                         }
                         _ => self.command(&line),
                     };
-                    if event.is_some() {
-                        return event;
-                    }
+                    self.events.extend(event);
                 }
                 Ok(None) => return None,
-                Err(e) => {
-                    self.framing(e);
-                    return None;
-                }
+                Err(e) => self.framing(e),
             }
+        }
+    }
+
+    /// The message started will not be completed: what waits of it is dropped and the caller told.
+    fn abort_message(&mut self) {
+        if core::mem::take(&mut self.open) {
+            self.events.retain(|e| !matches!(e, Event::MessageData(_)));
+            self.events.push_back(Event::MessageAbort);
+        }
+    }
+
+    /// Say that the data of a message is coming, when it comes in pieces.
+    fn start_message(&mut self) {
+        let Some(t) = &self.transaction else {
+            return;
+        };
+        if self.streaming {
+            self.open = true;
+            self.events.push_back(Event::MessageStart(Incoming {
+                mail: t.mail.clone(),
+                recipients: t.recipients.clone(),
+                recipient_dsn: t.dsn.clone(),
+            }));
         }
     }
 
@@ -697,33 +833,57 @@ impl Server {
         let _ = self.reject(&reply);
     }
 
-    fn poll_data(&mut self) -> Option<Event> {
+    /// Take what has arrived of the data after `DATA`. `false` when nothing more can be done for now.
+    fn poll_data(&mut self) -> bool {
+        let streaming = self.streaming;
         let State::Data(reader) = &mut self.state else {
-            return None;
+            return false;
         };
-        let content = match reader.read(&mut self.input) {
-            Ok(None) => return None,
-            Ok(Some(content)) => content,
-            Err(e) => {
-                self.framing(e);
-                return None;
+        let content = if streaming {
+            match reader.read_piece(&mut self.input, PIECE) {
+                Ok(DataPiece::Wait) => {
+                    // Said at once, so that nothing is kept while the rest of a refused message arrives.
+                    if reader.refusal().is_some() {
+                        self.abort_message();
+                    }
+                    return !self.events.is_empty();
+                }
+                Ok(DataPiece::Octets(octets)) => {
+                    if self.open {
+                        self.events
+                            .push_back(Event::MessageData(MessageData(octets)));
+                    }
+                    return true;
+                }
+                Ok(DataPiece::End(end)) => end.map(|()| Content::Streamed(reader.size() as u64)),
+                Err(e) => {
+                    self.framing(e);
+                    return true;
+                }
+            }
+        } else {
+            match reader.read(&mut self.input) {
+                Ok(None) => return false,
+                Ok(Some(content)) => content.map(Content::Whole),
+                Err(e) => {
+                    self.framing(e);
+                    return true;
+                }
             }
         };
         self.state = State::Command;
-        let transaction = self.transaction.take()?;
         let content = content.map_err(|e| match e {
             DataError::TooLarge => (552, (3, 4), "Message too large"),
             _ => (554, (6, 0), "Text line too long"),
         });
-        self.whole_message(transaction, content)
+        if let Some(transaction) = self.transaction.take() {
+            self.whole_message(transaction, content);
+        }
+        true
     }
 
     /// The data of a transaction has ended: hand it over, or refuse it, under LMTP once for each recipient.
-    fn whole_message(
-        &mut self,
-        transaction: Transaction,
-        content: Result<Vec<u8>, Refusal>,
-    ) -> Option<Event> {
+    fn whole_message(&mut self, transaction: Transaction, content: Result<Content, Refusal>) {
         self.owed = if self.config.lmtp {
             transaction.recipients.len()
         } else {
@@ -731,18 +891,22 @@ impl Server {
         };
         self.state = State::Message;
         match content {
-            Ok(content) => Some(Event::Message(Message {
+            Ok(Content::Whole(content)) => self.events.push_back(Event::Message(Message {
                 mail: transaction.mail,
                 recipients: transaction.recipients,
                 recipient_dsn: transaction.dsn,
                 content,
             })),
+            Ok(Content::Streamed(size)) => {
+                self.open = false;
+                self.events.push_back(Event::MessageEnd { size });
+            }
             Err((code, enhanced, text)) => {
+                self.abort_message();
                 let reply = Reply::fixed(code, Some(enhanced), text);
                 while matches!(self.state, State::Message) {
                     self.answer_message(&reply);
                 }
-                None
             }
         }
     }
@@ -750,13 +914,26 @@ impl Server {
     /// `BDAT`: whatever is said of it, the `size` octets behind it are read first.
     fn bdat(&mut self, size: u64, last: bool) {
         let refusal = self.chunk_refusal(size);
+        let mut first = false;
+        let mut dropped = false;
+        let max_line = self.config.max_text_line;
         if let Some(t) = &mut self.transaction {
             if refusal.is_none() {
-                t.chunks.get_or_insert_with(Vec::new);
+                first = t.chunks.is_none();
+                let binary = t.mail.binary_mime;
+                t.chunks
+                    .get_or_insert_with(|| Chunks::new(binary, max_line));
             } else {
                 // Nothing of a refused message is wanted, however long its last chunk takes to arrive.
                 t.chunks = None;
+                dropped = true;
             }
+        }
+        if dropped {
+            self.abort_message();
+        }
+        if first {
+            self.start_message();
         }
         self.state = State::Chunk(Chunk {
             left: size,
@@ -779,7 +956,7 @@ impl Server {
         let Some(t) = &self.transaction else {
             return Some((503, (5, 1), "Send MAIL first"));
         };
-        let held = t.chunks.as_ref().map_or(0, Vec::len) as u64;
+        let held = t.chunks.as_ref().map_or(0, |c| c.size);
         if t.failed {
             Some((503, (5, 1), "Send RSET first"))
         } else if t.recipients.is_empty() {
@@ -792,29 +969,53 @@ impl Server {
         }
     }
 
-    fn poll_chunk(&mut self) -> Option<Event> {
+    /// Take what has arrived of a `BDAT` chunk. `false` when nothing more can be done for now.
+    fn poll_chunk(&mut self) -> bool {
         let State::Chunk(chunk) = &mut self.state else {
-            return None;
+            return false;
         };
-        let octets = self
-            .input
-            .take(usize::try_from(chunk.left).unwrap_or(usize::MAX));
+        let wanted = usize::try_from(chunk.left).unwrap_or(usize::MAX);
+        let octets = self.input.take(wanted.min(PIECE));
         chunk.left = chunk.left.saturating_sub(octets.len() as u64);
+        let chunk = *chunk;
+        let taken = !octets.is_empty();
         // Only what was accepted is kept, so the size declared never sets what is held.
-        if chunk.refusal.is_none() {
-            if let Some(content) = self.transaction.as_mut().and_then(|t| t.chunks.as_mut()) {
-                content.extend_from_slice(&octets);
-            }
+        if chunk.refusal.is_none() && taken {
+            self.keep(octets);
         }
         if chunk.left > 0 {
-            return None;
+            return taken;
         }
-        let chunk = *chunk;
         self.state = State::Command;
-        self.end_of_chunk(chunk)
+        self.end_of_chunk(chunk);
+        true
     }
 
-    fn end_of_chunk(&mut self, chunk: Chunk) -> Option<Event> {
+    /// Some octets of an accepted chunk.
+    fn keep(&mut self, octets: Vec<u8>) {
+        let streaming = self.streaming;
+        let Some(chunks) = self.transaction.as_mut().and_then(|t| t.chunks.as_mut()) else {
+            return;
+        };
+        chunks.size += octets.len() as u64;
+        match octets.as_slice() {
+            [.., a, b] => chunks.last = [*a, *b],
+            [b] => chunks.last = [chunks.last[1], *b],
+            [] => {}
+        }
+        // A message that breaks the rules is refused at its end; nothing of it is kept or handed out from here on.
+        if chunks.check.push(&octets).is_err() {
+            chunks.content = Vec::new();
+            self.abort_message();
+        } else if !streaming {
+            chunks.content.extend_from_slice(&octets);
+        } else if self.open {
+            self.events
+                .push_back(Event::MessageData(MessageData(octets)));
+        }
+    }
+
+    fn end_of_chunk(&mut self, chunk: Chunk) {
         if let Some((code, enhanced, text)) = chunk.refusal {
             // RFC 2033 section 4.3: the last chunk is answered for each recipient, none when there is none.
             let replies = if self.config.lmtp && chunk.last {
@@ -832,49 +1033,59 @@ impl Server {
                 t.chunks = None;
             }
             self.count_error();
-            return None;
+            return;
         }
         if !chunk.last {
             let text = format!("{} octets received", chunk.size);
             self.reply(250, Some((0, 0)), &text);
-            return None;
+            return;
         }
-        let mut transaction = self.transaction.take()?;
-        let content = transaction.chunks.take().unwrap_or_default();
-        let content = self.checked(content, transaction.mail.binary_mime);
-        self.whole_message(transaction, content)
+        let Some(mut transaction) = self.transaction.take() else {
+            return;
+        };
+        // The first accepted chunk made it.
+        let Some(chunks) = transaction.chunks.take() else {
+            return;
+        };
+        let content = self.checked(chunks, transaction.mail.binary_mime);
+        self.whole_message(transaction, content);
     }
 
-    /// Hold what `BDAT` brought to the rules of message text: all of it, or the header section of a binary
-    /// message. A missing final CRLF is added to text, as the transfer after `DATA` would have.
-    fn checked(&self, mut content: Vec<u8>, binary: bool) -> Result<Vec<u8>, Refusal> {
-        let text = if binary {
-            header_section(&content)
-        } else {
-            &content[..]
-        };
-        let bad = text.split_inclusive(|&b| b == b'\n').any(|line| {
-            let body = line.strip_suffix(b"\r\n");
-            let body = body.unwrap_or(line);
-            body.contains(&b'\r')
-                || body.contains(&b'\n')
-                || body.len() + 2 > self.config.max_text_line
-        });
-        if bad {
+    /// What `BDAT` brought, held to the rules of message text. A missing final CRLF is added to text, as the
+    /// transfer after `DATA` would have.
+    fn checked(&mut self, chunks: Chunks, binary: bool) -> Result<Content, Refusal> {
+        let Chunks {
+            mut content,
+            mut size,
+            last,
+            check,
+        } = chunks;
+        if check.finish().is_err() {
             return Err((554, (6, 0), "Bare CR or LF, or a text line too long"));
         }
-        if !binary && !content.is_empty() && !content.ends_with(b"\r\n") {
-            content.extend_from_slice(b"\r\n");
-            if content.len() > self.config.max_message_size {
+        if !binary && size > 0 && (size < 2 || last != *b"\r\n") {
+            size += 2;
+            if size > self.config.max_message_size as u64 {
                 return Err((552, (3, 4), "Message too large"));
             }
+            if !self.streaming {
+                content.extend_from_slice(b"\r\n");
+            } else if self.open {
+                self.events
+                    .push_back(Event::MessageData(MessageData(b"\r\n".to_vec())));
+            }
         }
-        Ok(content)
+        Ok(if self.streaming {
+            Content::Streamed(size)
+        } else {
+            Content::Whole(content)
+        })
     }
 
     fn close(&mut self) {
         self.state = State::Closed;
         self.input = LineBuffer::new();
+        self.abort_message();
         self.transaction = None;
     }
 
@@ -952,6 +1163,7 @@ impl Server {
             Command::Rcpt { to, params } => return self.recipient(to, &params),
             Command::Data => self.data(),
             Command::Rset => {
+                self.abort_message();
                 self.transaction = None;
                 self.reply(250, Some((0, 0)), "OK");
             }
@@ -982,6 +1194,7 @@ impl Server {
     fn greet(&mut self, name: Domain, extended: bool) {
         self.helo = Some(name);
         self.extended = extended;
+        self.abort_message();
         self.transaction = None;
         let mut lines = Vec::from([String::from(self.config.domain.as_str())]);
         if extended {
@@ -1188,6 +1401,7 @@ impl Server {
             if t.failed || t.chunks.is_some() || t.mail.binary_mime {
                 t.failed = true;
                 t.chunks = None;
+                self.abort_message();
                 self.error(503, (5, 1), "Send RSET, then BDAT");
                 return;
             }
@@ -1205,6 +1419,7 @@ impl Server {
                     self.config.max_text_line,
                 ));
                 self.reply(354, None, "End data with <CR><LF>.<CR><LF>");
+                self.start_message();
             }
         }
     }

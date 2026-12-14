@@ -648,8 +648,12 @@ impl Connection<'_> {
                 }
             },
             Event::AuthResponse(response) => self.authenticate(server, &response),
-            // Handled by the caller.
-            Event::StartTls => server.shutdown(),
+            // `StartTls` is handled by the caller, and messages are not asked for in pieces.
+            Event::StartTls
+            | Event::MessageStart(_)
+            | Event::MessageData(_)
+            | Event::MessageEnd { .. }
+            | Event::MessageAbort => server.shutdown(),
         }
     }
 

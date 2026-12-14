@@ -48,12 +48,17 @@ pub use command::{
     Command, CommandError, MAX_AUTH_LINE, MAX_COMMAND_LINE, MAX_EXTENDED_COMMAND_LINE, MAX_PARAMS,
     Secret,
 };
-pub use data::{DataError, DataReader, MAX_TEXT_LINE, write_data};
+pub use data::{
+    ContentInfo, ContentScan, DataError, DataPiece, DataReader, DataWriter, MAX_TEXT_LINE,
+    TextCheck, write_data,
+};
 pub use dsn::{
     EnvelopeId, MAX_ENVID, MAX_ORCPT, MailDsn, Notify, OriginalRecipient, RcptDsn, Return,
 };
 pub use ehlo::Extensions;
 pub use param::{Param, XtextError, xtext_decode, xtext_encode};
 pub use reply::{EnhancedCode, MAX_REPLY_LINE, Reply, ReplyError, ReplyParser};
-pub use server::{Config, ConfigError, Event, MailFrom, Message, Server, StateError};
+pub use server::{
+    Config, ConfigError, Event, Incoming, MailFrom, Message, MessageData, Server, StateError,
+};
 pub use util::{base64_decode, base64_encode, constant_time_eq};

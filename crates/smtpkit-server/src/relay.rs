@@ -670,6 +670,10 @@ impl Relay {
                 }
                 Ok(Some(ClientEvent::Closed)) => true,
                 Ok(None) => false,
+                // The message was given whole.
+                Ok(Some(ClientEvent::SendContent)) => {
+                    return Err(Trouble::Smtp(ClientError::State));
+                }
                 Err(error) => {
                     // The QUIT that may be waiting is courtesy.
                     let _ = send(&mut stream, tls.as_mut(), secured, &smtp.take_output());
