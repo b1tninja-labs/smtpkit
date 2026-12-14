@@ -11,7 +11,7 @@
 use smtpkit_lookup::LookupError;
 use smtpkit_resolver::{StubResolver, Tlsa};
 
-/// The most `TLSA` records of one name that are looked at.
+/// The most usable `TLSA` records of one name that are kept. A name with more is not used.
 const MAX_RECORDS: usize = 32;
 
 /// The certificate usages of RFC 7672 section 3.1: a trust anchor of the chain, and the server's own certificate.
@@ -58,6 +58,32 @@ fn strongest(records: &[Tlsa]) -> Vec<Tlsa> {
         .collect()
 }
 
+/// Why an exchanger must not be used (section 2.1.2).
+#[derive(Debug)]
+pub(crate) enum Unusable {
+    /// A question could not be answered.
+    Lookup(LookupError),
+    /// More usable records than are kept: some would be left out, so the name is not judged by the rest.
+    TooMany,
+}
+
+impl From<LookupError> for Unusable {
+    fn from(error: LookupError) -> Self {
+        Self::Lookup(error)
+    }
+}
+
+/// The records that are judged by. Those that mean nothing are set aside before anything is counted, so that no
+/// number of them hides a usable one.
+fn select(records: Vec<Tlsa>) -> Result<Vec<Tlsa>, Unusable> {
+    let usable: Vec<Tlsa> = records.into_iter().filter(usable).collect();
+    let kept = strongest(&usable);
+    if kept.len() > MAX_RECORDS {
+        return Err(Unusable::TooMany);
+    }
+    Ok(kept)
+}
+
 /// An exchanger's name as the DNS gave it.
 pub(crate) struct Host<'a> {
     pub name: &'a str,
@@ -72,13 +98,13 @@ pub(crate) struct Host<'a> {
 ///
 /// # Errors
 ///
-/// The question could not be answered, so the exchanger must not be used (section 2.1.2).
+/// [`Unusable`]: the exchanger must not be used.
 pub(crate) fn find(
     dns: &mut StubResolver,
     host: &Host<'_>,
     port: u16,
     next_hops: &[&str],
-) -> Result<Option<Dane>, LookupError> {
+) -> Result<Option<Dane>, Unusable> {
     // Section 2.2.2: with an address answer that is not secure, the records are asked for only when the name is
     // itself an alias and the alias is secure.
     let mut bases = Vec::new();
@@ -97,16 +123,12 @@ pub(crate) fn find(
             Ok(answer) => answer,
             // No such name is no records; a name that cannot be asked about cannot have any.
             Err(LookupError::NoSuchDomain | LookupError::BadName) => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         if !secure || records.is_empty() {
             continue;
         }
-        let usable: Vec<Tlsa> = records
-            .into_iter()
-            .take(MAX_RECORDS)
-            .filter(usable)
-            .collect();
+        let records = select(records)?;
         let base = base.trim_end_matches('.');
         let mut names = vec![base.to_owned()];
         for next_hop in next_hops.iter().map(|n| n.trim_end_matches('.')) {
@@ -116,7 +138,7 @@ pub(crate) fn find(
         }
         return Ok(Some(Dane {
             base: base.to_owned(),
-            records: strongest(&usable),
+            records,
             names,
         }));
     }
@@ -150,6 +172,16 @@ mod tests {
         ] {
             assert!(!usable(&wrong), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn records_that_mean_nothing_do_not_crowd_out_usable_ones_and_too_many_usable_ones_are_refused()
+    {
+        let mut records: Vec<Tlsa> = (0..100).map(|_| record(1, 1, 1, 32)).collect();
+        records.push(record(3, 1, 1, 32));
+        assert_eq!(select(records).unwrap(), [record(3, 1, 1, 32)]);
+        let many: Vec<Tlsa> = (0..=MAX_RECORDS).map(|_| record(3, 1, 1, 32)).collect();
+        assert!(matches!(select(many), Err(Unusable::TooMany)));
     }
 
     #[test]

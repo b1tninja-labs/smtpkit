@@ -511,14 +511,8 @@ impl Direct {
                 Ok(found) => found.map(Arc::new),
                 // RFC 7672 section 2.1.2: not knowing is not the same as there being none.
                 Err(e) => {
-                    eprintln!("{name}: the TLSA records could not be looked up: {e:?}");
+                    unused(rules, name, &e);
                     failures.unanswered = true;
-                    if let Some(reports) = rules.reports {
-                        let policy = report_policy(PolicyType::Tlsa, Vec::new(), Vec::new());
-                        let mut flaw = FailureDetail::new(ResultType::DnssecInvalid);
-                        flaw.receiving_mx_hostname = Some(name.to_owned());
-                        reports.count(rules.domain, &policy, &[flaw]);
-                    }
                     return Host::Next;
                 }
             }
@@ -784,6 +778,27 @@ fn unnamed(name: &str) -> FailureDetail {
     flaw.receiving_mx_hostname = Some(name.to_owned());
     flaw.failure_reason_code = Some("the policy does not name this host".into());
     flaw
+}
+
+/// Say, and count, that an exchanger's `TLSA` records leave it unused (RFC 7672 section 2.1.2).
+fn unused(rules: &Rules<'_>, name: &str, why: &dane::Unusable) {
+    let (kind, why) = match why {
+        dane::Unusable::Lookup(e) => (
+            ResultType::DnssecInvalid,
+            format!("could not be looked up: {e:?}"),
+        ),
+        dane::Unusable::TooMany => (
+            ResultType::TlsaInvalid,
+            "are too many to be judged by".to_owned(),
+        ),
+    };
+    eprintln!("{name}: the TLSA records {why}");
+    if let Some(reports) = rules.reports {
+        let policy = report_policy(PolicyType::Tlsa, Vec::new(), Vec::new());
+        let mut flaw = FailureDetail::new(kind);
+        flaw.receiving_mx_hostname = Some(name.to_owned());
+        reports.count(rules.domain, &policy, &[flaw]);
+    }
 }
 
 /// Counts the sessions with one exchanger.

@@ -204,6 +204,18 @@ fn a_matching_end_entity_record_authenticates_a_certificate_no_authority_here_vo
     assert!(delivery("leaf.pem", |c| vec![c.ee()], |_| {}));
 }
 
+/// RFC 7672 section 2.2: with a usable record the server has to be authenticated, wherever in the answer it stands.
+#[test]
+fn a_usable_record_behind_many_unusable_ones_still_authenticates() {
+    // `PKIX-EE` means nothing here; the record after them is usable and of a key the server does not have.
+    let records = |_: &Certificates| {
+        let mut records: Vec<Record> = (0..32).map(|i| tlsa(1, 1, 1, vec![i; 32])).collect();
+        records.push(wrong());
+        records
+    };
+    assert!(!delivery("leaf.pem", records, |_| {}));
+}
+
 #[test]
 fn a_record_that_does_not_match_holds_the_message() {
     assert!(!delivery("leaf.pem", |_| vec![wrong()], |_| {}));
