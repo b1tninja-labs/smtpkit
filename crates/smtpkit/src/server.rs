@@ -397,10 +397,16 @@ impl Server {
         self.commands
     }
 
-    /// Whether message data is being received, for a caller that times data and commands differently.
+    /// Whether message data is being received, for a caller that times data and commands differently. A message
+    /// that has begun to arrive by `BDAT` is being received until its last chunk, the pauses between chunks included.
     #[must_use]
     pub fn is_receiving_data(&self) -> bool {
         matches!(self.state, State::Data(_) | State::Chunk(_))
+            || (matches!(self.state, State::Command)
+                && self
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|t| t.chunks.is_some()))
     }
 
     /// How many octets of the peer's are held: what waits unread, and what `BDAT` has brought of a message still

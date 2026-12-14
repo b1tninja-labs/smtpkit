@@ -296,6 +296,20 @@ fn stalled_message_data_times_out() {
 }
 
 #[test]
+fn a_message_left_between_chunks_times_out_as_data_does() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "data-timeout 1\n", None);
+    let mut peer = Peer::connect(server.address);
+    assert!(peer.reply().starts_with("220 "));
+    peer.expect("EHLO client.example.com\r\n", "250");
+    peer.expect("MAIL FROM:<sender@example.com>\r\n", "250");
+    peer.expect("RCPT TO:<alice@example.org>\r\n", "250");
+    peer.expect("BDAT 15\r\nSubject: half\r\n", "250");
+    assert!(peer.reply().starts_with("421 "));
+    assert_eq!(scratch.delivered("alice").len(), 0);
+}
+
+#[test]
 fn message_data_below_the_rate_floor_is_dropped() {
     let scratch = Scratch::new();
     let server = Running::start(&scratch, "min-data-rate 1000\ndata-grace 1\n", None);

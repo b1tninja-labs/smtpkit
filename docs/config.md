@@ -133,7 +133,8 @@ configuration may have `listen-lmtp` and no `listen`.
 Every address offers `CHUNKING` (RFC 3030): a message may arrive as `BDAT` chunks. It is held to what `DATA` holds a
 message to (a bare CR or LF, or a line over 1000 octets, refuses it with 554), counts against `max-message-size`, and a
 chunk that is refused is read to its end without being kept, however large it says it is; the timeouts and
-`min-data-rate` are what end a sender that states more than it sends.
+`min-data-rate` are what end a sender that states more than it sends. Those two hold from the first chunk to the last,
+the pauses between chunks included.
 
 `binarymime on` also offers `BINARYMIME`. The body of a message so declared may hold any octets, and is stored with
 every one of them: **the files are then not all CRLF text**, which a program reading the store must be ready for. Its

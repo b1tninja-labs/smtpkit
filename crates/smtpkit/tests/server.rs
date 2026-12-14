@@ -637,6 +637,13 @@ fn data_phase_is_reported() {
     assert!(server.is_receiving_data());
     send(&mut server, ".\r\n");
     assert!(!server.is_receiving_data());
+
+    // Between the chunks of a message too, since what has come is held.
+    let mut server = in_transaction(chunking_config());
+    send(&mut server, "BDAT 3\r\na\r\n");
+    assert!(server.is_receiving_data());
+    send(&mut server, "RSET\r\n");
+    assert!(!server.is_receiving_data());
 }
 
 #[test]
