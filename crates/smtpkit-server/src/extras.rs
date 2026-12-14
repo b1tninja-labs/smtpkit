@@ -1,15 +1,17 @@
-//! The settings of what the server does about its users' own mail after it has left: one-click unsubscription. All
-//! of it is off unless configured (`docs/config.md`).
+//! The settings of what the server does about mail after it has left, and reports about it: one-click
+//! unsubscription and feedback reports. All of it is off unless configured (`docs/config.md`).
 
 use std::path::PathBuf;
 
 use crate::Account;
-use crate::policy::{Problem, account, path};
+use crate::policy::{Problem, account, domain_name, path};
 
 /// The most list addresses.
 const MAX_LISTS: usize = 64;
 /// The longest URI prefix, so that the header field with its token stays within one line of 998 octets.
 const MAX_PREFIX: usize = 200;
+/// The most domains whose feedback reports count.
+const MAX_REPORTERS: usize = 64;
 
 /// A sender address whose mail is list mail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,15 @@ pub struct ListSettings {
     pub url: String,
 }
 
+/// Where feedback reports arrive, and whose count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackSettings {
+    /// The local address the reports are sent to.
+    pub address: Account,
+    /// The domains, lower case, whose signed reports count, their subdomains included.
+    pub reporters: Vec<String>,
+}
+
 /// The settings of this module.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Extras {
@@ -27,6 +38,8 @@ pub struct Extras {
     pub seal_key: Option<PathBuf>,
     /// The senders of list mail.
     pub lists: Vec<ListSettings>,
+    /// How feedback reports are taken in; without it, they are mail like any other.
+    pub feedback: Option<FeedbackSettings>,
 }
 
 /// What the lines said, with the line of each entry.
@@ -34,6 +47,8 @@ pub struct Extras {
 pub(crate) struct Draft {
     seal_key: Option<PathBuf>,
     lists: Vec<(usize, ListSettings)>,
+    feedback: Option<(usize, Account)>,
+    reporters: Vec<String>,
 }
 
 /// An `https` URI with a host, of characters that stand in `<...>` in a header field as they are.
@@ -70,17 +85,35 @@ impl Draft {
                 let url = url.to_owned();
                 self.lists.push((number, ListSettings { address, url }));
             }
+            "feedback" => {
+                if self.feedback.replace((number, account(value)?)).is_some() {
+                    return Err(Problem::Repeated);
+                }
+            }
+            "feedback-reporter" => {
+                let domain = domain_name(value)?.as_str().to_ascii_lowercase();
+                if self.reporters.contains(&domain) {
+                    return Err(Problem::Repeated);
+                }
+                if self.reporters.len() >= MAX_REPORTERS {
+                    return Err(Problem::BadValue);
+                }
+                self.reporters.push(domain);
+            }
             _ => return Err(Problem::UnknownKey),
         }
         Ok(())
     }
 
     /// Check what refers to the rest of the settings. `delivers` says whether an address is a local one, `signed`
-    /// whether a domain has a DKIM key. The error names a line, or a missing key.
+    /// whether a domain has a DKIM key, `relays` whether mail is sent on and `checks` whether senders are checked.
+    /// The error names a line, or a missing key.
     pub(crate) fn finish(
         self,
         delivers: impl Fn(&Account) -> bool,
         signed: impl Fn(&str) -> bool,
+        relays: bool,
+        checks: bool,
     ) -> Result<Extras, (Option<usize>, Problem)> {
         for (line, list) in &self.lists {
             if !delivers(&list.address) {
@@ -91,10 +124,33 @@ impl Draft {
                 return Err((None, Problem::Missing("dkim")));
             }
         }
-        if !self.lists.is_empty() && self.seal_key.is_none() {
+        let feedback = match self.feedback {
+            Some((line, address)) => {
+                if !delivers(&address) {
+                    return Err((Some(line), Problem::UnknownTarget));
+                }
+                // Who sent a report is told by its signature, and only mail that left can be reported.
+                let needed = [
+                    (checks, "resolver"),
+                    (relays, "relay-host"),
+                    (!self.reporters.is_empty(), "feedback-reporter"),
+                ];
+                if let Some((_, key)) = needed.iter().find(|(met, _)| !met) {
+                    return Err((None, Problem::Missing(key)));
+                }
+                Some(FeedbackSettings {
+                    address,
+                    reporters: self.reporters,
+                })
+            }
+            None if self.reporters.is_empty() => None,
+            None => return Err((None, Problem::Missing("feedback"))),
+        };
+        if (!self.lists.is_empty() || feedback.is_some()) && self.seal_key.is_none() {
             return Err((None, Problem::Missing("seal-key")));
         }
         Ok(Extras {
+            feedback,
             seal_key: self.seal_key,
             lists: self.lists.into_iter().map(|(_, l)| l).collect(),
         })

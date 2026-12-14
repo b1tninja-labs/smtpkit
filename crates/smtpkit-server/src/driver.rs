@@ -12,6 +12,7 @@ use smtpkit::{Config, ConfigError, Event, Incoming, Mailbox, Recipient, Reply, S
 use crate::Account;
 use crate::auth::{Credentials, MAX_USERS_FILE, Users, Verdict, check_plain};
 use crate::checks::{self, Assessment, Subject, assess, strip_claimed};
+use crate::feedback::{self, Finding};
 use crate::limits::{Limiter, Permit, RateFloor};
 use crate::policy::Settings;
 use crate::queue::{Envelope, Queued, Staged};
@@ -895,6 +896,10 @@ impl<'a> Connection<'a> {
             return Err((550, why));
         }
         let dmarc = assessment.as_ref().map_or("unchecked", |a| a.dmarc);
+        let signed_by = assessment
+            .as_ref()
+            .map_or_else(Vec::new, |a| a.signed.clone());
+        added.push_str(&self.origin_field(&id, now).unwrap_or_default());
         let results = assessment.map_or_else(Vec::new, |a| a.field);
         // Nobody else may have written results in this host's name (RFC 8601 section 5).
         let head = strip_claimed(spool.head(), &self.own_names());
@@ -936,6 +941,7 @@ impl<'a> Connection<'a> {
             accounts.len(),
             self.remote.len()
         );
+        self.read_feedback(spool, &signed_by, &id);
         Ok(())
     }
 
@@ -1105,6 +1111,45 @@ impl<'a> Connection<'a> {
             now,
         )?;
         Ok(())
+    }
+
+    /// The field by which a report about a message that is sent on can be told to be about one from here.
+    fn origin_field(&self, id: &str, now: SystemTime) -> Option<String> {
+        self.shared.settings.extras.feedback.as_ref()?;
+        if self.remote.is_empty() {
+            return None;
+        }
+        let (sealer, user) = (self.shared.sealer.as_ref()?, self.user.as_ref()?);
+        let field = feedback::origin_field(sealer, user, id, now);
+        if field.is_none() {
+            eprintln!("{id}: no origin field could be made");
+        }
+        field
+    }
+
+    /// Say what a report that has arrived at the `feedback` address is worth. It has been delivered already.
+    fn read_feedback(&self, spool: &Spool, signed: &[String], id: &str) {
+        let policy = &self.shared.settings.policy;
+        let settings = &self.shared.settings.extras.feedback;
+        let (false, Some(settings), Some(sealer)) =
+            (self.role.submission, settings, &self.shared.sealer)
+        else {
+            return;
+        };
+        let address = &settings.address;
+        let mailbox = policy.resolve_address(address.local(), address.domain());
+        if !mailbox.is_some_and(|m| self.accounts.contains(&m)) {
+            return;
+        }
+        if spool.len() > feedback::MAX_MESSAGE {
+            eprintln!("{id}: too long to be read as a feedback report");
+            return;
+        }
+        // A message this short is all in the head.
+        let finding = feedback::examine(sealer, &settings.reporters, spool.head(), signed);
+        if finding != Finding::NotReport {
+            eprintln!("{id}: {finding}");
+        }
     }
 
     /// The fields a message of one of this host's lists is given, or why it is refused.

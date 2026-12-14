@@ -59,6 +59,8 @@ pub(crate) struct Assessment {
     pub refuse: Option<&'static str>,
     /// The DMARC result, for the log.
     pub dmarc: &'static str,
+    /// The domains whose DKIM signatures passed.
+    pub signed: Vec<String>,
 }
 
 /// The resolver that every message's checks clone, so that they share its memory of failed lookups.
@@ -154,8 +156,8 @@ fn assess_with<L: Lookup>(
         (None, _) => (helo, Some(subject.helo)),
     };
 
-    let (dkim_pass, dkim_temperror) = dkim(lookup, client.timestamp, subject, &mut results)?;
-    let dkim_pass: Vec<&str> = dkim_pass.iter().map(String::as_str).collect();
+    let (signed, dkim_temperror) = dkim(lookup, client.timestamp, subject, &mut results)?;
+    let dkim_pass: Vec<&str> = signed.iter().map(String::as_str).collect();
     let dkim_temperror: Vec<&str> = dkim_temperror.iter().map(String::as_str).collect();
 
     let evaluation = smtpkit_dmarc::evaluate(
@@ -213,6 +215,7 @@ fn assess_with<L: Lookup>(
         field: field(subject.hostname, &results),
         refuse,
         dmarc: evaluation.result.as_str(),
+        signed,
     })
 }
 

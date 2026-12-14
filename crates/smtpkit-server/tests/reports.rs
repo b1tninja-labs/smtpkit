@@ -2,17 +2,23 @@
 //! smarthost, and where needed a DNS server made with dnskit. No mail leaves this machine.
 
 mod common;
+#[path = "../../smtpkit-resolver/tests/common/mod.rs"]
+mod dns;
 
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Secured, data, start_tls};
+use common::{Secured, clear_reply, connect, data, start_tls};
+use cryptokit::rsa::RsaPrivateKey;
+use dnskit::wire::{Rdata, Record};
 use smtpkit::base64_encode;
-use smtpkit_dkim::{VerifyOptions, verify};
+use smtpkit_dkim::{SignOptions, VerifyOptions, sign, verify};
 use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::users_line;
@@ -134,8 +140,8 @@ fn sender_text(store: &Path, port: u16, extra: &str) -> String {
     text(store, &all)
 }
 
-fn authenticated(sender: &Running) -> Secured {
-    let mut session = start_tls(sender.addresses[1]);
+fn authenticated(submission: SocketAddr) -> Secured {
+    let mut session = start_tls(submission);
     session.say("EHLO client.example.com\r\n", "250");
     let response = base64_encode(format!("\0alice@example.org\0{PASSWORD}").as_bytes());
     session.say(&format!("AUTH PLAIN {response}\r\n"), "235");
@@ -143,8 +149,8 @@ fn authenticated(sender: &Running) -> Secured {
 }
 
 /// Submit `content` to `recipients` and check how the reply to it begins.
-fn submit(sender: &Running, recipients: &[&str], content: &str, reply: &str) {
-    let mut session = authenticated(sender);
+fn submit(submission: SocketAddr, recipients: &[&str], content: &str, reply: &str) {
+    let mut session = authenticated(submission);
     session.say("MAIL FROM:<alice@example.org>\r\n", "250");
     for to in recipients {
         session.say(&format!("RCPT TO:<{to}>\r\n"), "250");
@@ -206,8 +212,8 @@ fn list_mail_carries_a_signed_one_click_unsubscription_of_its_own() {
     let settings = Settings::parse(&text).unwrap();
     let sender = Running::start(&text, &near.0);
 
-    submit(&sender, &["carol@remote.example"], NEWS, "250");
-    submit(&sender, &["dan@remote.example"], NEWS, "250");
+    submit(sender.addresses[1], &["carol@remote.example"], NEWS, "250");
+    submit(sender.addresses[1], &["dan@remote.example"], NEWS, "250");
     until("delivery", || {
         !far.delivered("remote.example", "carol").is_empty()
             && !far.delivered("remote.example", "dan").is_empty()
@@ -260,16 +266,16 @@ fn list_mail_that_cannot_be_given_the_fields_is_refused_and_other_mail_is_untouc
     let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
 
     let two = ["carol@remote.example", "dan@remote.example"];
-    submit(&sender, &two, NEWS, "554 5.5.3");
+    submit(sender.addresses[1], &two, NEWS, "554 5.5.3");
     let own = format!("List-Unsubscribe: <mailto:x@example.org>\r\n{NEWS}");
-    submit(&sender, &two[..1], &own, "554 5.6.0");
+    submit(sender.addresses[1], &two[..1], &own, "554 5.6.0");
     // A second author means no signature, so no list mail.
     let shared = NEWS.replace("From: News <", "From: a@example.net, News <");
-    submit(&sender, &two[..1], &shared, "554 5.7.0");
+    submit(sender.addresses[1], &two[..1], &shared, "554 5.7.0");
     assert_eq!(near.queued(), Vec::<String>::new());
 
     let plain = NEWS.replace("news@example.org", "alice@example.org");
-    submit(&sender, &two, &plain, "250");
+    submit(sender.addresses[1], &two, &plain, "250");
     until("delivery", || {
         !far.delivered("remote.example", "dan").is_empty()
     });
@@ -329,4 +335,228 @@ fn unsubscribe_settings() {
         panic!("a bad key was taken");
     };
     assert!(!error.to_string().contains("secret"), "{error}");
+}
+
+/// The key of `smtpkit-dkim`'s tests, with which the other side signs, and its record.
+fn their_key() -> (RsaPrivateKey, String) {
+    let file = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+    let value = |name: &str| {
+        file.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .expect("value in the key file")
+    };
+    let number = |name: &str| -> Vec<u8> {
+        let text = value(name);
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let key = RsaPrivateKey::from_be_bytes(&number("n"), &number("e"), &number("d")).unwrap();
+    (key, format!("v=DKIM1; k=rsa; p={}", value("spki")))
+}
+
+fn txt(owner: &str, value: &str) -> Record {
+    let strings = value.as_bytes().chunks(255).map(<[u8]>::to_vec).collect();
+    dns::record(owner, Rdata::Txt(strings))
+}
+
+/// `message` signed as `domain` would.
+fn signed_by(domain: &str, message: &str) -> String {
+    let (key, _) = their_key();
+    let field = sign(message.as_bytes(), &key, &SignOptions::new(domain, "sel")).unwrap();
+    format!("{field}{message}")
+}
+
+/// Hand `message` to the server on its port 25, as a stranger does, and check that it is taken.
+fn send_in_clear(address: SocketAddr, from: &str, to: &str, message: &str) {
+    let mut stream = connect(address);
+    assert!(clear_reply(&mut stream).starts_with("220"));
+    for (command, expected) in [
+        ("EHLO mail.remote.example\r\n".to_owned(), "250"),
+        (format!("MAIL FROM:<{from}>\r\n"), "250"),
+        (format!("RCPT TO:<{to}>\r\n"), "250"),
+        ("DATA\r\n".to_owned(), "354"),
+        (format!("{message}.\r\n"), "250"),
+    ] {
+        stream.write_all(command.as_bytes()).unwrap();
+        let reply = clear_reply(&mut stream);
+        assert!(reply.starts_with(expected), "{command:?} gave {reply:?}");
+    }
+}
+
+/// The server as the program it is, so that what it says can be read.
+struct Program {
+    addresses: Vec<SocketAddr>,
+    said: Arc<Mutex<Vec<String>>>,
+    child: Child,
+}
+
+impl Program {
+    /// `listeners` is how many addresses `text` has it listen on.
+    fn start(text: &str, directory: &Path, listeners: usize) -> Self {
+        let settings = directory.join("server.conf");
+        std::fs::write(&settings, text).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_smtpkit-server"))
+            .arg(&settings)
+            .arg("--stop-on-stdin-eof")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let errors = BufReader::new(child.stderr.take().unwrap());
+        let log = Arc::clone(&said);
+        thread::spawn(move || {
+            for line in errors.lines().map_while(Result::ok) {
+                log.lock().unwrap().push(line);
+            }
+        });
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let addresses = output
+            .lines()
+            .take(listeners)
+            .map(|line| {
+                let line = line.unwrap();
+                let address = line.strip_prefix("listening on ").unwrap();
+                address.split(' ').next().unwrap().parse().unwrap()
+            })
+            .collect();
+        Self {
+            addresses,
+            said,
+            child,
+        }
+    }
+
+    /// Wait for a line of the log that holds `what`.
+    fn says(&self, what: &str) -> String {
+        let mut found = None;
+        until(what, || {
+            let said = self.said.lock().unwrap();
+            found = said.iter().find(|line| line.contains(what)).cloned();
+            found.is_some()
+        });
+        found.unwrap()
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        // Closing its input stops it.
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+fn complaint(original: &str) -> String {
+    format!(
+        "From: <fbl@remote.example>\r\nTo: <abuse@example.org>\r\nSubject: complaint\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/report; report-type=feedback-report; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nSomebody did not want this.\r\n\
+         --b\r\nContent-Type: message/feedback-report\r\n\r\n\
+         Feedback-Type: abuse\r\nUser-Agent: test/1\r\nVersion: 1\r\n\r\n\
+         --b\r\nContent-Type: message/rfc822\r\n\r\n{original}\r\n--b--\r\n"
+    )
+}
+
+#[test]
+fn a_feedback_report_about_mail_sent_on_is_checked_and_said() {
+    let (_, record) = their_key();
+    let zone = dns::zone("example", &[txt("sel._domainkey.remote.example", &record)]);
+    let dns = dns::Server::zones(vec![zone]);
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0);
+    let extra = format!(
+        "seal-key {}\nresolver {}\nalias abuse@example.org alice@example.org\n\
+         feedback abuse@example.org\nfeedback-reporter remote.example\n",
+        near.0.join("seal-key").display(),
+        dns.address
+    );
+    let text = sender_text(&near.0, other.addresses[1].port(), &extra);
+    let server = Program::start(&text, &near.0, 2);
+    let content = "From: <alice@example.org>\r\nSubject: offer\r\n\r\nthe body, kept private\r\n";
+    submit(
+        server.addresses[1],
+        &["carol@remote.example"],
+        content,
+        "250",
+    );
+    until("delivery", || {
+        !far.delivered("remote.example", "carol").is_empty()
+    });
+    let arrived = far.delivered("remote.example", "carol").remove(0);
+    let origin = field(&arrived, "Smtpkit-Origin");
+    assert!(!origin.contains("alice"), "{origin}");
+
+    let port25 = server.addresses[0];
+    let report = complaint(&arrived);
+    let from = "fbl@remote.example";
+    send_in_clear(port25, from, "abuse@example.org", &report);
+    let line = server.says("set aside: no listed reporter signed it");
+    assert!(!line.contains("kept private"), "{line}");
+    send_in_clear(
+        port25,
+        from,
+        "abuse@example.org",
+        &signed_by("remote.example", &report),
+    );
+    let line = server.says("feedback report from remote.example: Abuse, 1 incident(s)");
+    assert!(line.contains("submitted by alice@example.org"), "{line}");
+    let made_up = complaint("Subject: never sent\r\n");
+    send_in_clear(
+        port25,
+        from,
+        "abuse@example.org",
+        &signed_by("remote.example", &made_up),
+    );
+    server.says("set aside: the reported message is not shown to be from here");
+    // Each is in the mailbox like any other mail, and nothing was sent about any of them.
+    assert_eq!(near.delivered("example.org", "alice").len(), 3);
+    assert_eq!(near.queued(), Vec::<String>::new());
+}
+
+#[test]
+fn feedback_settings() {
+    let store = std::env::temp_dir();
+    let parse = |extra: &str| Settings::parse(&sender_text(&store, 1, extra));
+    let parts = [
+        "seal-key k\n",
+        "resolver 127.0.0.1:53\n",
+        "feedback alice@example.org\n",
+        "feedback-reporter isp.test\n",
+    ];
+    assert!(parse(&parts.concat()).is_ok());
+    for (left_out, missing) in [
+        (0, "seal-key"),
+        (1, "resolver"),
+        (2, "feedback"),
+        (3, "feedback-reporter"),
+    ] {
+        let mut some = parts.to_vec();
+        some.remove(left_out);
+        assert_eq!(
+            parse(&some.concat()).unwrap_err().problem,
+            Problem::Missing(missing)
+        );
+    }
+    // Without a smarthost nothing leaves that could be reported.
+    let alone = text(&store, &parts.concat());
+    assert_eq!(
+        Settings::parse(&alone).unwrap_err().problem,
+        Problem::Missing("relay-host")
+    );
+    let problem = |extra: &str| {
+        parse(&format!("{}{extra}", parts.concat()))
+            .unwrap_err()
+            .problem
+    };
+    assert_eq!(problem("feedback alice@example.org\n"), Problem::Repeated);
+    assert_eq!(problem("feedback-reporter ISP.test\n"), Problem::Repeated);
+    assert_eq!(
+        problem("feedback-reporter not a domain\n"),
+        Problem::BadValue
+    );
 }

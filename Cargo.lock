@@ -160,6 +160,7 @@ dependencies = [
  "smtpkit",
  "smtpkit-dkim",
  "smtpkit-dmarc",
+ "smtpkit-feedback",
  "smtpkit-lookup",
  "smtpkit-resolver",
  "smtpkit-spf",

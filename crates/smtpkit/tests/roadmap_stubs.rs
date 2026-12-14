@@ -102,10 +102,6 @@ fn mail_tlsrpt() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "mail.feedback"]
-fn mail_feedback() {
-    unimplemented!();
-}
+// mail.feedback: built, see ROADMAP.md.
 
 // mail.unsubscribe: built, see ROADMAP.md.

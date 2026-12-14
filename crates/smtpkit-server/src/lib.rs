@@ -6,6 +6,7 @@ mod checks;
 pub mod driver;
 mod durable;
 pub mod extras;
+mod feedback;
 pub mod limits;
 pub mod policy;
 pub mod queue;

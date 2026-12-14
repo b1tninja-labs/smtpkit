@@ -288,6 +288,35 @@ which prints the list address and the recipient, or fails when this server did n
 `seal-key` is 64 hexadecimal digits (`openssl rand -hex 32`); keep it readable by the server alone. Changing it makes
 every URI already sent unusable.
 
+## Feedback reports
+
+```text
+seal-key /etc/smtpkit/seal-key
+feedback abuse@example.org
+feedback-reporter fbl.provider.example
+```
+
+`feedback` is the local address that mail providers send abuse reports to (RFC 5965); it has to deliver to a mailbox.
+It needs `resolver`, `relay-host`, `seal-key` and at least one `feedback-reporter`.
+
+With it, every submitted message that is sent on gets a field `Smtpkit-Origin`: a token sealed with `seal-key` that
+names the submitter's account, the time and the name this server gave the message. A report arriving at the address on
+`listen` or `listen-tls` is then judged on two things:
+
+- **who sent it**: its `From` has one domain, and a DKIM signature of a listed reporter at or above that domain passes
+  (a listed domain covers its subdomains);
+- **whether the mail was this host's**: the reported message, or its header section, has a token this server made.
+
+The outcome is one line in the log, such as `feedback report from fbl.provider.example: Abuse, 1 incident(s), about
+ID submitted by alice@example.org at SECONDS`, or `feedback report set aside:` and why. Nothing else happens: the
+report is delivered to the mailbox like any mail, whatever it was judged to be, nothing is stored about it, nothing is
+sent and no account is touched. Read the log and decide (RFC 5965 section 8.2 warns against acting on reports
+automatically). A report may be repeated, and whoever received one of your messages has its token.
+
+A reporter that strips unknown header fields from what it quotes cannot be checked and its reports are set aside. So
+are reports about mail sent before this was configured, or under another `seal-key`. A message over 1 MiB is
+delivered without being read as a report, and LMTP and submission are not looked at.
+
 ## Checking senders
 
 With one or more `resolver` lines, mail that arrives on `listen` and `listen-tls` is checked with SPF, DKIM, DMARC,
@@ -363,7 +392,9 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `relay-delay-notice` | seconds a message waits before its submitter is told, 0 to 2592000; 0 tells nothing | once | 14400 |
 | `relay-expire` | seconds after which a message is given up on, 1 to 2592000 | once | 432000 |
 | `dkim` | domain, selector and PEM file of an RSA key, the rest of the line | once a domain, at most 64; needs a submission listener | none: nothing is signed |
-| `seal-key` | file of 64 hexadecimal digits, the rest of the line | once, with `unsubscribe` | none |
+| `seal-key` | file of 64 hexadecimal digits, the rest of the line | once, with `unsubscribe` or `feedback` | none |
+| `feedback` | the local address abuse reports arrive at | once; needs `resolver`, `relay-host`, `seal-key` and `feedback-reporter` | none: reports are only mail |
+| `feedback-reporter` | a domain whose signed reports count, subdomains included | with `feedback`, at most 64 | |
 | `unsubscribe` | a list address and the `https://` prefix of its unsubscription URIs, at most 200 characters | once an address, at most 64; needs a `dkim` key for its domain | none |
 | `resolver` | address and port of a recursive DNS resolver | 0 to 8 | none: senders are not checked |
 | `dmarc` | `record` or `reject` | once; needs `resolver` | `record` |

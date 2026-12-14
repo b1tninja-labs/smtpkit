@@ -283,3 +283,15 @@ editorial), none changing what a sender writes.
 
 Choices: the token is the list and recipient sealed, not an identifier looked up, so nothing is stored; no `mailto`
 alternative is written; a list message that already has either field is refused rather than rewritten.
+
+## Read for taking in feedback reports (2026-12-13)
+
+| Text | Sections read | What it decided |
+|---|---|---|
+| RFC 5965 (verified erratum 4421, an example) | §2, §3, §4, §8 | a report is a claim: vet its origin, take no action on it, ignore what deviates |
+| RFC 6650 (no errata) | §4, §5 | reports are taken as ordinary mail, an unknown `Feedback-Type` is not refused |
+
+Choices: the origin is vetted with DKIM against a list, one of the schemes §8.2 names; the reported mail is known by a
+sealed header field and not by re-verifying its DKIM signature, which a header-only or redacted copy cannot pass;
+a report that is set aside is still delivered, not refused.
+

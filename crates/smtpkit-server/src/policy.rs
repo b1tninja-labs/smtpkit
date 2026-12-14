@@ -441,7 +441,9 @@ impl Draft {
                     return Err(Problem::BadValue);
                 }
             }
-            "seal-key" | "unsubscribe" => self.extras.line(number, key, value)?,
+            "seal-key" | "unsubscribe" | "feedback" | "feedback-reporter" => {
+                self.extras.line(number, key, value)?;
+            }
             _ => self.single(number, key, value)?,
         }
         Ok(())
@@ -597,7 +599,7 @@ impl Draft {
         let signed = |domain: &str| self.dkim.iter().any(|(_, k)| k.domain == domain);
         let extras = self
             .extras
-            .finish(delivers, signed)
+            .finish(delivers, signed, relay.is_some(), checks.is_some())
             .map_err(|(line, problem)| SettingsError { line, problem })?;
 
         Ok(Settings {
@@ -648,7 +650,7 @@ pub(crate) fn path(value: &str) -> Result<PathBuf, Problem> {
 }
 
 /// A domain name, not an address literal.
-fn domain_name(value: &str) -> Result<Domain, Problem> {
+pub(crate) fn domain_name(value: &str) -> Result<Domain, Problem> {
     Domain::parse(value)
         .ok()
         .filter(|d| !d.is_literal())
