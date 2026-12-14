@@ -112,7 +112,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.ext.dsn`: `RET`, `ENVID`, `NOTIFY` and `ORCPT` are parsed, stored and sent, offered to submitters only; the reports they ask for go to the submitter's own mailbox. | RFC 3461 §4, §5.2, §6 | `crates/smtpkit-server/tests/relay.rs::delivery_status_requests_are_stored_and_sent_on` |
 | [open] | `smtp.ext.chunking`: `CHUNKING` and `BINARYMIME`: `BDAT` in both directions. | RFC 3030 §2, §3 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_chunking` |
 | [ok] | `smtp.ext.requiretls`: the `REQUIRETLS` parameter is offered inside TLS, carried with the message and honoured when sending: to the smarthost only if it offers the extension, else the message is reported and not sent. A `TLS-Required: No` header field changes nothing here (`docs/config.md`). | RFC 8689 §2, §4, §5 | `crates/smtpkit-server/tests/relay.rs::a_requiretls_message_goes_only_to_a_server_that_offers_it` |
-| [open] | `smtp.ext.lmtp`: LMTP: `LHLO` and one reply per accepted recipient after the data. | RFC 2033 §4 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_lmtp` |
+| [ok] | `smtp.ext.lmtp`: LMTP: `LHLO` and one reply per accepted recipient after the data, in the server and the client; the hosted server takes it on loopback and stores each recipient's copy on its own. | RFC 2033 §4, §5 | `crates/smtpkit/tests/server.rs::lmtp_greets_with_lhlo_and_answers_each_recipient` |
 
 ## M5 webmail (optional)
 

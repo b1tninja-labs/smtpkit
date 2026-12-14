@@ -372,3 +372,70 @@ fn the_binary_reads_its_settings_and_stores_mail() {
     let new = scratch.0.join("mail/example.org/alice/new");
     assert_eq!(std::fs::read_dir(new).unwrap().count(), 1);
 }
+
+/// A store that cannot take bob's mail.
+struct NoBob(DirStore);
+
+impl Delivery for NoBob {
+    fn deliver(
+        &self,
+        to: &[Account],
+        parts: &[&[u8]],
+        now: SystemTime,
+    ) -> Result<String, StoreError> {
+        if to.iter().any(|a| a.local() == "bob") {
+            return Err(StoreError::Io(std::io::ErrorKind::StorageFull));
+        }
+        self.0.deliver(to, parts, now)
+    }
+}
+
+#[test]
+fn an_lmtp_listener_answers_for_each_recipient_as_stored() {
+    let scratch = Scratch::new();
+    // Limits that a front mail server would pass at once.
+    let settings = settings_text(
+        &scratch.0,
+        "listen-lmtp 127.0.0.1:0\nmessages-per-window 1\ncommands-per-window 5\n",
+    );
+    let store = NoBob(DirStore::open(scratch.0.clone()).unwrap());
+    let host = Host::bind(Settings::parse(&settings).unwrap(), Arc::new(store)).unwrap();
+    let address = host.local_addrs().unwrap()[1];
+    assert!(host.roles()[1].lmtp && !host.roles()[0].lmtp);
+    let stop = host.stop_handle();
+    let thread = thread::spawn(move || host.run());
+
+    let mut peer = Peer::connect(address);
+    assert!(peer.reply().starts_with("220 mx.example.org LMTP"));
+    peer.expect("EHLO front.example.org\r\n", "500");
+    peer.expect("LHLO front.example.org\r\n", "250");
+    let message =
+        "Authentication-Results: example.org; dmarc=pass\r\nSubject: hi\r\n\r\nbody\r\n.\r\n";
+    for _ in 0..2 {
+        peer.expect("MAIL FROM:<sender@example.com>\r\n", "250");
+        peer.expect("RCPT TO:<bob@example.org>\r\n", "250");
+        peer.expect("RCPT TO:<nobody@example.org>\r\n", "550");
+        peer.expect("RCPT TO:<carol@elsewhere.example>\r\n", "550");
+        peer.expect("RCPT TO:<alice@example.org>\r\n", "250");
+        peer.expect("RCPT TO:<Postmaster>\r\n", "250");
+        peer.expect("DATA\r\n", "354");
+        peer.expect(message, "451 4.3.0");
+        assert!(peer.reply().starts_with("250 2.0.0"));
+        assert!(peer.reply().starts_with("250 2.0.0"));
+    }
+    peer.expect("QUIT\r\n", "221");
+    stop.stop();
+    thread.join().unwrap();
+
+    // Alice and the postmaster are one account: one copy of each message, and nothing for bob.
+    let got = scratch.delivered("alice");
+    assert_eq!((got.len(), scratch.delivered("bob").len()), (2, 0));
+    let unfolded = got[0].replace("\r\n\t", " ");
+    assert!(
+        unfolded.starts_with("Return-Path: <sender@example.com>\r\n"),
+        "{unfolded}"
+    );
+    assert!(unfolded.contains(" with LMTP "), "{unfolded}");
+    // What the front server found stays.
+    assert!(unfolded.contains("dmarc=pass"), "{unfolded}");
+}

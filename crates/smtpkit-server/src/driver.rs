@@ -110,6 +110,8 @@ pub struct Role {
     pub submission: bool,
     /// Speaks TLS from the first octet (RFC 8314 section 3.3).
     pub implicit_tls: bool,
+    /// Speaks LMTP (RFC 2033) to a mail server on this host, which has done the checking and is not rate limited.
+    pub lmtp: bool,
 }
 
 impl Shared {
@@ -127,6 +129,7 @@ impl Shared {
         config.dsn = role.submission;
         // Announced inside TLS only. What arrives from outside is stored here and never sent on.
         config.requiretls = self.identity.is_some();
+        config.lmtp = role.lmtp;
         config
     }
 
@@ -170,7 +173,7 @@ impl Host {
         delivery: Arc<dyn Delivery>,
         credentials: Option<Arc<dyn Credentials>>,
     ) -> Result<Self, StartError> {
-        if settings.listen.is_empty() {
+        if settings.listen.is_empty() && settings.listen_lmtp.is_empty() {
             return Err(StartError::NoListener);
         }
         let identity = settings
@@ -218,16 +221,18 @@ impl Host {
         });
         let settings = &shared.settings;
         let kinds = [
-            (&settings.listen, false, false),
-            (&settings.listen_tls, false, true),
-            (&settings.listen_submission, true, false),
-            (&settings.listen_submissions, true, true),
+            (&settings.listen, false, false, false),
+            (&settings.listen_tls, false, true, false),
+            (&settings.listen_submission, true, false, false),
+            (&settings.listen_submissions, true, true, false),
+            (&settings.listen_lmtp, false, false, true),
         ];
         let mut listeners = Vec::new();
-        for (addresses, submission, implicit_tls) in kinds {
+        for (addresses, submission, implicit_tls, lmtp) in kinds {
             let role = Role {
                 submission,
                 implicit_tls,
+                lmtp,
             };
             for address in addresses {
                 // Fail now, not on the first connection.
@@ -419,7 +424,8 @@ fn serve(
         let start_tls = connection.answer_events(&mut server, suite.as_deref());
         while counted < server.commands_received() {
             counted += 1;
-            if permit.command(Instant::now()).is_err() {
+            // A mail server handing over over LMTP sends as much as it has.
+            if !role.lmtp && permit.command(Instant::now()).is_err() {
                 server.shutdown();
                 break;
             }
@@ -617,6 +623,10 @@ impl Connection<'_> {
                 }
             }
             Event::Recipient(to) => self.recipient(server, &to),
+            Event::Message(message) if self.role.lmtp => {
+                self.hand_over(server, &message, cipher);
+                self.accounts.clear();
+            }
             Event::Message(message) => {
                 let verdict = self.take_message(server, &message, cipher);
                 self.accounts.clear();
@@ -770,6 +780,7 @@ impl Connection<'_> {
             peer,
             hostname: shared.settings.hostname.as_str(),
             extended: server.is_extended(),
+            lmtp: false,
             tls: server.is_tls(),
             authenticated: server.is_authenticated(),
             cipher,
@@ -842,6 +853,78 @@ impl Connection<'_> {
             self.remote.len()
         );
         Ok(())
+    }
+
+    /// Store a message handed over with LMTP and answer for each recipient as it fares (RFC 2033 section 4.2).
+    /// The peer is this host's own mail server: the message is taken as it comes, nothing about its sender is
+    /// checked, and results it wrote are left where they are.
+    fn hand_over(&self, server: &mut Server, message: &Message, cipher: Option<&str>) {
+        if too_many_hops(&message.content) {
+            reject(
+                server,
+                554,
+                "5.4.6 Too many hops, or an unreadable header section",
+            );
+            return;
+        }
+        let shared = self.shared;
+        let now = SystemTime::now();
+        let id = shared.next_id(now);
+        let return_path = message.mail.from.as_ref().map(ToString::to_string);
+        let recipient = match message.recipients.as_slice() {
+            [only] => Some(only.to_string()),
+            _ => None,
+        };
+        let helo = server.helo().map_or_else(String::new, ToString::to_string);
+        let trace = trace_fields(&TraceInfo {
+            helo: &helo,
+            peer: self.peer,
+            hostname: shared.settings.hostname.as_str(),
+            extended: true,
+            lmtp: true,
+            tls: server.is_tls(),
+            authenticated: false,
+            cipher,
+            id: &id,
+            return_path: return_path.as_deref(),
+            recipient: recipient.as_deref(),
+            now,
+        });
+        // An account named twice gets one copy, and both names the same answer.
+        let mut done: Vec<(Account, bool)> = Vec::new();
+        for to in &message.recipients {
+            let account = shared.settings.policy.resolve(to);
+            let stored = account.is_some_and(|account| {
+                if let Some((_, stored)) = done.iter().find(|(a, _)| *a == account) {
+                    return *stored;
+                }
+                let result = shared.delivery.deliver(
+                    std::slice::from_ref(&account),
+                    &[&trace, &message.content],
+                    now,
+                );
+                if let Err(e) = &result {
+                    eprintln!("could not store {id} for {account}: {e}");
+                }
+                done.push((account, result.is_ok()));
+                result.is_ok()
+            });
+            let (code, text) = if stored {
+                (250, "2.0.0 OK")
+            } else {
+                (451, "4.3.0 Message not stored, try later")
+            };
+            if let Ok(reply) = Reply::new(code, text) {
+                // One reply for each recipient: this cannot fail.
+                let _ = server.answer_recipient(&reply);
+            }
+        }
+        eprintln!(
+            "handed over {id}: {} octets, {} of {} mailbox(es) stored",
+            message.content.len(),
+            done.iter().filter(|(_, stored)| *stored).count(),
+            done.len()
+        );
     }
 
     /// Put a report of delivery in the submitter's mailbox, for the local recipients that asked for one (RFC 3461

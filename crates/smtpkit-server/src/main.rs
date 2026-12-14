@@ -72,6 +72,7 @@ fn run() -> Result<(), String> {
     let addresses = host.local_addrs().map_err(|e| e.to_string())?;
     for (address, role) in addresses.into_iter().zip(host.roles()) {
         let kind = match (role.submission, role.implicit_tls) {
+            _ if role.lmtp => " (LMTP)",
             (false, false) => "",
             (false, true) => " (TLS)",
             (true, false) => " (submission)",

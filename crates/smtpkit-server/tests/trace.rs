@@ -12,6 +12,7 @@ fn info() -> TraceInfo<'static> {
         peer: "192.0.2.7".parse().unwrap(),
         hostname: "mx.example.org",
         extended: true,
+        lmtp: false,
         tls: false,
         authenticated: false,
         cipher: None,

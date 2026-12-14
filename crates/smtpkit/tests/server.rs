@@ -884,3 +884,118 @@ fn config_with_implicit_tls() -> Config {
         ..config()
     }
 }
+
+fn lmtp_config() -> Config {
+    let mut config = config();
+    config.lmtp = true;
+    config
+}
+
+/// An LMTP server with a message of three recipients, the last two the same, waiting for its answers.
+fn lmtp_message(mut config: Config, body: &str) -> Server {
+    config.lmtp = true;
+    let mut s = Server::new(config).unwrap();
+    assert_eq!(text(&mut s), "220 foo.com LMTP\r\n");
+    s.receive(
+        format!(
+            "LHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\nRCPT TO:<c@foo.com>\r\n\
+             RCPT TO:<c@foo.com>\r\nDATA\r\n{body}"
+        )
+        .as_bytes(),
+    );
+    loop {
+        match s.poll() {
+            Some(Event::Mail(_) | Event::Recipient(_)) => s.accept().unwrap(),
+            Some(Event::Message(m)) => {
+                assert_eq!(m.recipients.len(), 3);
+                break;
+            }
+            None => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let out = text(&mut s);
+    assert!(out.contains("354 "), "{out}");
+    s
+}
+
+#[test]
+fn lmtp_greets_with_lhlo_and_answers_each_recipient() {
+    let mut s = Server::new(lmtp_config()).unwrap();
+    let _ = s.take_output();
+    for hello in ["EHLO bar.com\r\n", "HELO bar.com\r\n"] {
+        assert_eq!(send(&mut s, hello), "500 5.5.1 This is LMTP, send LHLO\r\n");
+    }
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\n"),
+        "503 5.5.1 Send LHLO first\r\n"
+    );
+    let greeted = send(&mut s, "LHLO bar.com\r\n");
+    for offered in ["250-PIPELINING", "250-8BITMIME", "250-ENHANCEDSTATUSCODES"] {
+        assert!(greeted.contains(offered), "{greeted}");
+    }
+    // No recipient was taken: DATA is refused (RFC 2033 section 4.2).
+    assert!(
+        send(&mut s, "MAIL FROM:<a@bar.com>\r\nDATA\r\n")
+            .ends_with("503 5.5.1 No valid recipients\r\n")
+    );
+
+    let ok = Reply::new(250, "2.0.0 stored").unwrap();
+    let full = Reply::new(452, "4.2.2 over quota").unwrap();
+    let mut s = lmtp_message(config(), "hi\r\n.\r\nNOOP\r\n");
+    // Nothing is said for the message as a whole.
+    assert_eq!(text(&mut s), "");
+    assert_eq!(
+        s.answer_recipient(&Reply::new(354, "go").unwrap()),
+        Err(StateError)
+    );
+    s.answer_recipient(&ok).unwrap();
+    s.answer_recipient(&full).unwrap();
+    s.answer_recipient(&ok).unwrap();
+    assert_eq!(
+        text(&mut s),
+        "250 2.0.0 stored\r\n452 4.2.2 over quota\r\n250 2.0.0 stored\r\n"
+    );
+    assert_eq!(s.answer_recipient(&ok), Err(StateError));
+    // The pipelined command waited, and the transaction is over.
+    assert_eq!(send(&mut s, ""), "250 2.0.0 OK\r\n");
+
+    // One answer for all that are left, whether given or not decided.
+    let mut s = lmtp_message(config(), "hi\r\n.\r\n");
+    s.answer_recipient(&full).unwrap();
+    s.accept().unwrap();
+    assert_eq!(
+        text(&mut s),
+        "452 4.2.2 over quota\r\n250 2.0.0 OK\r\n250 2.0.0 OK\r\n"
+    );
+    let mut s = lmtp_message(config(), "hi\r\n.\r\n");
+    s.answer_recipient(&ok).unwrap();
+    assert_eq!(s.poll(), None);
+    assert_eq!(
+        text(&mut s),
+        "250 2.0.0 stored\r\n451 4.3.0 Message not stored\r\n451 4.3.0 Message not stored\r\n"
+    );
+
+    // A message the server itself refuses is refused once for each recipient.
+    let mut small = config();
+    small.max_message_size = 4;
+    let mut s = lmtp_message(small, "");
+    assert_eq!(
+        send(&mut s, "too long\r\n.\r\n"),
+        "552 5.3.4 Message too large\r\n".repeat(3)
+    );
+
+    // Refusing many recipients of one message is one error: the limit cuts no answer off.
+    let mut strict = config();
+    strict.max_errors = 1;
+    let mut s = lmtp_message(strict, "hi\r\n.\r\n");
+    s.reject(&full).unwrap();
+    assert_eq!(text(&mut s), "452 4.2.2 over quota\r\n".repeat(3));
+    assert!(!s.is_closed());
+
+    // Outside LMTP there is one reply and no per-recipient answer.
+    let mut s = in_transaction(config());
+    s.receive(b"DATA\r\nhi\r\n.\r\n");
+    assert!(matches!(s.poll(), Some(Event::Message(_))));
+    assert_eq!(s.answer_recipient(&ok), Err(StateError));
+}

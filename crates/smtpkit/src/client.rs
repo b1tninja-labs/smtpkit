@@ -226,6 +226,9 @@ pub struct Client {
     mail_dsn: MailDsn,
     recipient_dsn: Vec<RcptDsn>,
     requiretls: bool,
+    lmtp: bool,
+    /// The LMTP replies to the data read so far.
+    data_replies: Vec<(Recipient, Reply)>,
 }
 
 impl fmt::Debug for Client {
@@ -276,6 +279,8 @@ impl Client {
             mail_dsn: MailDsn::default(),
             recipient_dsn: Vec::new(),
             requiretls: false,
+            lmtp: false,
+            data_replies: Vec::new(),
         })
     }
 
@@ -286,6 +291,23 @@ impl Client {
     pub fn request_notifications(&mut self, mail: MailDsn, recipients: Vec<RcptDsn>) {
         self.mail_dsn = mail;
         self.recipient_dsn = recipients;
+    }
+
+    /// Speak LMTP (RFC 2033): greet with `LHLO`, with no `HELO` to fall back on, and read one reply for each
+    /// accepted recipient after the data. [`Outcome::accepted`] then holds those whose reply was positive, and
+    /// [`Outcome::refused`] also those refused after the data. Never connect to port 25 for it (section 5).
+    ///
+    /// Call this before the greeting is polled.
+    pub fn use_lmtp(&mut self) {
+        self.lmtp = true;
+    }
+
+    /// Under LMTP, the replies to the data read so far, in the order of the recipients accepted. When the
+    /// connection ends before [`ClientEvent::Delivered`], these stand and every other accepted recipient has
+    /// failed for now (RFC 2033 section 5): poll once more first, so that what arrived is read.
+    #[must_use]
+    pub fn data_replies(&self) -> &[(Recipient, Reply)] {
+        &self.data_replies
     }
 
     /// Treat the message as tagged `REQUIRETLS` (RFC 8689 section 4.2.1): it is sent only inside TLS to a server
@@ -400,7 +422,9 @@ impl Client {
 
     fn hello(&mut self, kind: State) -> Result<(), ClientError> {
         let name = self.config.name.clone();
-        let command = if matches!(kind, State::Helo) {
+        let command = if self.lmtp {
+            Command::Lhlo(name)
+        } else if matches!(kind, State::Helo) {
             Command::Helo(name)
         } else {
             Command::Ehlo(name)
@@ -415,7 +439,9 @@ impl Client {
             State::Ehlo if reply.code() == 250 => return self.greeted(Some(&reply)),
             // A server without extensions; HELO cannot lead to STARTTLS.
             State::Ehlo
-                if matches!(reply.code(), 500 | 502) && self.config.tls != TlsPolicy::Required =>
+                if matches!(reply.code(), 500 | 502)
+                    && !self.lmtp
+                    && self.config.tls != TlsPolicy::Required =>
             {
                 self.hello(State::Helo)?;
             }
@@ -439,7 +465,10 @@ impl Client {
             State::Drain(left) => self.drain(left, &reply)?,
             // Every recipient was refused and `DATA`, sent ahead, was not.
             State::Data if self.accepted.is_empty() => {
-                if reply.code() == 354 {
+                if reply.code() == 354 && self.lmtp {
+                    // A lone dot would be answered with nothing at all.
+                    return Err(self.fail(refused(Stage::Data, reply)));
+                } else if reply.code() == 354 {
                     self.lone_dot();
                 } else {
                     return self.all_refused().map(Some);
@@ -457,6 +486,7 @@ impl Client {
                 self.state = State::Content;
             }
             State::Data => return Err(self.abandon(refused(Stage::Data, reply))),
+            State::Content if self.lmtp => return self.lmtp_reply(reply),
             State::Content if reply.is_positive() => {
                 self.send(&Command::Quit, State::Quit)?;
                 return Ok(Some(ClientEvent::Delivered(Outcome {
@@ -473,6 +503,34 @@ impl Client {
             State::AwaitingTls | State::Done => {}
         }
         Ok(None)
+    }
+
+    /// One of the replies after the data, under LMTP: that of the next accepted recipient.
+    fn lmtp_reply(&mut self, reply: Reply) -> Result<Option<ClientEvent>, ClientError> {
+        if reply.code() == 421 {
+            return Err(self.fail(refused(Stage::Content, reply)));
+        }
+        if let Some(to) = self.accepted.get(self.data_replies.len()) {
+            self.data_replies.push((to.clone(), reply.clone()));
+        }
+        if self.data_replies.len() < self.accepted.len() {
+            return Ok(None);
+        }
+        self.send(&Command::Quit, State::Quit)?;
+        let mut accepted = Vec::new();
+        let mut not_taken = core::mem::take(&mut self.refused);
+        for (to, reply) in &self.data_replies {
+            if reply.is_positive() {
+                accepted.push(to.clone());
+            } else {
+                not_taken.push((to.clone(), reply.clone()));
+            }
+        }
+        Ok(Some(ClientEvent::Delivered(Outcome {
+            accepted,
+            refused: not_taken,
+            reply,
+        })))
     }
 
     fn greeted(&mut self, ehlo: Option<&Reply>) -> Result<Option<ClientEvent>, ClientError> {
@@ -707,7 +765,7 @@ impl Client {
         }
         let data = left == 1 && self.data_written();
         if data && reply.code() == 354 {
-            if !self.accepted.is_empty() {
+            if !self.accepted.is_empty() || self.lmtp {
                 // Recipients without a sender: ending the data could send them something, so nothing more is said.
                 return Err(self.fail(refused(Stage::Mail, mail)));
             }

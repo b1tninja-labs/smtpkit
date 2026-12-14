@@ -69,6 +69,11 @@ pub struct Config {
     /// Offer `REQUIRETLS` (RFC 8689) once inside TLS. A message that carries it ([`MailFrom::requiretls`]) may only
     /// be sent on as section 4.2.1 of that document says, which the caller has to see to.
     pub requiretls: bool,
+    /// Speak LMTP (RFC 2033) instead of SMTP: the client greets with `LHLO`, `HELO` and `EHLO` are refused, and the
+    /// message data is answered once for each accepted recipient ([`Server::answer_recipient`]). LMTP is for
+    /// handing mail to the program that delivers it, and MUST NOT be used on port 25 (section 5), which is the
+    /// caller's to see to.
+    pub lmtp: bool,
 }
 
 impl Config {
@@ -92,6 +97,7 @@ impl Config {
             smtputf8: false,
             dsn: false,
             requiretls: false,
+            lmtp: false,
         }
     }
 
@@ -203,7 +209,9 @@ pub enum Event {
     /// `RCPT` arrived: accept only what this server delivers or may relay.
     Recipient(Recipient),
     /// A whole message arrived. Accept only once it is stored: the reply takes responsibility for it
-    /// (RFC 5321 section 4.2.5).
+    /// (RFC 5321 section 4.2.5). Under LMTP each recipient has a reply of its own:
+    /// [`answer_recipient`](Server::answer_recipient) for one at a time, or [`accept`](Server::accept) and
+    /// [`reject`](Server::reject) for all that are still unanswered.
     Message(Message),
     /// The 220 to `STARTTLS` is in the output: send it, perform the TLS handshake, then call
     /// [`tls_started`](Server::tls_started). Do not pass ciphertext to [`receive`](Server::receive).
@@ -241,6 +249,7 @@ struct Transaction {
 }
 
 /// One connection, as the server sees it.
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
 pub struct Server {
     config: Config,
     input: LineBuffer,
@@ -254,6 +263,10 @@ pub struct Server {
     errors: u32,
     auth_failures: u32,
     commands: u64,
+    /// Replies the pending message is still owed: one, or under LMTP one for each recipient not yet answered.
+    owed: usize,
+    /// One of the replies already given to it was a refusal.
+    refused_one: bool,
 }
 
 impl fmt::Debug for Server {
@@ -295,7 +308,11 @@ impl Server {
         let mut output = Vec::new();
         output.extend_from_slice(b"220 ");
         output.extend_from_slice(config.domain.as_str().as_bytes());
-        output.extend_from_slice(b" ESMTP\r\n");
+        output.extend_from_slice(if config.lmtp {
+            b" LMTP\r\n"
+        } else {
+            b" ESMTP\r\n"
+        });
         Ok(Self {
             tls: config.implicit_tls,
             config,
@@ -309,6 +326,8 @@ impl Server {
             errors: 0,
             auth_failures: 0,
             commands: 0,
+            owed: 0,
+            refused_one: false,
         })
     }
 
@@ -428,6 +447,13 @@ impl Server {
     ///
     /// [`StateError`] when nothing of those is pending.
     pub fn accept(&mut self) -> Result<(), StateError> {
+        if matches!(self.state, State::Message) {
+            let reply = Reply::fixed(250, Some((0, 0)), "OK");
+            while matches!(self.state, State::Message) {
+                self.answer_message(&reply);
+            }
+            return Ok(());
+        }
         match core::mem::replace(&mut self.state, State::Command) {
             State::Mail(mail) => {
                 self.transaction = Some(Transaction {
@@ -444,7 +470,6 @@ impl Server {
                 }
                 self.reply(250, Some((1, 5)), "OK");
             }
-            State::Message => self.reply(250, Some((0, 0)), "OK"),
             State::Auth => {
                 self.authenticated = true;
                 self.reply(235, Some((7, 0)), "Authentication successful");
@@ -470,6 +495,12 @@ impl Server {
         if !pending || !(reply.is_transient() || reply.is_permanent()) {
             return Err(StateError);
         }
+        if matches!(self.state, State::Message) {
+            while matches!(self.state, State::Message) {
+                self.answer_message(reply);
+            }
+            return Ok(());
+        }
         let failed_auth = matches!(self.state, State::Auth) && reply.code() == 535;
         self.state = State::Command;
         reply.write(&mut self.output);
@@ -482,6 +513,36 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// Under LMTP, answer the data for the next recipient of the pending message, in the order of
+    /// [`Message::recipients`] (RFC 2033 section 4.2): 2yz when this server takes responsibility for delivering to
+    /// that recipient, 4yz or 5yz when it does not. After the last one the transaction is over.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`] unless LMTP is spoken and a message is pending, or for a reply of another class.
+    pub fn answer_recipient(&mut self, reply: &Reply) -> Result<(), StateError> {
+        let fits = reply.is_positive() || reply.is_transient() || reply.is_permanent();
+        if !self.config.lmtp || !matches!(self.state, State::Message) || !fits {
+            return Err(StateError);
+        }
+        self.answer_message(reply);
+        Ok(())
+    }
+
+    /// Write one reply to the pending message. Refusals count as one error for the whole message, and only after its
+    /// last reply, so that the error limit never cuts the answers short.
+    fn answer_message(&mut self, reply: &Reply) {
+        reply.write(&mut self.output);
+        self.refused_one |= !reply.is_positive();
+        self.owed = self.owed.saturating_sub(1);
+        if self.owed == 0 {
+            self.state = State::Command;
+            if core::mem::take(&mut self.refused_one) {
+                self.count_error();
+            }
+        }
     }
 
     /// Send a SASL challenge (a 334 reply); the next line is the client's response.
@@ -585,6 +646,12 @@ impl Server {
         };
         self.state = State::Command;
         let transaction = self.transaction.take()?;
+        let owed = if self.config.lmtp {
+            transaction.recipients.len()
+        } else {
+            1
+        };
+        self.owed = owed;
         match content {
             Ok(content) => {
                 self.state = State::Message;
@@ -595,12 +662,17 @@ impl Server {
                     content,
                 }))
             }
-            Err(DataError::TooLarge) => {
-                self.error(552, (3, 4), "Message too large");
-                None
-            }
-            Err(_) => {
-                self.error(554, (6, 0), "Text line too long");
+            Err(e) => {
+                let reply = if e == DataError::TooLarge {
+                    Reply::fixed(552, Some((3, 4)), "Message too large")
+                } else {
+                    Reply::fixed(554, Some((6, 0)), "Text line too long")
+                };
+                // Under LMTP, one for each recipient all the same.
+                self.state = State::Message;
+                while matches!(self.state, State::Message) {
+                    self.answer_message(&reply);
+                }
                 None
             }
         }
@@ -677,6 +749,9 @@ impl Server {
 
     fn run(&mut self, command: Command) -> Option<Event> {
         match command {
+            Command::Ehlo(_) | Command::Helo(_) if self.config.lmtp => {
+                self.error(500, (5, 1), "This is LMTP, send LHLO");
+            }
             Command::Ehlo(name) => self.greet(name, true),
             Command::Helo(name) => self.greet(name, false),
             Command::Mail { from, params } => return self.mail(from, &params),
@@ -698,6 +773,7 @@ impl Server {
             Command::Expn { .. } => self.error(502, (5, 1), "Not implemented"),
             Command::StartTls => return self.start_tls(),
             Command::Auth { mechanism, initial } => return self.auth(mechanism, initial),
+            Command::Lhlo(name) if self.config.lmtp => self.greet(name, true),
             Command::Lhlo(_) => self.error(500, (5, 1), "This is SMTP, not LMTP"),
             Command::Bdat { .. } => {
                 // Not offered, so the chunk that follows would be read as commands.
@@ -744,7 +820,12 @@ impl Server {
 
     fn mail(&mut self, from: Option<Mailbox>, params: &[Param]) -> Option<Event> {
         if self.helo.is_none() {
-            self.error(503, (5, 1), "Send EHLO first");
+            let text = if self.config.lmtp {
+                "Send LHLO first"
+            } else {
+                "Send EHLO first"
+            };
+            self.error(503, (5, 1), text);
         } else if self.transaction.is_some() {
             self.error(503, (5, 1), "Sender already given");
         } else if self.config.require_tls && !self.tls {
@@ -894,7 +975,11 @@ impl Server {
     fn data(&mut self) {
         match &self.transaction {
             None => self.error(503, (5, 1), "Send MAIL first"),
-            Some(t) if t.recipients.is_empty() => self.error(554, (5, 1), "No valid recipients"),
+            Some(t) if t.recipients.is_empty() => {
+                // RFC 2033 section 4.2 asks 503 of LMTP.
+                let code = if self.config.lmtp { 503 } else { 554 };
+                self.error(code, (5, 1), "No valid recipients");
+            }
             Some(_) => {
                 self.state = State::Data(DataReader::new(
                     self.config.max_message_size,
@@ -926,7 +1011,12 @@ impl Server {
         if self.config.auth_mechanisms.is_empty() {
             self.error(502, (5, 1), "Not implemented");
         } else if self.helo.is_none() || !self.extended {
-            self.error(503, (5, 1), "Send EHLO first");
+            let text = if self.config.lmtp {
+                "Send LHLO first"
+            } else {
+                "Send EHLO first"
+            };
+            self.error(503, (5, 1), text);
         } else if self.authenticated {
             self.error(503, (5, 1), "Already authenticated");
         } else if self.transaction.is_some() {

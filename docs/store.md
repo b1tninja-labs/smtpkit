@@ -55,7 +55,8 @@ never turn it into markup unescaped.
 For each recipient the writer creates `tmp/<name>`, writes it and flushes it to the disk. When all are written it
 renames each into `new`. A file in `new` is therefore complete from the moment it is visible, and is never changed.
 
-A delivery succeeds for all of its recipients or fails for all: on a failure the writer removes what it had placed
+Over SMTP, a delivery succeeds for all of its recipients or fails for all (over LMTP each recipient is a delivery of
+its own, answered separately): on a failure the writer removes what it had placed
 and the sender is told to try again. Two consequences:
 
 - **A message can disappear from `new` shortly after it appeared**, when a later recipient of the same delivery

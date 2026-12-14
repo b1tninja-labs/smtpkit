@@ -28,7 +28,7 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT`; refused until built | M1, M4 |
 | 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
 | 8689 | REQUIRETLS | Proposed Standard, current | | none verified (7705 reported on §4.2.1, 8593 rejected) | §2 to §5: offered inside TLS, carried in the queue, required of the smarthost, reported otherwise | M4 |
-| 2033 | LMTP | Informational, current | | none | §4: `LHLO` parsed; per-recipient replies later | M1 (codec), M4 |
+| 2033 | LMTP | Informational, current | | none | §4, §5: `LHLO`, a reply per recipient, 503 for `DATA` without one, never port 25 | M1 (codec), M4 |
 
 ## Line endings and SMTP smuggling
 
@@ -58,6 +58,13 @@ RFC 8689 §2 to §5 and §8.1, §8.2; errata as in the table. The next hop is th
 validation of §4.2.1 (DNSSEC or MTA-STS) does not arise, and with one host and no list of `MX` hosts to work through, a
 TLS failure ends the message. Not followed: §4.2.2, for `TLS-Required: No`, would send without TLS where TLS cannot be
 had; the relay never does (`docs/config.md`). The header field is otherwise passed on unread.
+
+## Read for LMTP
+
+RFC 2033 §4 and §5 (no errata) and RFC 3848 §1 (no errata) for the `LMTP`, `LMTPS` trace names. `PIPELINING`,
+`ENHANCEDSTATUSCODES` and `8BITMIME` are offered as §5 asks. Choices: the refusals of one message count as one error,
+after its last reply; the hosted server writes its replies together once every copy is stored, where §5 says it SHOULD
+flush between slow deliveries; it listens on loopback only, stricter than the "SHOULD NOT" for wide area networks.
 
 ## Read for relaying (2026-12-12)
 

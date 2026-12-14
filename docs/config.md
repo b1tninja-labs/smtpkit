@@ -113,6 +113,21 @@ queue /var/spool/smtpkit
   mistaken sender address reflects nothing. Mail sent from `<>` is never reported on.
 - The smarthost must accept the submitters' addresses as senders.
 
+## LMTP
+
+`listen-lmtp` speaks LMTP (RFC 2033), so that a mail server on this host can hand its mail to the store:
+
+```text
+listen-lmtp 127.0.0.1:2400
+```
+
+It takes recipients that are local mailboxes and answers for each of them after the data: `250` once that recipient's
+copy is durable, `451` when storing it failed, so that only that one is sent again. It relays nothing and offers no
+`AUTH`. **The mail server in front is trusted**: nothing about the sender is checked, `Authentication-Results` it wrote
+are left in place, and the per-window limits do not apply to it (the connection limits, sizes and timeouts do). Anybody
+who can connect can do the same, so only a loopback address is accepted, and never port 25 (section 5). A
+configuration may have `listen-lmtp` and no `listen`.
+
 ## Requiring TLS
 
 Every address offers `REQUIRETLS` (RFC 8689) once a connection is inside TLS. A message that carries it is stored here
@@ -223,7 +238,8 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | Key | Value | Occurs | Default |
 |---|---|---|---|
 | `hostname` | domain name of this server | once, required | |
-| `listen` | address and port, IPv6 in brackets | 1 to 64, required | |
+| `listen` | address and port, IPv6 in brackets | 0 to 64; this or `listen-lmtp` is required | |
+| `listen-lmtp` | loopback address and port, not 25, that speaks LMTP | 0 to 64 | |
 | `store` | directory of the delivery store, the rest of the line | once, required | |
 | `tls-certificate` | PEM file, the certificate chain, leaf first, the rest of the line | once, with `tls-key` | none: no TLS |
 | `tls-key` | PEM file, the unencrypted private key (RSA, or ECDSA P-256 or P-384) | once, with `tls-certificate` | none |

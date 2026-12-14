@@ -60,6 +60,8 @@ pub struct Settings {
     pub listen_submission: Vec<SocketAddr>,
     /// Submission addresses that speak TLS from the first octet (port 465, RFC 8314 section 3.3).
     pub listen_submissions: Vec<SocketAddr>,
+    /// LMTP addresses (RFC 2033), for a mail server on this host that hands over mail: loopback only, never port 25.
+    pub listen_lmtp: Vec<SocketAddr>,
     /// The users file of the accounts that may submit ([`crate::auth::Users`]).
     pub users: Option<PathBuf>,
     /// The PEM certificate chain and private key; without them no TLS is offered.
@@ -241,6 +243,7 @@ struct Draft {
     listen_tls: Vec<SocketAddr>,
     listen_submission: Vec<SocketAddr>,
     listen_submissions: Vec<SocketAddr>,
+    listen_lmtp: Vec<SocketAddr>,
     users: Option<PathBuf>,
     certificate: Option<PathBuf>,
     key: Option<PathBuf>,
@@ -381,6 +384,15 @@ impl Draft {
             "listen-tls" => address(&mut self.listen_tls, value)?,
             "listen-submission" => address(&mut self.listen_submission, value)?,
             "listen-submissions" => address(&mut self.listen_submissions, value)?,
+            "listen-lmtp" => {
+                address(&mut self.listen_lmtp, value)?;
+                // RFC 2033 section 5: never on port 25, and not over a wide area. Nobody is authenticated and no
+                // sender is checked here, so it is held to this host.
+                let open = |a: &SocketAddr| a.port() == 25 || !a.ip().to_canonical().is_loopback();
+                if self.listen_lmtp.iter().any(open) {
+                    return Err(Problem::BadValue);
+                }
+            }
             _ => self.single(number, key, value)?,
         }
         Ok(())
@@ -449,7 +461,7 @@ impl Draft {
             problem: Problem::Missing(key),
         };
         let hostname = self.hostname.ok_or_else(|| missing("hostname"))?;
-        if self.listen.is_empty() {
+        if self.listen.is_empty() && self.listen_lmtp.is_empty() {
             return Err(missing("listen"));
         }
         let store = self.store.ok_or_else(|| missing("store"))?;
@@ -530,6 +542,7 @@ impl Draft {
             listen_tls: self.listen_tls,
             listen_submission: self.listen_submission,
             listen_submissions: self.listen_submissions,
+            listen_lmtp: self.listen_lmtp,
             users: self.users,
             tls,
             store,

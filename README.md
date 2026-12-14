@@ -16,7 +16,8 @@ SMTP in Rust, with no `unsafe` and no third-party dependency. Two crates:
 With a certificate and key it offers `STARTTLS` and, if asked, a TLS-only port. With a users file it also takes
 submissions on ports 587 and 465, and with a smarthost configured it queues what they send elsewhere and passes it
 on over verified TLS, telling the submitter when a message is delayed or given up on. Submitters may ask for delivery status
-notifications (RFC 3461), and may require TLS for a message (`REQUIRETLS`, RFC 8689).
+notifications (RFC 3461), and may require TLS for a message (`REQUIRETLS`, RFC 8689). A mail server on the same host
+can hand it mail over LMTP (RFC 2033); the library's server and client both speak it.
 
 **Not ready to be trusted on the public internet.** There is no spam filtering, the SPF, DKIM, DMARC and ARC
 checks are new and have met only a loopback DNS server, and the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,

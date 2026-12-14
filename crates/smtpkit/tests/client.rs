@@ -4,7 +4,7 @@ use smtpkit::sasl::PlainClient;
 use smtpkit::{
     Client, ClientConfig, ClientError, ClientEvent, Config, DataError, Domain, EnvelopeId, Event,
     MailDsn, Mailbox, Notify, OriginalRecipient, Outcome, PIPELINE_WINDOW, RcptDsn, Recipient,
-    Return, Server, Stage, TlsPolicy, Transaction,
+    Reply, Return, Server, Stage, TlsPolicy, Transaction,
 };
 
 fn transaction(recipients: &[&str], content: &[u8]) -> Transaction {
@@ -599,4 +599,99 @@ fn requiretls_is_sent_only_where_the_server_offers_it_inside_tls() {
         greet(&mut c, "250 REQUIRETLS\r\n").unwrap(),
         "MAIL FROM:<> REQUIRETLS\r\n"
     );
+}
+
+/// An LMTP client with three recipients, the second of them refused, up to the data being sent.
+fn lmtp_data_sent() -> Client {
+    let mut c = plain(transaction(
+        &["a@foo.com", "b@foo.com", "c@foo.com"],
+        b"hi\r\n",
+    ));
+    c.use_lmtp();
+    assert_eq!(step(&mut c, "220 foo.com LMTP\r\n"), "LHLO bar.com\r\n");
+    step(&mut c, "250-foo.com\r\n250 PIPELINING\r\n");
+    let data = step(&mut c, "250 OK\r\n250 OK\r\n550 no\r\n250 OK\r\n354 go\r\n");
+    assert_eq!(data, "hi\r\n.\r\n");
+    c
+}
+
+#[test]
+fn an_lmtp_client_reads_a_reply_for_each_accepted_recipient() {
+    let names = |all: &[(Recipient, Reply)]| -> Vec<(String, u16)> {
+        all.iter()
+            .map(|(to, r)| (to.to_string(), r.code()))
+            .collect()
+    };
+
+    let mut c = lmtp_data_sent();
+    assert_eq!(step(&mut c, "250 OK\r\n"), "");
+    // What has arrived stands, should the connection end here (RFC 2033 section 5).
+    assert_eq!(names(c.data_replies()), [("a@foo.com".into(), 250)]);
+    c.receive(b"452-over\r\n452 quota\r\n");
+    let Ok(Some(ClientEvent::Delivered(outcome))) = c.poll() else {
+        panic!("not delivered");
+    };
+    assert_eq!(
+        outcome
+            .accepted
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["a@foo.com"]
+    );
+    assert_eq!(
+        names(&outcome.refused),
+        [("b@foo.com".into(), 550), ("c@foo.com".into(), 452)]
+    );
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+
+    // A 421 is not an answer for a recipient.
+    let mut c = lmtp_data_sent();
+    c.receive(b"250 OK\r\n421 closing\r\n");
+    assert!(matches!(
+        c.poll(),
+        Err(ClientError::Refused(Stage::Content, _))
+    ));
+    assert_eq!(c.data_replies().len(), 1);
+
+    // No HELO to fall back on.
+    let mut c = plain(transaction(&["a@foo.com"], b"hi\r\n"));
+    c.use_lmtp();
+    step(&mut c, "220 ready\r\n");
+    c.receive(b"500 unknown\r\n");
+    assert!(matches!(
+        c.poll(),
+        Err(ClientError::Refused(Stage::Hello, _))
+    ));
+}
+
+#[test]
+fn an_lmtp_client_and_server_agree() {
+    let mut config = Config::new(Domain::parse("foo.com").unwrap());
+    config.lmtp = true;
+    let mut server = Server::new(config).unwrap();
+    let mut c = plain(transaction(&["a@foo.com", "b@foo.com"], b"hi\r\n"));
+    c.use_lmtp();
+    let mut outcome = None;
+    for _ in 0..20 {
+        c.receive(&server.take_output());
+        if let Some(ClientEvent::Delivered(o)) = c.poll().unwrap() {
+            outcome = Some(o);
+        }
+        server.receive(&c.take_output());
+        while let Some(event) = server.poll() {
+            match event {
+                Event::Message(_) => {
+                    let ok = Reply::new(250, "2.0.0 one").unwrap();
+                    server.answer_recipient(&ok).unwrap();
+                    let no = Reply::new(550, "5.2.1 two").unwrap();
+                    server.answer_recipient(&no).unwrap();
+                }
+                _ => server.accept().unwrap(),
+            }
+        }
+    }
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.accepted.len(), 1);
+    assert_eq!(outcome.refused.len(), 1);
 }

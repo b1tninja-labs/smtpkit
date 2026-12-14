@@ -29,6 +29,7 @@ const LATEST: i64 = 253_402_300_799;
 /// Every string may come from the client. One that does not have the syntax its place needs is left out or
 /// replaced, never copied.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
 pub struct TraceInfo<'a> {
     /// The name given with `EHLO` or `HELO`.
     pub helo: &'a str,
@@ -38,6 +39,8 @@ pub struct TraceInfo<'a> {
     pub hostname: &'a str,
     /// The client greeted with `EHLO`.
     pub extended: bool,
+    /// The message was handed over with LMTP (RFC 2033).
+    pub lmtp: bool,
     /// The message arrived inside TLS.
     pub tls: bool,
     /// The client authenticated with `AUTH`.
@@ -89,12 +92,16 @@ pub fn received_field(info: &TraceInfo) -> Vec<u8> {
         "unknown.invalid"
     };
     // RFC 3848 section 1: S is added inside TLS and A after authentication. There is no such name for HELO.
-    let protocol = match (info.extended, info.tls, info.authenticated) {
-        (false, ..) => "SMTP",
-        (true, false, false) => "ESMTP",
-        (true, true, false) => "ESMTPS",
-        (true, false, true) => "ESMTPA",
-        (true, true, true) => "ESMTPSA",
+    let protocol = match (info.lmtp, info.extended, info.tls, info.authenticated) {
+        (true, _, false, false) => "LMTP",
+        (true, _, true, false) => "LMTPS",
+        (true, _, false, true) => "LMTPA",
+        (true, _, true, true) => "LMTPSA",
+        (false, false, ..) => "SMTP",
+        (false, true, false, false) => "ESMTP",
+        (false, true, true, false) => "ESMTPS",
+        (false, true, false, true) => "ESMTPA",
+        (false, true, true, true) => "ESMTPSA",
     };
 
     let mut clauses = vec![

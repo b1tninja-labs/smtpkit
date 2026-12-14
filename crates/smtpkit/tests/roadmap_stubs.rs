@@ -54,11 +54,7 @@ fn ext_chunking() {
 
 // smtp.ext.requiretls: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.ext.lmtp"]
-fn ext_lmtp() {
-    unimplemented!();
-}
+// smtp.ext.lmtp: built, see ROADMAP.md.
 
 // smtp.web.store-contract: built, see ROADMAP.md.
 

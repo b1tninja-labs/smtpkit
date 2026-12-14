@@ -117,6 +117,7 @@ impl Running {
         let host = Host::bind(settings, store).unwrap();
         let addresses = host.local_addrs().unwrap();
         let role = |submission, implicit_tls| Role {
+            lmtp: false,
             submission,
             implicit_tls,
         };
