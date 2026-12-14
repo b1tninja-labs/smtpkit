@@ -127,7 +127,8 @@ Asked for by the owner on 2026-12-12. SPF (`smtpkit-spf`), DKIM with RSA (`smtpk
 `smtpkit-resolver` answers them with `dnskit`. ARC validation and sealing are in `smtpkit-dkim` (`arc`); no chain
 made by another implementation has been tried against either. The server runs the checks on arriving mail when a
 `resolver` is configured (`docs/config.md`). Status of each RFC was read with `rfc_info`; for an open row a section
-number is where to start reading, and the text and errata are to be read before it is built. Next: reports.
+number is where to start reading, and the text and errata are to be read before it is built. The libraries for MTA-STS,
+TLS reports, DMARC aggregate reports and reading feedback reports are built; the server uses none of them yet.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|

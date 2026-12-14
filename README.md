@@ -68,7 +68,7 @@ does not soften DMARC. The checks are libraries with no I/O:
 | `smtpkit-spf` | SPF evaluation (RFC 7208) | |
 | `smtpkit-dkim` | DKIM verification with `rsa-sha256` and `ed25519-sha256`, signing with `rsa-sha256` | Ed25519 signing; RSA signing has no blinding |
 | `smtpkit-dkim`, `arc` | ARC validation and sealing (RFC 8617, experimental) | the server seals nothing; untried against other implementations |
-| `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports |
+| `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | IDNA2008 validity tests |
 
 All three take internationalized domain names (RFC 8616): U-labels are lower-cased and Punycode-encoded before they
 are looked up or compared, without the IDNA2008 validity tests, which need the Unicode tables.
@@ -76,6 +76,19 @@ are looked up or compared, without the IDNA2008 validity tests, which need the U
 They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
 `dnskit`, from resolvers you name, using dnskit's stub resolver for retries and the memory of failures; it does not validate
 DNSSEC.
+
+## Policies and reports
+
+Libraries with no I/O. **The server does not use them yet**: it fetches no policy and collects, reads and sends no
+report. None has been tried against another implementation.
+
+| Crate | What it does | Left to the caller |
+|---|---|---|
+| `smtpkit-mtasts` | MTA-STS records, policies, MX matching and caching decisions (RFC 8461) | the HTTPS fetch, the cache, applying it when sending |
+| `smtpkit-tlsrpt` | TLS reports: the record, the JSON, the message (RFC 8460) | gathering results, DKIM signing, sending by mail or HTTPS |
+| `smtpkit-dmarc-report` | DMARC aggregate reports: rows, XML, destinations, the message (RFC 9990) | keeping a period's results, DKIM signing, sending |
+| `smtpkit-feedback` | reading abuse feedback reports (RFC 5965) | receiving them, checking who sent them |
+| `smtpkit-report` | what the report crates share: gzip, `mailto` addresses, dates, the report message | |
 
 ## Documents
 
