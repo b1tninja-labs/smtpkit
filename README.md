@@ -19,7 +19,8 @@ submissions on ports 587 and 465, and with a smarthost configured it queues what
 on over verified TLS, telling the submitter when a message is delayed or given up on. Submitters may ask for delivery status
 notifications (RFC 3461), and may require TLS for a message (`REQUIRETLS`, RFC 8689). A mail server on the same host
 can hand it mail over LMTP (RFC 2033); the library's server and client both speak it. It takes `BDAT` chunks, and binary
-mail where told to (RFC 3030).
+mail where told to (RFC 3030). A message is written to disk as it arrives and handled from there, so what the server
+holds in memory for one does not grow with it.
 
 **Not ready to be trusted on the public internet.** There is no spam filtering, the SPF, DKIM, DMARC and ARC
 checks are new and have met only a loopback DNS server, and the TLS engine has had no external audit (`ROADMAP.md`, D1). Tried against Python's `smtplib` and `openssl s_client`,

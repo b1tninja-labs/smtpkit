@@ -34,11 +34,7 @@ fn relay_revocation() {
 
 // smtp.host.relay.delayed: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.host.stream"]
-fn host_stream() {
-    unimplemented!();
-}
+// smtp.host.stream: built, see ROADMAP.md.
 
 // smtp.client.auth: built, see ROADMAP.md.
 

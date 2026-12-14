@@ -85,6 +85,13 @@ RFC 2033 §4 and §5 (no errata) and RFC 3848 §1 (no errata) for the `LMTP`, `L
 after its last reply; the hosted server writes its replies together once every copy is stored, where §5 says it SHOULD
 flush between slow deliveries; it listens on loopback only, stricter than the "SHOULD NOT" for wide area networks.
 
+## Read for streaming (2026-12-13)
+
+RFC 5321 §4.5.3.1.7 (no errata on it): a server must take message content of at least 64K octets, should avoid limits
+of its own where it can, and should implement `SIZE`. It says nothing of how a message is held. Choices: the header
+section, which is what has to be looked at as a whole, is limited to 1 MiB and the body only by `max-message-size`; a
+refusal found after data has been written down discards it, and the reply is the one a whole message would have had.
+
 ## Read for relaying (2026-12-12)
 
 | Section | What it governs |

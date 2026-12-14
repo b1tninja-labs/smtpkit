@@ -11,7 +11,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Milestone | Ends with | State |
 |---|---|---|
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
-| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost with delivery reports; no streaming |
+| M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost with delivery reports, in memory that does not grow with a message |
 | M3 | the sending client, one transaction | built |
 | M4 | DSN, chunking, REQUIRETLS, LMTP | built |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
@@ -89,7 +89,9 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.host.relay.schedule`: retry and give-up times are settings, by default 30 minutes and five days. | RFC 5321 §4.5.4.1 | `crates/smtpkit-server/tests/relay.rs::relay_settings_must_be_whole` |
 | [open] | `smtp.host.relay.revocation`: a revoked smarthost certificate is refused; no CRL or OCSP answer is fetched today. | RFC 5280 §6.3 (not read) | `crates/smtpkit/tests/roadmap_stubs.rs::relay_revocation` |
 | [ok] | `smtp.host.relay.delayed`: a submitter is told once that a message is waiting, before it is given up on, by a report put in their own mailbox. | RFC 3464 §2.3.3, §2.3.9 | `crates/smtpkit-server/tests/relay.rs::a_waiting_message_is_reported_to_the_submitter_once` |
-| [open] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit/tests/roadmap_stubs.rs::host_stream` |
+| [ok] | `smtp.host.stream`: large messages are streamed to the store instead of held in memory: on port 25 with every check, submission with signing, LMTP, local delivery, sending on, and a report that returns the message. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit-server/tests/memory.rs::memory_for_a_message_does_not_grow_with_the_message` |
+| [ok] | `smtp.host.stream.refused`: a message refused after part of it has been written down (size, line ends, disk) delivers and leaves nothing. | RFC 5321 §4.2.5, §6.1 | `crates/smtpkit-server/tests/stream.rs::a_late_refusal_delivers_and_leaves_nothing` |
+| [ok] | `smtp.host.stream.header`: the header section, which is held in memory, may be at most 1 MiB; a longer one is refused. | RFC 5321 §4.5.3.1.7 | `crates/smtpkit-server/tests/stream.rs::a_header_section_over_a_mebibyte_is_refused` |
 
 ## M3 sending client
 
