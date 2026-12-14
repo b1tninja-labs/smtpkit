@@ -2,10 +2,12 @@
 //! resolvers the caller names. It blocks, over `std` sockets; dnskit does the wire format, the response matching and
 //! the TCP framing.
 //!
-//! # Answers are not authenticated
+//! # Answers are not authenticated here
 //!
-//! **Nothing is DNSSEC validated**, and the AD bit is not read. An answer is as trustworthy as the configured resolver
-//! and the path to it, so use a resolver on the same host or on a network you control. Against an off-path forger the
+//! **Nothing is DNSSEC validated here.** With [`Config::authentic_data`] the queries ask a validating resolver to say
+//! whether it validated an answer (RFC 6840 section 5.7), and the methods that return that `AD` bit pass on its word,
+//! which is worth no more than the resolver and the path to it (RFC 4035 section 4.9.3). An answer is as trustworthy
+//! as the configured resolver and the path to it, so use a resolver on the same host or on a network you control. Against an off-path forger the
 //! defences are those of RFC 5452: an unpredictable ID from the operating system ([`SystemRandom`]), a source port chosen by the operating system for each query (as unpredictable as that system makes it), a
 //! connected socket, and the question matched.
 //!
@@ -74,6 +76,8 @@ pub struct Config {
     pub attempts: u32,
     /// The longest one question may take.
     pub deadline: Duration,
+    /// Set `AD` in queries, so that a validating resolver says what it validated.
+    pub authentic_data: bool,
 }
 
 impl Config {
@@ -85,6 +89,7 @@ impl Config {
             timeout: Duration::from_secs(2),
             attempts: 2,
             deadline: Duration::from_secs(10),
+            authentic_data: false,
         }
     }
 }
@@ -114,6 +119,48 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// One `TLSA` record (RFC 6698 section 2.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tlsa {
+    /// The certificate usage.
+    pub usage: u8,
+    /// What of a certificate the data is of.
+    pub selector: u8,
+    /// Whether the data is that itself or a digest of it.
+    pub matching: u8,
+    /// The certificate association data.
+    pub data: Vec<u8>,
+}
+
+/// The `MX` records of a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchanges {
+    /// Preference and exchange, the most preferred first.
+    pub records: Vec<(u16, String)>,
+    /// The resolver said it validated the answer, the `CNAME` chain included.
+    pub validated: bool,
+    /// Where the `CNAME` chain ends, when there is one.
+    pub expanded: Option<String>,
+}
+
+/// The addresses of a name in one family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addresses {
+    /// The addresses.
+    pub addresses: Vec<IpAddr>,
+    /// The resolver said it validated the answer, the `CNAME` chain included.
+    pub validated: bool,
+    /// Where the `CNAME` chain ends, when there is one.
+    pub expanded: Option<String>,
+}
+
+/// The records of an answer, and what came with them.
+struct Answer {
+    records: Vec<Rdata>,
+    validated: bool,
+    expanded: Option<Name>,
+}
 
 /// A blocking stub resolver. One question at a time: give each thread its own clone, which shares the memory of
 /// failures and the source of query IDs.
@@ -177,6 +224,7 @@ impl StubResolver {
             max_timeout: usual.max_timeout.max(config.timeout),
             deadline: config.deadline.min(LONGEST_DEADLINE),
             max_cnames: MAX_CNAMES,
+            authentic_data: config.authentic_data,
             ..usual
         };
         let engine =
@@ -194,6 +242,10 @@ impl StubResolver {
 
     /// The records of `qtype` at `name` or at the end of its `CNAME` chain.
     fn records(&mut self, name: Name, qtype: Type) -> Result<Vec<Rdata>, LookupError> {
+        Ok(self.answer(name, qtype)?.records)
+    }
+
+    fn answer(&mut self, name: Name, qtype: Type) -> Result<Answer, LookupError> {
         let mut question = lock(&self.engine)
             .resolve(name, qtype, self.epoch.elapsed())
             .map_err(|_| LookupError::BadName)?;
@@ -213,7 +265,12 @@ impl StubResolver {
                     return Err(LookupError::NoSuchDomain);
                 }
                 Step::Done(Ok(answer)) => {
-                    return Ok(answer.records.into_iter().map(|r| r.rdata).collect());
+                    let aliased = !answer.cname_chain.is_empty();
+                    return Ok(Answer {
+                        records: answer.records.into_iter().map(|r| r.rdata).collect(),
+                        validated: answer.authentic_data,
+                        expanded: aliased.then_some(answer.name),
+                    });
                 }
                 Step::Done(Err(_)) => return Err(LookupError::Temporary),
                 Step::Send {
@@ -246,15 +303,16 @@ impl StubResolver {
 
 impl StubResolver {
     /// The `MX` records of `name`, each with its preference, the most preferred first and equal ones in the order of
-    /// the answer. A null MX (RFC 7505 section 3) is an exchange `.`. A sender needs the preferences, which
-    /// [`Lookup::mx`] leaves out.
+    /// the answer, and what the answer came with. A null MX (RFC 7505 section 3) is an exchange `.`. A sender
+    /// needs the preferences, which [`Lookup::mx`] leaves out.
     ///
     /// # Errors
     ///
     /// See [`LookupError`].
-    pub fn mx_records(&mut self, name: &str) -> Result<Vec<(u16, String)>, LookupError> {
-        let records = self.records(name::parse(name)?, Type::MX)?;
-        let mut exchanges: Vec<(u16, String)> = records
+    pub fn mx_records(&mut self, name: &str) -> Result<Exchanges, LookupError> {
+        let answer = self.answer(name::parse(name)?, Type::MX)?;
+        let mut exchanges: Vec<(u16, String)> = answer
+            .records
             .into_iter()
             .filter_map(|rdata| match rdata {
                 Rdata::Mx {
@@ -266,7 +324,74 @@ impl StubResolver {
             .collect();
         // Stable: equal preferences keep the order of the answer.
         exchanges.sort_by_key(|&(preference, _)| preference);
-        Ok(exchanges)
+        Ok(Exchanges {
+            records: exchanges,
+            validated: answer.validated,
+            expanded: answer.expanded.as_ref().map(name::text),
+        })
+    }
+
+    /// The `AAAA` records of `name`, or with `v6` off its `A` records, and what the answer came with.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    pub fn addresses(&mut self, name: &str, v6: bool) -> Result<Addresses, LookupError> {
+        let qtype = if v6 { Type::AAAA } else { Type::A };
+        let answer = self.answer(name::parse(name)?, qtype)?;
+        let addresses = answer
+            .records
+            .into_iter()
+            .filter_map(|rdata| match rdata {
+                Rdata::A(address) if !v6 => Some(address.into()),
+                Rdata::Aaaa(address) if v6 => Some(address.into()),
+                _ => None,
+            })
+            .collect();
+        Ok(Addresses {
+            addresses,
+            validated: answer.validated,
+            expanded: answer.expanded.as_ref().map(name::text),
+        })
+    }
+
+    /// Whether `name` is an alias whose `CNAME` record was validated.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    pub fn cname_validated(&mut self, name: &str) -> Result<bool, LookupError> {
+        let answer = self.answer(name::parse(name)?, Type::CNAME)?;
+        let alias = answer.records.iter().any(|r| matches!(r, Rdata::Cname(_)));
+        Ok(alias && answer.validated)
+    }
+
+    /// The `TLSA` records of `name`, such as `_25._tcp.mail.example.org`, and whether the answer was validated.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    pub fn tlsa(&mut self, name: &str) -> Result<(Vec<Tlsa>, bool), LookupError> {
+        let answer = self.answer(name::parse(name)?, Type::TLSA)?;
+        let records = answer
+            .records
+            .into_iter()
+            .filter_map(|rdata| match rdata {
+                Rdata::Tlsa {
+                    usage,
+                    selector,
+                    matching,
+                    data,
+                } => Some(Tlsa {
+                    usage,
+                    selector,
+                    matching,
+                    data,
+                }),
+                _ => None,
+            })
+            .collect();
+        Ok((records, answer.validated))
     }
 }
 
@@ -307,6 +432,7 @@ impl Lookup for StubResolver {
     fn mx(&mut self, name: &str) -> Result<Vec<String>, LookupError> {
         Ok(self
             .mx_records(name)?
+            .records
             .into_iter()
             .map(|(_, exchange)| exchange)
             .collect())

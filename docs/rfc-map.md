@@ -49,8 +49,17 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | RFC | Title | Status | Why not here |
 |---|---|---|---|
 | 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; `smtpkit-server` fetches over DNS and HTTPS, checks the certificates and asks `Client` for `TlsPolicy::Required` |
-| 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
+| 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395) | `smtpkit-server` applies it in direct delivery with the `AD` bit of a resolver on loopback; it validates nothing itself |
 | 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; counting sessions, signing and sending belong to the delivery agent |
+
+## Read for DANE (2026-12-13)
+
+RFC 7672 §1.3, §2, §3, §8, Proposed Standard, one verified erratum (5395); RFC 7671 §5 and §9 and RFC 6698 §2, their
+errata (none verified) as listed by the errata database; RFC 8689 §2 and §4.2.1. DNSSEC is not validated here: the `AD`
+bit of a resolver on loopback is believed, which RFC 7672 §2.1.3 and RFC 4035 §4.9.3 allow only for a resolver trusted
+over a path that cannot be tampered with. Not done: the `TLS-Required: No` header field of RFC 8689, matching a bare
+`DANE-TA` public key against a chain that lacks its certificate (RFC 7671 §5.2.3, which does not require it), and DANE
+for a smarthost.
 
 ## Read for MTA-STS when sending (2026-12-13)
 

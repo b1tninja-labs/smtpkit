@@ -3,6 +3,10 @@
 //! handshake signature under its key. All three, or the connection is given up, unless the TLS asked for is only
 //! opportunistic (RFC 7435), where the outcome is noted and the connection goes on.
 //!
+//! Under DANE (RFC 7672) the `TLSA` records of the server take the place of the anchors: the certificate itself
+//! (`DANE-EE`, names and dates not looked at), or an authority in the chain it presents (`DANE-TA`, names and dates
+//! looked at). The handshake signature is checked all the same.
+//!
 //! **Revocation is not judged here.** The accepted path is kept, and the relay asks about it (`revocation`) before it
 //! says anything over the connection.
 
@@ -17,9 +21,13 @@ use certpath::path_build::{self, Limits};
 use certpath::revocation::AssumeNotRevoked;
 use certpath::{CertView, Inputs, Purpose, TrustAnchor, validate};
 use certpath_tlskit::TlskitVerifier;
+use cryptokit::sha2::{sha256, sha512};
+use smtpkit_resolver::Tlsa;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
 use tlskit::{Alert, sigverify};
 use tlskit_pki::{pem, spki};
+
+use crate::dane::{DANE_EE, DANE_TA, Dane};
 
 /// `id-kp-serverAuth`.
 const SERVER_AUTH: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 3, 1];
@@ -94,6 +102,8 @@ pub struct Verifier {
     judged: Judged,
     /// Go on whatever the judgement is: for TLS that is opportunistic.
     lenient: bool,
+    /// Judge by these records, not by the anchors.
+    dane: Option<Arc<Dane>>,
 }
 
 impl Verifier {
@@ -104,96 +114,174 @@ impl Verifier {
             name: name.to_owned(),
             judged,
             lenient,
+            dane: None,
         }
+    }
+
+    /// Judge by the `TLSA` records of the server.
+    pub(crate) fn by_records(mut self, records: Arc<Dane>) -> Self {
+        self.dane = Some(records);
+        self
     }
 
     fn judge(&self, auth: &ServerAuth<'_>, now: SystemTime) -> Result<Accepted, Alert> {
-        let time = now
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-            .ok_or(Alert::InternalError)?;
-        let mut inputs = Inputs::new(time);
-        inputs.purpose = Purpose {
-            key_usage: None,
-            extended_key_usage: Some(SERVER_AUTH),
-            allow_any_extended_key_usage: false,
-        };
-        let read =
-            |der| CertView::read(der, &inputs.read_policy).map_err(|_| Alert::BadCertificate);
-        if auth.certificates.len() > MAX_CHAIN {
+        if auth.certificates.is_empty() || auth.certificates.len() > MAX_CHAIN {
             return Err(Alert::BadCertificate);
         }
-        let chain = auth
-            .certificates
-            .iter()
-            .map(|der| read(der))
-            .collect::<Result<Vec<_>, _>>()?;
-        let leaf = chain.first().ok_or(Alert::BadCertificate)?;
-        let anchors = self
-            .anchors
-            .0
-            .iter()
-            .map(|der| read(der).map(|c| TrustAnchor::from_certificate(&c)))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let found = path_build::find(
-            leaf,
-            &chain[1..],
-            &anchors,
-            &inputs,
-            &Limits::default(),
-            |candidate| {
-                let path = candidate.path();
-                let verified = validate(
-                    &path,
-                    &anchors[candidate.anchor],
-                    &inputs,
-                    &TlskitVerifier::default(),
-                    &AssumeNotRevoked,
-                );
-                (verified.map(|_| ()), ())
-            },
-        );
-        let Ok(found) = found else {
-            return Err(Alert::UnknownCa);
+        let accepted = match &self.dane {
+            None => {
+                let anchors: Vec<&[u8]> = self.anchors.0.iter().map(Vec::as_slice).collect();
+                certified(auth, now, &anchors, std::slice::from_ref(&self.name))?
+            }
+            Some(dane) => associated(auth, now, dane)?,
         };
-        let accepted = Accepted {
-            path: found
-                .candidate
-                .path()
-                .iter()
-                .map(|der| der.to_vec())
-                .collect(),
-            anchor: self.anchors.0[found.candidate.anchor].clone(),
-        };
-
-        let address: Option<Vec<u8>> = self.name.parse::<IpAddr>().ok().map(|a| match a {
-            IpAddr::V4(a) => a.octets().to_vec(),
-            IpAddr::V6(a) => a.octets().to_vec(),
-        });
-        let reference = match &address {
-            Some(octets) => Reference::Ip(octets),
-            None => Reference::Dns(&self.name),
-        };
-        hostname::verify(leaf, &[reference], Options { wildcards: true })
-            .map_err(|_| Alert::BadCertificate)?;
-
-        let key = spki::public_key_of_certificate(auth.certificates[0])
-            .map_err(|_| Alert::BadCertificate)?;
-        if !key.admits_scheme(auth.scheme) {
-            return Err(Alert::IllegalParameter);
-        }
-        sigverify::verify(
-            auth.scheme,
-            &key.material(),
-            auth.signed_content,
-            auth.signature,
-            auth.version,
-        )
-        .map_err(|_| Alert::DecryptError)?;
+        signed(auth)?;
         Ok(accepted)
     }
+}
+
+/// Whether the key of the server's certificate signed this handshake.
+fn signed(auth: &ServerAuth<'_>) -> Result<(), Alert> {
+    let key =
+        spki::public_key_of_certificate(auth.certificates[0]).map_err(|_| Alert::BadCertificate)?;
+    if !key.admits_scheme(auth.scheme) {
+        return Err(Alert::IllegalParameter);
+    }
+    sigverify::verify(
+        auth.scheme,
+        &key.material(),
+        auth.signed_content,
+        auth.signature,
+        auth.version,
+    )
+    .map_err(|_| Alert::DecryptError)
+}
+
+/// Whether `certificate` is the one a record is of (RFC 6698 section 2.1).
+fn matches(record: &Tlsa, certificate: &[u8]) -> bool {
+    let selected = match record.selector {
+        0 => certificate,
+        _ => match spki::spki_of_certificate(certificate) {
+            Ok(key) => key,
+            Err(_) => return false,
+        },
+    };
+    match record.matching {
+        0 => record.data == selected,
+        1 => record.data == sha256(selected),
+        _ => record.data == sha512(selected),
+    }
+}
+
+/// RFC 7672 section 3.1: the server's certificate is one a record is of, or is issued under one.
+fn associated(auth: &ServerAuth<'_>, now: SystemTime, dane: &Dane) -> Result<Accepted, Alert> {
+    let leaf = auth.certificates[0];
+    let ee = |r: &&Tlsa| r.usage == DANE_EE;
+    if dane.records.iter().filter(ee).any(|r| matches(r, leaf)) {
+        return Ok(Accepted {
+            path: Vec::new(),
+            anchor: Vec::new(),
+        });
+    }
+    let authorities = || dane.records.iter().filter(|r| r.usage == DANE_TA);
+    let mut anchors: Vec<&[u8]> = auth.certificates[1..]
+        .iter()
+        .copied()
+        .filter(|c| authorities().any(|r| matches(r, c)))
+        .collect();
+    // A whole certificate in the DNS need not be sent (RFC 7671 section 5.2.2).
+    anchors.extend(
+        authorities()
+            .filter(|r| r.selector == 0 && r.matching == 0)
+            .map(|r| r.data.as_slice()),
+    );
+    if anchors.is_empty() {
+        return Err(Alert::UnknownCa);
+    }
+    certified(auth, now, &anchors, &dane.names)
+}
+
+/// A certification path from the server's certificate to one of `trusted`, and one of `names` in it.
+fn certified(
+    auth: &ServerAuth<'_>,
+    now: SystemTime,
+    trusted: &[&[u8]],
+    names: &[String],
+) -> Result<Accepted, Alert> {
+    let time = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .ok_or(Alert::InternalError)?;
+    let mut inputs = Inputs::new(time);
+    inputs.purpose = Purpose {
+        key_usage: None,
+        extended_key_usage: Some(SERVER_AUTH),
+        allow_any_extended_key_usage: false,
+    };
+    let read = |der| CertView::read(der, &inputs.read_policy).map_err(|_| Alert::BadCertificate);
+    let chain = auth
+        .certificates
+        .iter()
+        .map(|der| read(der))
+        .collect::<Result<Vec<_>, _>>()?;
+    let leaf = chain.first().ok_or(Alert::BadCertificate)?;
+    let anchors = trusted
+        .iter()
+        .map(|&der| read(der).map(|c| TrustAnchor::from_certificate(&c)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let found = path_build::find(
+        leaf,
+        &chain[1..],
+        &anchors,
+        &inputs,
+        &Limits::default(),
+        |candidate| {
+            let path = candidate.path();
+            let verified = validate(
+                &path,
+                &anchors[candidate.anchor],
+                &inputs,
+                &TlskitVerifier::default(),
+                &AssumeNotRevoked,
+            );
+            (verified.map(|_| ()), ())
+        },
+    );
+    let Ok(found) = found else {
+        return Err(Alert::UnknownCa);
+    };
+    let accepted = Accepted {
+        path: found
+            .candidate
+            .path()
+            .iter()
+            .map(|der| der.to_vec())
+            .collect(),
+        anchor: trusted[found.candidate.anchor].to_vec(),
+    };
+
+    let addresses: Vec<Option<Vec<u8>>> = names
+        .iter()
+        .map(|name| {
+            name.parse::<IpAddr>().ok().map(|a| match a {
+                IpAddr::V4(a) => a.octets().to_vec(),
+                IpAddr::V6(a) => a.octets().to_vec(),
+            })
+        })
+        .collect();
+    let references: Vec<Reference<'_>> = names
+        .iter()
+        .zip(&addresses)
+        .map(|(name, address)| match address {
+            Some(octets) => Reference::Ip(octets),
+            None => Reference::Dns(name),
+        })
+        .collect();
+    hostname::verify(leaf, &references, Options { wildcards: true })
+        .map_err(|_| Alert::BadCertificate)?;
+    Ok(accepted)
 }
 
 impl Authenticator for Verifier {

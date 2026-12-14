@@ -88,7 +88,7 @@ are looked up or compared, without the IDNA2008 validity tests, which need the U
 
 They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
 `dnskit`, from resolvers you name, using dnskit's stub resolver for retries and the memory of failures; it does not validate
-DNSSEC.
+DNSSEC; with `dane on` the server believes what a validating resolver on the same host says it validated.
 
 ## Policies and reports
 

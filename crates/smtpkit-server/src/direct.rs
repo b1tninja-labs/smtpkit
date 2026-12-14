@@ -12,7 +12,10 @@
 //! **TLS is opportunistic** (RFC 7435): used where the exchanger offers it, whatever its certificate, and given up for
 //! one attempt in clear when the handshake fails. A message that requires TLS (RFC 8689) is held to it: a verified
 //! certificate for the exchanger's name and `REQUIRETLS` offered inside TLS, and an exchanger named by an `MX` record
-//! only when an MTA-STS policy names it too.
+//! only when that record was validated (`dane on`) or an MTA-STS policy names it.
+//!
+//! **DANE** (RFC 7672, `dane on`): an exchanger whose `TLSA` records the resolver says it validated is sent nothing
+//! outside TLS that those records authenticate. See `dane`.
 //!
 //! **MTA-STS** (RFC 8461, `mta-sts on`): a domain whose policy is in `enforce` mode is delivered to only at the
 //! exchangers it names, inside TLS with a verified certificate; otherwise the message waits.
@@ -24,17 +27,19 @@
 use std::fs::File;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use smtpkit::ClientError;
 use smtpkit::Stage;
-use smtpkit_lookup::{Lookup, LookupError, ascii_form};
+use smtpkit_lookup::{LookupError, ascii_form};
 use smtpkit_mtasts::Mode;
 use smtpkit_resolver::{Config, StubResolver};
 use tlskit::tls::Random;
 use tlskit_io::random::OsRandom;
 
+use crate::dane::{self, Dane};
 use crate::policy::{DirectSettings, RelaySettings};
 use crate::queue::Envelope;
 use crate::relay::{
@@ -61,6 +66,8 @@ pub(crate) struct Direct {
     own: Vec<IpAddr>,
     port: u16,
     sts: Option<Sts>,
+    /// Apply DANE: the resolvers are believed when they say they validated an answer.
+    dane: bool,
 }
 
 /// Whether an address a stranger's DNS gave may be connected to; `private` allows those that are not public.
@@ -77,6 +84,10 @@ struct Exchangers {
     list: Vec<(u16, String)>,
     /// There are no `MX` records: the domain is its own exchanger.
     implicit: bool,
+    /// The answer was validated.
+    secure: bool,
+    /// Where the domain's `CNAME` chain ends.
+    expanded: Option<String>,
 }
 
 /// Why there is nobody to connect to.
@@ -128,18 +139,18 @@ fn exchangers(
     domain: &str,
     hostname: &str,
 ) -> Result<Exchangers, Unroutable> {
-    let records = dns.mx_records(domain).map_err(|e| match e {
+    let answer = dns.mx_records(domain).map_err(|e| match e {
         LookupError::NoSuchDomain => Unroutable::Never("5.1.2", "the domain does not exist"),
         LookupError::BadName => {
             Unroutable::Never("5.1.2", "the domain is not a name that can be looked up")
         }
         LookupError::Temporary => Unroutable::NotNow("the MX records could not be looked up"),
     })?;
-    let implicit = records.is_empty();
+    let implicit = answer.records.is_empty();
     let mut list = if implicit {
         vec![(0, domain.to_owned())]
     } else {
-        records
+        answer.records
     };
     // The exchange `.` names nobody; alone it is the null MX of RFC 7505.
     list.retain(|(_, name)| name != ".");
@@ -163,34 +174,57 @@ fn exchangers(
     }
     shuffle(&mut list);
     list.truncate(MAX_EXCHANGERS);
-    Ok(Exchangers { list, implicit })
+    Ok(Exchangers {
+        list,
+        implicit,
+        secure: answer.validated,
+        expanded: answer.expanded,
+    })
+}
+
+/// An exchanger and its addresses.
+struct Exchanger {
+    name: String,
+    addresses: Vec<IpAddr>,
+    /// Every answer they came in was validated.
+    secure: bool,
+    /// Where the name's `CNAME` chain ends.
+    expanded: Option<String>,
 }
 
 /// The addresses of an exchanger, the two families taking turns, IPv6 first. An error only when nothing was learned.
-fn addresses(dns: &mut StubResolver, name: &str) -> Result<Vec<IpAddr>, LookupError> {
-    let v6 = dns.ipv6(name);
-    let v4 = dns.ipv4(name);
+fn addresses(dns: &mut StubResolver, name: &str) -> Result<Exchanger, LookupError> {
+    let v6 = dns.addresses(name, true);
+    let v4 = dns.addresses(name, false);
+    let mut found = Exchanger {
+        name: name.to_owned(),
+        addresses: Vec::new(),
+        secure: false,
+        expanded: None,
+    };
     if let (Err(a), Err(b)) = (&v6, &v4) {
         let temporary = [*a, *b].contains(&LookupError::Temporary);
         return if temporary {
             Err(LookupError::Temporary)
         } else {
-            Ok(Vec::new())
+            Ok(found)
         };
     }
     // A family without addresses says nothing while the other could not be asked.
     let unasked = [v6.as_ref().err(), v4.as_ref().err()].contains(&Some(&LookupError::Temporary));
-    let v6 = v6.unwrap_or_default();
-    let v4 = v4.unwrap_or_default();
-    let mut all = Vec::with_capacity(v6.len() + v4.len());
+    let answered: Vec<_> = [&v6, &v4].into_iter().flatten().collect();
+    found.secure = answered.iter().all(|a| a.validated);
+    found.expanded = answered.iter().find_map(|a| a.expanded.clone());
+    let v6 = v6.map(|a| a.addresses).unwrap_or_default();
+    let v4 = v4.map(|a| a.addresses).unwrap_or_default();
     for i in 0..v6.len().max(v4.len()) {
-        all.extend(v6.get(i).map(|&a| IpAddr::from(a)));
-        all.extend(v4.get(i).map(|&a| IpAddr::from(a)));
+        found.addresses.extend(v6.get(i).copied());
+        found.addresses.extend(v4.get(i).copied());
     }
-    if all.is_empty() && unasked {
+    if found.addresses.is_empty() && unasked {
         return Err(LookupError::Temporary);
     }
-    Ok(all)
+    Ok(found)
 }
 
 /// What the addresses tried so far came to.
@@ -205,7 +239,7 @@ struct Failures {
     passing: bool,
     /// The status owed to a message that requires TLS, when a server would not give it.
     no_tls: Option<&'static str>,
-    /// An exchanger's addresses could not be looked up.
+    /// An exchanger's addresses, or its `TLSA` records, could not be looked up.
     unanswered: bool,
     /// An exchanger has an address that may not be connected to.
     forbidden: bool,
@@ -221,7 +255,9 @@ impl Failures {
         let may_fail = required && !self.unanswered && !self.unsettled;
         if self.tried == 0 {
             let why = if self.unanswered {
-                Unroutable::NotNow("the addresses of the exchangers could not be looked up")
+                Unroutable::NotNow(
+                    "the addresses or TLSA records of the exchangers could not be had",
+                )
             } else if self.unlisted && may_fail {
                 Unroutable::Never(
                     NO_REQUIRETLS,
@@ -265,7 +301,7 @@ fn unvouched(policy: &Applied, envelope: &Envelope) -> Option<Attempt> {
         Applied::Nothing => Some(Attempt::fail(
             envelope,
             NO_REQUIRETLS,
-            "the MX records of the domain cannot be validated, which REQUIRETLS needs",
+            "the MX records of the domain are not validated, which REQUIRETLS needs",
         )),
     }
 }
@@ -276,8 +312,9 @@ impl Direct {
         relay: &RelaySettings,
         anchors: &Anchors,
     ) -> Result<Self, String> {
-        let resolver = StubResolver::new(Config::new(settings.resolvers.clone()))
-            .map_err(|e| format!("resolver: {e}"))?;
+        let mut config = Config::new(settings.resolvers.clone());
+        config.authentic_data = settings.dane;
+        let resolver = StubResolver::new(config).map_err(|e| format!("resolver: {e}"))?;
         let sts = settings
             .mta_sts
             .map(|port| {
@@ -291,6 +328,7 @@ impl Direct {
             own: settings.own.clone(),
             port: relay.port,
             sts,
+            dane: settings.dane,
         })
     }
 
@@ -314,7 +352,7 @@ impl Direct {
     ) -> Option<Attempt> {
         let deadline = Instant::now() + ATTEMPT_BUDGET;
         let mut dns = self.resolver.clone();
-        let exchangers = match exchangers(&mut dns, domain, site.hostname.as_str()) {
+        let mut exchangers = match exchangers(&mut dns, domain, site.hostname.as_str()) {
             Ok(exchangers) => exchangers,
             Err(why) => return Some(why.attempt(envelope)),
         };
@@ -324,8 +362,10 @@ impl Direct {
         };
         // A bounce is not held back (RFC 8689 section 4.2.1).
         let required = envelope.requiretls && envelope.from.is_some();
-        // The MX answer is not validated, so a policy has to vouch for the name.
-        let vouched = required && !exchangers.implicit;
+        // What a resolver that is not trusted for it says of validation counts for nothing.
+        exchangers.secure &= self.dane;
+        // An MX answer that was not validated needs a policy to vouch for the name.
+        let vouched = required && !exchangers.implicit && !exchangers.secure;
         if let Some(attempt) = unvouched(&policy, envelope).filter(|_| vouched) {
             return Some(attempt);
         }
@@ -333,7 +373,14 @@ impl Direct {
             &policy,
             Applied::Policy { policy, .. } if policy.mode == Mode::Enforce
         );
+        // Under DANE, the names of the recipient domain a certificate may be for, when the way from it is validated.
+        let next_hops: Vec<&str> = [Some(domain), exchangers.expanded.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|_| exchangers.secure)
+            .collect();
         let rules = Rules {
+            next_hops: &next_hops,
             domain,
             policy: &policy,
             listed_only: enforced || vouched,
@@ -348,6 +395,7 @@ impl Direct {
             } else {
                 Demand::Opportunistic
             },
+            dane: None,
             deadline,
         };
         let mut failures = Failures {
@@ -367,20 +415,20 @@ impl Direct {
                     break 'levels;
                 }
                 match addresses(&mut dns, name) {
-                    Ok(list) => hosts.push((name.as_str(), list)),
+                    Ok(found) => hosts.push(found),
                     Err(_) => failures.unanswered = true,
                 }
             }
             // Known by an address: its level and every worse one go (RFC 5321 section 5.1).
             let mine = |ip: &IpAddr| self.is_self(*ip, &site.listening);
-            if hosts.iter().any(|(_, list)| list.iter().any(mine)) {
+            if hosts.iter().any(|h| h.addresses.iter().any(mine)) {
                 if level == 0 {
                     return Some(LOOPS.attempt(envelope));
                 }
                 break;
             }
-            for (name, list) in hosts {
-                match self.at_host(&job, &rules, name, list, &mut failures) {
+            for exchanger in hosts {
+                match self.at_host(&job, &rules, &exchanger, &mut dns, &mut failures) {
                     Host::Done(attempt) => return attempt,
                     Host::Next => {}
                     Host::Myself if level == 0 => return Some(LOOPS.attempt(envelope)),
@@ -396,10 +444,11 @@ impl Direct {
         &self,
         job: &Job<'_>,
         rules: &Rules<'_>,
-        name: &str,
-        list: Vec<IpAddr>,
+        exchanger: &Exchanger,
+        dns: &mut StubResolver,
         failures: &mut Failures,
     ) -> Host {
+        let name = exchanger.name.as_str();
         let unlisted = matches!(
             rules.policy,
             Applied::Policy { policy, .. } if !policy.matches_mx(name)
@@ -412,8 +461,39 @@ impl Direct {
             failures.unlisted = true;
             return Host::Next;
         }
-        failures.forbidden |= list.iter().any(|&ip| !permitted(ip, self.private));
-        let usable = list.into_iter().filter(|&ip| permitted(ip, self.private));
+        let allowed = |ip: &IpAddr| permitted(*ip, self.private);
+        failures.forbidden |= !exchanger.addresses.iter().all(allowed);
+        if !exchanger.addresses.iter().any(allowed) {
+            return Host::Next;
+        }
+        let records = if self.dane {
+            let asked = dane::Host {
+                name,
+                expanded: exchanger.expanded.as_deref(),
+                secure: exchanger.secure,
+            };
+            match dane::find(dns, &asked, self.port, rules.next_hops) {
+                Ok(found) => found.map(Arc::new),
+                // RFC 7672 section 2.1.2: not knowing is not the same as there being none.
+                Err(e) => {
+                    eprintln!("{name}: the TLSA records could not be looked up: {e:?}");
+                    failures.unanswered = true;
+                    return Host::Next;
+                }
+            }
+        } else {
+            None
+        };
+        let job = &Job {
+            demand: match &records {
+                Some(records) if !records.records.is_empty() => Demand::Dane,
+                Some(_) if job.demand == Demand::Opportunistic => Demand::Encrypted,
+                _ => job.demand,
+            },
+            dane: records.as_ref(),
+            ..*job
+        };
+        let usable = exchanger.addresses.iter().copied().filter(allowed);
         for ip in usable.take(MAX_PER_HOST) {
             // Connecting takes a while: looked at between addresses, not only inside a session.
             if job.site.stop.load(Ordering::SeqCst) {
@@ -546,8 +626,10 @@ impl Direct {
                 }
                 let hop = Hop {
                     stream,
-                    name,
+                    // Under DANE the server is asked for by the name its records are under (RFC 7672 section 8.1).
+                    name: job.dane.map_or(name, |d| d.base.as_str()),
                     demand,
+                    dane: job.dane.filter(|_| demand == Demand::Dane),
                     implicit_tls: false,
                     myself: Some(site.hostname.as_str()),
                     deadline: Some(job.deadline),
@@ -560,18 +642,23 @@ impl Direct {
 }
 
 /// What every session of one attempt has in common.
+#[derive(Clone, Copy)]
 struct Job<'a> {
     relay: &'a Relay,
     site: &'a Site,
     envelope: &'a Envelope,
     content: &'a File,
     demand: Demand,
+    /// The `TLSA` records of the exchanger being tried.
+    dane: Option<&'a Arc<Dane>>,
     deadline: Instant,
 }
 
 /// What the policy of the domain asks of its exchangers.
 struct Rules<'a> {
     domain: &'a str,
+    /// The recipient domain's names, when the way from it to the exchangers is validated.
+    next_hops: &'a [&'a str],
     policy: &'a Applied,
     /// Only exchangers the policy names are used.
     listed_only: bool,

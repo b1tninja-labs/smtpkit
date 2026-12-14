@@ -183,6 +183,9 @@ pub struct DirectSettings {
     pub own: Vec<IpAddr>,
     /// MTA-STS policies (RFC 8461) are honoured, fetched from this port.
     pub mta_sts: Option<u16>,
+    /// DANE (RFC 7672) is applied: the resolvers, which are on this host, are believed when they say they validated
+    /// an answer.
+    pub dane: bool,
 }
 
 /// The local addresses, and the account each delivers to.
@@ -265,6 +268,8 @@ pub enum Problem {
     Missing(&'static str),
     /// A key is given together with another that it rules out.
     Conflict(&'static str),
+    /// A key that trusts what the resolvers say is given with a resolver that is not on this host.
+    Untrusted(&'static str),
 }
 
 /// A configuration was refused.
@@ -290,6 +295,12 @@ impl fmt::Display for SettingsError {
             Problem::UnknownTarget => f.write_str("target is not a configured mailbox"),
             Problem::Missing(key) => write!(f, "missing `{key}`"),
             Problem::Conflict(key) => write!(f, "settings of a smarthost do not go with `{key}`"),
+            Problem::Untrusted(key) => {
+                write!(
+                    f,
+                    "`{key}` needs every `resolver` to be on this host (a loopback address)"
+                )
+            }
         }
     }
 }
@@ -344,6 +355,7 @@ struct RelayDraft {
     own: Vec<IpAddr>,
     mta_sts: Option<bool>,
     mta_sts_port: Option<u16>,
+    dane: Option<bool>,
 }
 
 fn switch(value: &str) -> Result<bool, Problem> {
@@ -388,6 +400,7 @@ impl RelayDraft {
             "relay-revocation-private" => self.revocation_private = Some(switch(value)?),
             "direct" => self.direct = Some(switch(value)?),
             "direct-private" => self.direct_private = Some(switch(value)?),
+            "dane" => self.dane = Some(switch(value)?),
             "mta-sts" => self.mta_sts = Some(switch(value)?),
             "mta-sts-port" => self.mta_sts_port = Some(integer(value, 1, 65535)?),
             "direct-address" => {
@@ -411,7 +424,8 @@ impl RelayDraft {
         let belongs_to_direct = self.direct_private.is_some()
             || !self.own.is_empty()
             || self.mta_sts.is_some()
-            || self.mta_sts_port.is_some();
+            || self.mta_sts_port.is_some()
+            || self.dane.is_some();
         if !direct && belongs_to_direct {
             return Err(Problem::Missing("direct"));
         }
@@ -437,7 +451,14 @@ impl RelayDraft {
             if resolvers.is_empty() {
                 return Err(Problem::Missing("resolver"));
             }
+            let dane = self.dane == Some(true);
+            // RFC 7672 section 2.1.3: the AD bit means something only from a resolver trusted, over a path that is.
+            let here = |r: &SocketAddr| r.ip().to_canonical().is_loopback();
+            if dane && !resolvers.iter().all(here) {
+                return Err(Problem::Untrusted("dane"));
+            }
             Route::Direct(DirectSettings {
+                dane,
                 resolvers: resolvers.to_vec(),
                 private: self.direct_private.unwrap_or(false),
                 own: self.own,
@@ -590,7 +611,7 @@ impl Draft {
                     _ => return Err(Problem::BadValue),
                 });
             }
-            "queue" | "direct" | "direct-private" | "mta-sts" | "mta-sts-port" => {
+            "queue" | "dane" | "direct" | "direct-private" | "mta-sts" | "mta-sts-port" => {
                 self.relay.line(key, value)?;
             }
             _ if key.starts_with("relay-") => self.relay.line(key, value)?,

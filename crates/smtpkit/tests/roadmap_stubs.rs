@@ -82,11 +82,7 @@ fn mail_host_arc_seal() {
 
 // mail.mtasts: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "mail.dane"]
-fn mail_dane() {
-    unimplemented!();
-}
+// mail.dane: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "mail.tlsrpt"]

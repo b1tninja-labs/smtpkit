@@ -164,8 +164,9 @@ message is encrypted when the other side and the path allow it, no more.
 
 **`REQUIRETLS`** (RFC 8689) needs the server's certificate to verify against `relay-ca` for the exchanger's name, and
 the server to offer the extension; nothing is sent otherwise, in clear least of all. Where the domain has `MX`
-records it also needs an MTA-STS policy that names the exchanger (below), since the `MX` answer itself is not
-validated: without `mta-sts on`, or for a domain without a policy, such a message is reported with `5.7.30`.
+records it also needs the exchanger's name vouched for: by an `MX` answer the resolver validated (`dane on`, below),
+or by an MTA-STS policy that names it (`mta-sts on`, below). Without either such a message is reported with `5.7.30`.
+The certificate may then be verified against `relay-ca` or by `TLSA` records.
 
 Revocation (below) is asked about for a certificate that has to be verified, not for opportunistic TLS.
 
@@ -193,6 +194,31 @@ there.** The `_mta-sts` record is asked for at each attempt, and the policy fetc
 - `mta-sts-port` is the policy host's port, 443. It is there for tests and closed networks; the public internet uses 443.
 
 Mail through a smarthost needs no policy: the smarthost is always verified against `relay-ca` for `relay-host`.
+
+### DANE
+
+```text
+resolver 127.0.0.1:53
+dane on
+```
+
+With `dane on`, DANE for SMTP (RFC 7672) is applied. **It is off unless this line is there, and it rests entirely on
+the resolver:** this server validates no DNSSEC signature itself. It asks the resolver to say what it validated (the
+`AD` bit) and believes it. So the resolver has to be a validating one that you trust, and every `resolver` line has to
+be a loopback address, which the server insists on. A resolver that does not validate, or that sets `AD` without
+validating, makes `dane on` worthless or worse; with a non-validating one that never sets `AD`, nothing changes.
+
+- An exchanger whose address and `_25._tcp` `TLSA` answers are validated is sent mail only inside TLS, with a
+  certificate its records vouch for: its own certificate (usage 3, `DANE-EE`; names and dates are not looked at), or
+  an authority in the chain it presents (usage 2, `DANE-TA`; names and dates are looked at). `relay-ca` and
+  `relay-revocation` play no part.
+- Records of other usages (0 and 1), or malformed, require TLS of the exchanger without authenticating it.
+- A `TLSA` question that fails, which is what a validating resolver does with forged data, leaves the exchanger
+  unused: the next is tried, or the message waits.
+- Where records apply they are what authenticates the exchanger, also under an MTA-STS `enforce` policy, which still
+  says which exchangers may be used. A policy never overrides a failed DANE check (RFC 8461 section 2).
+- A `DANE-TA` record that holds only a public key (`2 1 0`) authenticates only a chain that includes the authority's
+  certificate. No `TLSA` records are applied to a smarthost.
 
 ## LMTP
 
@@ -456,7 +482,7 @@ more: a chain that passes does not rescue a message `dmarc reject` refuses, sinc
 sealers to trust, and a chain that fails is treated as no chain. A chain has at most 50 sets and can cost up to 100
 key lookups, within the minute allowed for one message. The server adds no ARC fields of its own.
 
-A resolver is an address and port, `resolver 127.0.0.1:53`, at most eight. Its answers are not DNSSEC validated, so it
+A resolver is an address and port, `resolver 127.0.0.1:53`, at most eight. This server validates no DNSSEC signature, so it
 should run on this host or on a network you control. Submitted mail is not checked: its sender has authenticated.
 
 `dmarc record`, the default, never refuses anything. `dmarc reject` answers `550` to a message that fails a domain's
@@ -495,6 +521,7 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `direct` | `on` or `off`: deliver to each domain's mail exchangers | once; needs a submission listener, `resolver`, `relay-ca` and `queue`, and no `relay-host` | `off` |
 | `direct-private` | `on` or `off`: deliver to addresses that are not public too | once, with `direct on` | `off` |
 | `direct-address` | an IP address this host is reached at | at most 16, with `direct on` | none |
+| `dane` | `on` or `off`: apply DANE, believing the `AD` bit of the resolvers | once, with `direct on` and loopback resolvers only | `off` |
 | `mta-sts` | `on` or `off`: honour MTA-STS policies | once, with `direct on` | `off` |
 | `mta-sts-port` | 1 to 65535: the port of policy hosts | once, with `mta-sts on` | 443 |
 | `relay-port` | 1 to 65535 | once | 587, or 465 with implicit TLS; 25 with `direct on` |

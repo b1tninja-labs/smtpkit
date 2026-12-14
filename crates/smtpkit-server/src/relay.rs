@@ -45,6 +45,7 @@ use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
 
 use crate::Account;
+use crate::dane::Dane;
 use crate::direct::Direct;
 use crate::policy::{RelaySettings, Route, Smarthost};
 use crate::queue::{Envelope, Queue, Queued};
@@ -236,6 +237,10 @@ impl Drop for Claim<'_> {
 pub(crate) enum Demand {
     /// Inside TLS, with a certificate that verifies for the name and is not revoked, or nothing is said.
     Verified,
+    /// Inside TLS, with a certificate the server's `TLSA` records vouch for, or nothing is said (RFC 7672).
+    Dane,
+    /// Inside TLS, whatever the certificate, or nothing is said: the server has `TLSA` records, none of them usable.
+    Encrypted,
     /// TLS where it is offered, whatever the certificate (RFC 7435).
     Opportunistic,
     /// No TLS.
@@ -248,6 +253,8 @@ pub(crate) struct Hop<'a> {
     /// The server's name, which a certificate that is verified has to be for.
     pub name: &'a str,
     pub demand: Demand,
+    /// The `TLSA` records to judge by, under [`Demand::Dane`].
+    pub dane: Option<&'a Arc<Dane>>,
     pub implicit_tls: bool,
     /// This host's name, when a server that greets with it is to be taken for this host.
     pub myself: Option<&'a str>,
@@ -676,6 +683,7 @@ impl Relay {
                 stream,
                 name: &smarthost.host,
                 demand: Demand::Verified,
+                dane: None,
                 implicit_tls: smarthost.implicit_tls,
                 myself: None,
                 deadline: None,
@@ -757,7 +765,7 @@ impl Relay {
             name: site.hostname.clone(),
             tls: match hop.demand {
                 _ if hop.implicit_tls => TlsPolicy::Active,
-                Demand::Verified => TlsPolicy::Required,
+                Demand::Verified | Demand::Dane | Demand::Encrypted => TlsPolicy::Required,
                 Demand::Opportunistic => TlsPolicy::Opportunistic,
                 Demand::Clear => TlsPolicy::Never,
             },
@@ -824,8 +832,12 @@ impl Relay {
             self.anchors.clone(),
             name,
             Arc::clone(judged),
-            hop.demand != Demand::Verified,
+            !matches!(hop.demand, Demand::Verified | Demand::Dane),
         );
+        let verifier = match hop.dane {
+            Some(records) => verifier.by_records(Arc::clone(records)),
+            None => verifier,
+        };
         tlskit::tls::Client::new(
             config
                 .build()
