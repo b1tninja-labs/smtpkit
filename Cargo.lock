@@ -89,6 +89,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smtpkit-feedback"
+version = "0.1.0"
+dependencies = [
+ "mxkit-message",
+]
+
+[[package]]
 name = "smtpkit-lookup"
 version = "0.1.0"
 

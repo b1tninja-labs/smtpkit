@@ -204,3 +204,17 @@ the endpoint); held 5889 and 6241; reported 8303; rejected 8582.
 Choices where the text leaves room: `mx-host` is written as an array, as §4.4 says it is (appendix B shows a string,
 held erratum 6241); the report covers the caller's two seconds inclusive; a destination with an unencoded `!` is passed
 over. The gzip output was compared by hand with Python's `gzip` module; no receiver of reports has been tried.
+
+## Read for feedback reports (2026-12-13)
+
+RFC 5965, Proposed Standard, current, updated by 6650; `smtpkit-feedback`. Verified erratum 4421 (an example), held
+3120 (the third part where the message was never received), reported 5446, rejected 7091.
+
+| RFC | Sections read | What it decided |
+|---|---|---|
+| 5965 | §2, §3, §4, §7, §8, appendix B | the three parts, the fields and how often each may appear, ignoring unknown ones, refusing what deviates |
+| 6650 | §4, §5 (no errata) | an unknown `Feedback-Type` is no error |
+
+Choices where the text leaves room: all three parts are required, though held erratum 3120 would let the third be
+absent; a path without angle brackets is taken; `Source-IP` is taken as an address literal or a bare IPv6 address;
+addresses and domains are handed over unvalidated. No report from another implementation has been tried.

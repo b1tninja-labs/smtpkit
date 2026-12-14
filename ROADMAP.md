@@ -155,7 +155,8 @@ number is where to start reading, and the text and errata are to be read before 
 | [open] | `mail.dane`: DANE TLSA records are honoured when sending, from validated DNSSEC answers only. | RFC 7672 (text read only in §1) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dane` |
 | [ok] | `mail.tlsrpt.report`: the `_smtp._tls` record is read, sessions are counted into the JSON report, and the report is compressed and composed as its message, with no I/O; nothing counts a real session, signs or sends. | RFC 8460 §3, §4, §5 | `crates/smtpkit-tlsrpt/tests/tlsrpt.rs::the_report_and_its_message` |
 | [open] | `mail.tlsrpt`: TLS failures when sending are reported to domains that ask. | RFC 8460 §3, §5.3 to §5.5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_tlsrpt` |
-| [open] | `mail.feedback`: abuse feedback reports about this host's mail are read. | RFC 5965 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_feedback` |
+| [ok] | `mail.feedback.parse`: a feedback report is read into its fields and the reported message or header section, with no I/O; a message that deviates from the format is refused. | RFC 5965 §2, §3, §4 | `crates/smtpkit-feedback/tests/feedback.rs::the_full_report_of_appendix_b` |
+| [open] | `mail.feedback`: abuse feedback reports about this host's mail are read: the host takes them in, checks who sent them and that the reported mail was its own. | RFC 5965 §8.2; RFC 6650 §4.4 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_feedback` |
 | [open] | `mail.unsubscribe`: bulk mail carries one-click `List-Unsubscribe`, signed with DKIM. | RFC 8058 (text not read) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_unsubscribe` |
 
 Not rows, because no RFC defines them here: DKIM2 (no draft of it is stored in `primarysource`; the datatracker was not
