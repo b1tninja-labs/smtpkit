@@ -218,3 +218,19 @@ RFC 5965, Proposed Standard, current, updated by 6650; `smtpkit-feedback`. Verif
 Choices where the text leaves room: all three parts are required, though held erratum 3120 would let the third be
 absent; a path without angle brackets is taken; `Source-IP` is taken as an address literal or a bare IPv6 address;
 addresses and domains are handed over unvalidated. No report from another implementation has been tried.
+
+## Read for DMARC aggregate reports (2026-12-13)
+
+RFC 9990, Proposed Standard, current, obsoletes 7489; `smtpkit-dmarc-report`. No errata.
+
+| Text | Sections read | What it decided |
+|---|---|---|
+| RFC 9990 | §3, §4, appendices A and B | the elements and their order, one report a Policy Domain, the override reason, 100 signatures and their priority, the file name, subject and message, external destinations |
+| RFC 9989 | §4.10.2, through `find_organizational_domain` in `smtpkit-dmarc` | what is external |
+| XML 1.0 (Fifth Edition), W3C | §2.2, §2.4 | which characters may be written and which are escaped |
+| RFC 1951, 1952, 6068 | as for TLS reports | gzip and `mailto` |
+
+Choices where the text leaves room: `sp` and `np` are written with their defaults; `fo` is left out; the XML is
+compared with the schema by reading it, not by a validator; a URI that is not `mailto` is passed over; an override in
+a `_report._dmarc` record that is not a `mailto` on the same host stops the destination. No report consumer has been
+tried.

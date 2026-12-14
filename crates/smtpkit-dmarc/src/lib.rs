@@ -354,6 +354,30 @@ fn select<L: Lookup + ?Sized>(
     }
 }
 
+/// The Organizational Domain of `domain` by the DNS Tree Walk (§4.10.2), as a lower-case A-label name: the domain
+/// itself where no record says otherwise. A report sender compares two of these to tell an external destination
+/// (RFC 9990 §4). At most eight questions.
+///
+/// # Errors
+///
+/// [`LookupError::Temporary`] when a question had no answer, and [`LookupError::BadName`] for what is not a domain
+/// name.
+pub fn find_organizational_domain<L: Lookup + ?Sized>(
+    lookup: &mut L,
+    domain: &str,
+) -> Result<String, LookupError> {
+    let domain = name::normalize(domain).ok_or(LookupError::BadName)?;
+    let mut walker = Walker {
+        lookup,
+        records: BTreeMap::new(),
+        walked: BTreeSet::new(),
+    };
+    let found = walker
+        .walk(&domain)
+        .map_err(|Unanswered| LookupError::Temporary)?;
+    Ok(organizational_domain(&domain, &found).to_string())
+}
+
 /// Apply DMARC to one message.
 pub fn evaluate<L: Lookup + ?Sized>(
     lookup: &mut L,
