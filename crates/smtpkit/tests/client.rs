@@ -695,3 +695,77 @@ fn an_lmtp_client_and_server_agree() {
     assert_eq!(outcome.accepted.len(), 1);
     assert_eq!(outcome.refused.len(), 1);
 }
+
+#[test]
+fn bdat_is_used_when_asked_for_and_offered() {
+    let message = transaction(&["a@foo.com", "b@foo.com"], b".dot\r\nno end");
+    let mut c = plain(message.clone());
+    c.use_chunking();
+    step(&mut c, "220 ready\r\n");
+    assert_eq!(
+        step(&mut c, "250-foo.com\r\n250-PIPELINING\r\n250 CHUNKING\r\n"),
+        "MAIL FROM:<Smith@bar.com>\r\nRCPT TO:<a@foo.com>\r\nRCPT TO:<b@foo.com>\r\n"
+    );
+    // No stuffing, one last chunk, and the line end DATA would have added.
+    assert_eq!(
+        step(&mut c, "250 OK\r\n250 OK\r\n250 OK\r\n"),
+        "BDAT 14 LAST\r\n.dot\r\nno end\r\n"
+    );
+    c.receive(b"250 queued\r\n");
+    assert!(matches!(c.poll(), Ok(Some(ClientEvent::Delivered(_)))));
+
+    // Refused recipients, every one: no chunk is sent.
+    let mut c = plain(message.clone());
+    c.use_chunking();
+    step(&mut c, "220 ready\r\n");
+    step(&mut c, "250-foo.com\r\n250-PIPELINING\r\n250 CHUNKING\r\n");
+    c.receive(b"250 OK\r\n550 no\r\n550 no\r\n");
+    assert!(matches!(c.poll(), Ok(Some(ClientEvent::AllRefused(_)))));
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+
+    // Not offered: DATA.
+    let mut c = plain(message);
+    c.use_chunking();
+    step(&mut c, "220 ready\r\n");
+    step(&mut c, "250 foo.com\r\n");
+    step(&mut c, "250 OK\r\n");
+    step(&mut c, "250 OK\r\n");
+    assert_eq!(step(&mut c, "250 OK\r\n"), "DATA\r\n");
+}
+
+#[test]
+fn binary_content_goes_only_by_bdat_to_a_server_that_takes_it() {
+    let content = b"S: s\r\n\r\n\0\n\r.\r\nend";
+    let binary = || {
+        let name = Domain::parse("bar.com").unwrap();
+        let config = ClientConfig {
+            name,
+            tls: TlsPolicy::Never,
+        };
+        Client::binary(config, transaction(&["a@foo.com"], content)).unwrap()
+    };
+    for offer in [
+        "250 foo.com\r\n",
+        "250-foo.com\r\n250 CHUNKING\r\n",
+        "250-foo.com\r\n250 BINARYMIME\r\n",
+    ] {
+        let mut c = binary();
+        step(&mut c, "220 ready\r\n");
+        c.receive(offer.as_bytes());
+        assert_eq!(c.poll(), Err(ClientError::NeedsBinaryMime), "{offer}");
+        assert_eq!(sent(&mut c), "QUIT\r\n");
+    }
+
+    // End to end, at any split, every octet arrives.
+    for split in [1, 3, 4096] {
+        let mut config = Config::new(Domain::parse("foo.com").unwrap());
+        config.chunking = true;
+        config.binary_mime = true;
+        let mut s = Server::new(config).unwrap();
+        let mut c = binary();
+        let (outcome, stored, result) = converse(&mut c, &mut s, split);
+        result.unwrap();
+        assert!(outcome.is_some());
+        assert_eq!(stored, [content.to_vec()], "split {split}");
+    }
+}

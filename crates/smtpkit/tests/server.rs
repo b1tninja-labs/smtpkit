@@ -999,3 +999,260 @@ fn lmtp_greets_with_lhlo_and_answers_each_recipient() {
     assert!(matches!(s.poll(), Some(Event::Message(_))));
     assert_eq!(s.answer_recipient(&ok), Err(StateError));
 }
+
+fn chunking_config() -> Config {
+    let mut config = config();
+    config.chunking = true;
+    config
+}
+
+/// Feed `input` in pieces of `split` octets, accepting everything, and give what was said and the messages.
+fn chunked(server: &mut Server, input: &[u8], split: usize) -> (String, Vec<Vec<u8>>) {
+    let mut said = String::new();
+    let mut contents = Vec::new();
+    for piece in input.chunks(split) {
+        server.receive(piece);
+        while let Some(event) = server.poll() {
+            if let Event::Message(m) = &event {
+                contents.push(m.content.clone());
+            }
+            server.accept().unwrap();
+        }
+        said.push_str(&text(server));
+    }
+    (said, contents)
+}
+
+/// A `BDAT` command and its chunk.
+fn bdat(chunk: &[u8], last: &str) -> Vec<u8> {
+    let mut out = format!("BDAT {}{last}\r\n", chunk.len()).into_bytes();
+    out.extend_from_slice(chunk);
+    out
+}
+
+#[test]
+fn bdat_takes_exactly_the_octets_it_says() {
+    // Lines that would end DATA or be commands are message text in a chunk.
+    let first = b"Subject: s\r\n\r\n.\r\nQUIT\r\n..\r\n";
+    let second = b"RSET\r\n.\r\nBDAT 5 LAST\r\n";
+    for split in [1, 2, 7, 4096] {
+        let mut s = server(chunking_config());
+        let (greeted, _) = chunked(&mut s, b"EHLO bar.com\r\n", split);
+        assert!(greeted.contains("250-CHUNKING\r\n"), "{greeted}");
+        assert!(!greeted.contains("BINARYMIME"), "{greeted}");
+        let mut input = b"MAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\n".to_vec();
+        input.extend(bdat(first, ""));
+        input.extend(bdat(second, ""));
+        input.extend(bdat(b"", " LAST"));
+        input.extend_from_slice(b"NOOP\r\n");
+        let (said, contents) = chunked(&mut s, &input, split);
+        assert_eq!(contents, [[&first[..], second].concat()], "split {split}");
+        assert!(
+            said.ends_with(&format!(
+                "250 2.0.0 {} octets received\r\n250 2.0.0 {} octets received\r\n250 2.0.0 OK\r\n\
+                 250 2.0.0 OK\r\n",
+                first.len(),
+                second.len()
+            )),
+            "{said}"
+        );
+    }
+
+    // Text without a final line end gets the one DATA would have given it.
+    let mut s = in_transaction(chunking_config());
+    let (_, contents) = chunked(&mut s, &bdat(b"a\r\n\r\nb", " LAST"), 4096);
+    assert_eq!(contents, [b"a\r\n\r\nb\r\n".to_vec()]);
+
+    // A size stated short leaves the rest to be read as commands, and nothing of it is in the message.
+    let mut s = in_transaction(chunking_config());
+    let (said, contents) = chunked(&mut s, b"BDAT 4 LAST\r\nhi\r\nNOOP\r\n", 4096);
+    assert_eq!(contents, [b"hi\r\n".to_vec()]);
+    assert_eq!(said, "250 2.0.0 OK\r\n250 2.0.0 OK\r\n");
+}
+
+#[test]
+fn bdat_text_is_held_to_the_rules_of_data() {
+    // What would smuggle a message through a server that later used DATA.
+    let long = [&[b'x'; 999][..], b"\r\n"].concat();
+    for bad in [
+        &b"a\n.\nMAIL FROM:<x@bar.com>\r\n"[..],
+        b"a\rb\r\n",
+        b"a\r",
+        b"\n",
+        &long,
+    ] {
+        let mut s = in_transaction(chunking_config());
+        let mut input = bdat(bad, " LAST");
+        input.extend_from_slice(b"NOOP\r\n");
+        let (said, contents) = chunked(&mut s, &input, 3);
+        assert!(contents.is_empty(), "{bad:?}");
+        assert_eq!(
+            said, "554 5.6.0 Bare CR or LF, or a text line too long\r\n250 2.0.0 OK\r\n",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn bdat_sizes_are_bounded_and_refused_chunks_are_consumed() {
+    let mut config = chunking_config();
+    config.max_message_size = 100;
+
+    // Over the limit: read to its end without being kept, then refused.
+    let mut s = in_transaction(config.clone());
+    let mut input = bdat(&[b'x'; 500], "");
+    input.extend_from_slice(b"BDAT 6\r\nQUIT\r\nBDAT 6 LAST\r\nQUIT\r\nRSET\r\n");
+    let (said, contents) = chunked(&mut s, &input, 7);
+    assert!(contents.is_empty() && !s.is_closed());
+    assert_eq!(
+        said,
+        "552 5.3.4 Message too large\r\n503 5.5.1 Send RSET first\r\n\
+         503 5.5.1 Send RSET first\r\n250 2.0.0 OK\r\n"
+    );
+
+    // The limit is for the message, not for one chunk.
+    let mut s = in_transaction(config.clone());
+    let mut input = bdat(&[b'x'; 60], "");
+    input.extend(bdat(&[b'x'; 60], " LAST"));
+    let (said, contents) = chunked(&mut s, &input, 4096);
+    assert_eq!(contents, Vec::<Vec<u8>>::new());
+    assert!(said.ends_with("552 5.3.4 Message too large\r\n"), "{said}");
+
+    // The largest size there is: nothing is reserved for it, nothing is kept, and no reply comes early.
+    let mut s = in_transaction(config.clone());
+    let _ = chunked(&mut s, &bdat(&[b'x'; 90], ""), 4096);
+    assert_eq!(s.held(), 90);
+    s.receive(b"BDAT 18446744073709551615 LAST\r\n");
+    assert_eq!(s.poll(), None);
+    let block = [b'\n'; 16 * 1024];
+    for _ in 0..200 {
+        s.receive(&block);
+        assert_eq!(s.poll(), None);
+        assert_eq!(s.held(), 0);
+    }
+    assert!(s.is_receiving_data() && !s.is_closed());
+    assert_eq!(text(&mut s), "");
+
+    // A size that is no number, or does not fit one, closes: what follows cannot be told from commands.
+    for line in ["BDAT 18446744073709551616", "BDAT -1", "BDAT 1e3 LAST"] {
+        let mut s = in_transaction(config.clone());
+        let (said, _) = chunked(&mut s, format!("{line}\r\nNOOP\r\n").as_bytes(), 4096);
+        assert_eq!(said, "501 5.5.2 Syntax error\r\n", "{line}");
+        assert!(s.is_closed());
+    }
+
+    // Out of order, the chunk is still taken as data.
+    for (before, reply) in [
+        ("", "503 5.5.1 Send EHLO first"),
+        ("HELO bar.com\r\n", "503 5.5.1 Send EHLO first"),
+        ("EHLO bar.com\r\n", "503 5.5.1 Send MAIL first"),
+        (
+            "EHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\n",
+            "554 5.5.1 No valid recipients",
+        ),
+    ] {
+        let mut s = server(config.clone());
+        let _ = chunked(&mut s, before.as_bytes(), 4096);
+        let mut input = bdat(b"QUIT\r\n", " LAST");
+        input.extend_from_slice(b"NOOP\r\n");
+        let (said, contents) = chunked(&mut s, &input, 2);
+        assert_eq!(said, format!("{reply}\r\n250 2.0.0 OK\r\n"), "{before:?}");
+        assert!(contents.is_empty() && !s.is_closed());
+    }
+
+    // DATA and RCPT do not mix with BDAT, and RSET forgets the chunks.
+    let mut s = in_transaction(config);
+    let mut input = bdat(b"old\r\n", "");
+    input.extend_from_slice(b"RCPT TO:<c@foo.com>\r\nDATA\r\n");
+    input.extend(bdat(b"more\r\n", " LAST"));
+    input.extend_from_slice(b"RSET\r\nMAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\n");
+    input.extend(bdat(b"new\r\n", " LAST"));
+    let (said, contents) = chunked(&mut s, &input, 4096);
+    assert_eq!(contents, [b"new\r\n".to_vec()]);
+    assert!(
+        said.contains(
+            "503 5.5.1 BDAT already begun\r\n503 5.5.1 Send RSET, then BDAT\r\n503 5.5.1 Send RSET first\r\n"
+        ),
+        "{said}"
+    );
+}
+
+#[test]
+fn binarymime_keeps_every_octet_of_the_body() {
+    let mut config = chunking_config();
+    config.binary_mime = true;
+    let body: &[u8] = b"Subject: s\r\n\r\n\0\n.\n\rMAIL FROM:<x@bar.com>\r\n\xff\r\n.\r\nno end";
+    let start = "EHLO bar.com\r\nMAIL FROM:<a@bar.com> BODY=BINARYMIME\r\nRCPT TO:<b@foo.com>\r\n";
+    let mut s = server(config.clone());
+    let mut input = start.as_bytes().to_vec();
+    input.extend(bdat(body, " LAST"));
+    let (said, contents) = chunked(&mut s, &input, 5);
+    assert!(said.contains("250-BINARYMIME\r\n"), "{said}");
+    assert_eq!(contents, [body.to_vec()]);
+
+    // The header section is still text.
+    let mut s = server(config.clone());
+    let mut input = start.as_bytes().to_vec();
+    input.extend(bdat(b"Subject: s\nBcc: x@bar.com\r\n\r\nb", " LAST"));
+    let (said, contents) = chunked(&mut s, &input, 4096);
+    assert!(contents.is_empty() && said.contains("554 5.6.0"), "{said}");
+
+    // DATA cannot carry it.
+    let mut s = server(config.clone());
+    let (said, _) = chunked(&mut s, format!("{start}DATA\r\n").as_bytes(), 4096);
+    assert!(
+        said.ends_with("503 5.5.1 Send RSET, then BDAT\r\n"),
+        "{said}"
+    );
+
+    // Not offered without CHUNKING, whatever is asked for.
+    config.chunking = false;
+    let mut s = server(config);
+    let (said, _) = chunked(&mut s, start.as_bytes(), 4096);
+    assert!(!said.contains("BINARYMIME"), "{said}");
+    assert!(said.contains("501 5.5.4 Bad parameter value"), "{said}");
+}
+
+#[test]
+fn lmtp_answers_the_last_chunk_for_each_recipient() {
+    let mut config = lmtp_config();
+    config.chunking = true;
+    let start =
+        "LHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\nRCPT TO:<b@foo.com>\r\nRCPT TO:<c@foo.com>\r\n";
+    let ok = "250 2.0.0 OK\r\n";
+
+    let mut s = Server::new(config.clone()).unwrap();
+    let _ = s.take_output();
+    let mut input = start.as_bytes().to_vec();
+    input.extend(bdat(b"a\r\n", ""));
+    input.extend(bdat(b"b\r\n", " LAST"));
+    let (said, contents) = chunked(&mut s, &input, 4096);
+    assert_eq!(contents, [b"a\r\nb\r\n".to_vec()]);
+    assert!(
+        said.ends_with(&format!("250 2.0.0 3 octets received\r\n{ok}{ok}")),
+        "{said}"
+    );
+
+    // A failed chunk has one reply; the last one behind it has one for each recipient.
+    config.max_message_size = 4;
+    let mut s = Server::new(config.clone()).unwrap();
+    let _ = s.take_output();
+    let mut input = start.as_bytes().to_vec();
+    input.extend(bdat(b"12345", ""));
+    input.extend(bdat(b"x", " LAST"));
+    let (said, _) = chunked(&mut s, &input, 4096);
+    let failed = "503 5.5.1 Send RSET first\r\n";
+    assert!(
+        said.ends_with(&format!("552 5.3.4 Message too large\r\n{failed}{failed}")),
+        "{said}"
+    );
+
+    // With no recipient the last chunk has no reply at all (RFC 2033 section 4.3).
+    let mut s = Server::new(config).unwrap();
+    let _ = s.take_output();
+    let mut input = b"LHLO bar.com\r\nMAIL FROM:<a@bar.com>\r\n".to_vec();
+    input.extend(bdat(b"QUIT", " LAST"));
+    input.extend_from_slice(b"NOOP\r\n");
+    let (said, _) = chunked(&mut s, &input, 4096);
+    assert!(said.ends_with(&format!("250 2.1.0 OK\r\n{ok}")), "{said}");
+}

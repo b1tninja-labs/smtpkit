@@ -46,7 +46,9 @@ the copies are separate files.
 ## File content
 
 The octets the server stored, unchanged: the trace header fields it added, then the message as received, with the
-transfer's dot-stuffing removed and CRLF line endings. It can hold 8-bit and UTF-8 octets. It can be empty. It has not
+transfer's dot-stuffing removed and CRLF line endings. It can hold 8-bit and UTF-8 octets. **Where the operator has set
+`binarymime on`**, the body after the header section can hold any octets, NUL and bare CR or LF among them, and need
+not end with CRLF. It can be empty. It has not
 been checked to be a well-formed message. **Everything in it comes from a stranger**: parse it as hostile input and
 never turn it into markup unescaped.
 

@@ -68,6 +68,8 @@ pub struct Settings {
     pub tls: Option<(PathBuf, PathBuf)>,
     /// The directory of the delivery store.
     pub store: PathBuf,
+    /// Offer `BINARYMIME` (RFC 3030): a message's body may then hold any octets, bare CR and LF included.
+    pub binary_mime: bool,
     /// Largest message accepted, in octets.
     pub max_message_size: usize,
     /// Who mail is accepted for.
@@ -248,6 +250,7 @@ struct Draft {
     certificate: Option<PathBuf>,
     key: Option<PathBuf>,
     store: Option<PathBuf>,
+    binary_mime: bool,
     max_message_size: Option<usize>,
     limits: LimitsConfig,
     domains: HashSet<String>,
@@ -406,6 +409,13 @@ impl Draft {
             "store" => {
                 self.store = Some(path(value)?);
             }
+            "binarymime" => {
+                self.binary_mime = match value {
+                    "off" => false,
+                    "on" => true,
+                    _ => return Err(Problem::BadValue),
+                };
+            }
             "tls-certificate" => self.certificate = Some(path(value)?),
             "tls-key" => self.key = Some(path(value)?),
             "users" => self.users = Some(path(value)?),
@@ -451,6 +461,7 @@ impl Draft {
     }
 
     /// Check what refers to what and put the settings together.
+    #[allow(clippy::too_many_lines)] // One check after another.
     fn finish(self) -> Result<Settings, SettingsError> {
         let at = |line, problem| SettingsError {
             line: Some(line),
@@ -546,6 +557,7 @@ impl Draft {
             users: self.users,
             tls,
             store,
+            binary_mime: self.binary_mime,
             max_message_size: self.max_message_size.unwrap_or(DEFAULT_MESSAGE_SIZE),
             policy: Policy {
                 domains: self.domains,

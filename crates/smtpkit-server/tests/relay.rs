@@ -865,3 +865,64 @@ fn a_requiretls_message_is_given_up_when_tls_cannot_be_had() {
         assert_eq!(far.delivered("remote.example", "carol").len(), 0);
     }
 }
+
+/// A message whose body is not text goes in by `BDAT`, is queued, and goes on by `BDAT` with every octet, to a
+/// smarthost that takes binary mail and to no other.
+#[test]
+fn binary_mail_travels_by_bdat_octet_for_octet() {
+    const BODY: &[u8] =
+        b"From: alice@example.org\r\nSubject: a test\r\n\r\n\0 kept\n.\r private\r\n.\r\nno end";
+    for takes_binary in [true, false] {
+        let (far, near) = (Scratch::new(), Scratch::new());
+        let extra = format!(
+            "listen-tls 127.0.0.1:0\ndomain remote.example\nmailbox carol@remote.example\n\
+             tls-certificate {}\ntls-key {}\nbinarymime {}\n",
+            data("relay-test-only-cert.pem"),
+            data("relay-test-only-key.pem"),
+            if takes_binary { "on" } else { "off" },
+        );
+        let other = Running::start(&text(&far.0, &extra), &far.0);
+        let port = other.addresses[1].port();
+        let extra = "relay-tls implicit\nbinarymime on\n";
+        let sender = Running::start(&sender_text(&near.0, port, extra), &near.0);
+
+        let mut session = authenticated(&sender);
+        session.say(
+            "MAIL FROM:<alice@example.org> BODY=BINARYMIME RET=FULL\r\n",
+            "250",
+        );
+        session.say("RCPT TO:<carol@remote.example>\r\n", "250");
+        session.send(format!("BDAT {}\r\n", 10).as_bytes());
+        session.send(&BODY[..10]);
+        assert!(session.reply().starts_with("250 "));
+        session.send(format!("BDAT {} LAST\r\n", BODY.len() - 10).as_bytes());
+        session.send(&BODY[10..]);
+        let reply = session.reply();
+        assert!(reply.starts_with("250 "), "{reply}");
+
+        let new = far.0.join("remote.example").join("carol").join("new");
+        let arrived = || -> Vec<Vec<u8>> {
+            let entries = std::fs::read_dir(&new).into_iter().flatten();
+            entries
+                .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+                .collect()
+        };
+        if takes_binary {
+            until("delivery", || !arrived().is_empty());
+            until("empty queue", || near.queued().is_empty());
+            let got = &arrived()[0];
+            // Trace fields, a `Message-ID`, then the message as it was.
+            let body = &BODY[BODY.windows(4).position(|w| w == b"\r\n\r\n").unwrap()..];
+            assert!(got.ends_with(body), "{:?}", String::from_utf8_lossy(got));
+        } else {
+            until("report", || {
+                !near.delivered("example.org", "alice").is_empty()
+            });
+            until("empty queue", || near.queued().is_empty());
+            assert_eq!(arrived(), Vec::<Vec<u8>>::new());
+            let report = &near.delivered("example.org", "alice")[0];
+            assert!(report.contains("Status: 5.6.3\r\n"), "{report}");
+            assert!(!report.contains("private"), "{report}");
+        }
+    }
+}

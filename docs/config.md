@@ -128,6 +128,19 @@ are left in place, and the per-window limits do not apply to it (the connection 
 who can connect can do the same, so only a loopback address is accepted, and never port 25 (section 5). A
 configuration may have `listen-lmtp` and no `listen`.
 
+## Chunking and binary mail
+
+Every address offers `CHUNKING` (RFC 3030): a message may arrive as `BDAT` chunks. It is held to what `DATA` holds a
+message to (a bare CR or LF, or a line over 1000 octets, refuses it with 554), counts against `max-message-size`, and a
+chunk that is refused is read to its end without being kept, however large it says it is; the timeouts and
+`min-data-rate` are what end a sender that states more than it sends.
+
+`binarymime on` also offers `BINARYMIME`. The body of a message so declared may hold any octets, and is stored with
+every one of them: **the files are then not all CRLF text**, which a program reading the store must be ready for. Its
+header section is still held to the rules of text. Such a message goes on to a smarthost only by `BDAT`, and only if the
+smarthost offers `BINARYMIME`; otherwise it is reported to the submitter (`5.6.3`) and not sent, since nothing here
+converts it. A message that is all text goes on with `DATA` however it arrived. The default is `off`.
+
 ## Requiring TLS
 
 Every address offers `REQUIRETLS` (RFC 8689) once a connection is inside TLS. A message that carries it is stored here
@@ -241,6 +254,7 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `listen` | address and port, IPv6 in brackets | 0 to 64; this or `listen-lmtp` is required | |
 | `listen-lmtp` | loopback address and port, not 25, that speaks LMTP | 0 to 64 | |
 | `store` | directory of the delivery store, the rest of the line | once, required | |
+| `binarymime` | `on` or `off`: whether `BINARYMIME` is offered | once | `off` |
 | `tls-certificate` | PEM file, the certificate chain, leaf first, the rest of the line | once, with `tls-key` | none: no TLS |
 | `tls-key` | PEM file, the unencrypted private key (RSA, or ECDSA P-256 or P-384) | once, with `tls-certificate` | none |
 | `listen-tls` | address and port that speaks TLS from the first octet (RFC 8314 section 3.3) | 0 to 64; needs the two keys above | |

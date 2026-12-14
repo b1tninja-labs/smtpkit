@@ -5,6 +5,7 @@
 //! pending. A decision that is not made is a refusal: calling [`Server::poll`] again refuses a sender or
 //! recipient permanently, and a message or authentication temporarily.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -74,6 +75,13 @@ pub struct Config {
     /// handing mail to the program that delivers it, and MUST NOT be used on port 25 (section 5), which is the
     /// caller's to see to.
     pub lmtp: bool,
+    /// Offer `CHUNKING` (RFC 3030): the message may arrive in `BDAT` chunks. It is held to the same rules as
+    /// after `DATA`: a bare CR or LF or an over-long line refuses it.
+    pub chunking: bool,
+    /// With `chunking`, offer `BINARYMIME` (RFC 3030 section 3). The body of a message so declared may hold any
+    /// octets, bare CR and LF among them: the caller must keep every one, and must never send such a message on
+    /// with `DATA`.
+    pub binary_mime: bool,
 }
 
 impl Config {
@@ -98,6 +106,8 @@ impl Config {
             dsn: false,
             requiretls: false,
             lmtp: false,
+            chunking: false,
+            binary_mime: false,
         }
     }
 
@@ -162,6 +172,7 @@ impl core::error::Error for StateError {}
 
 /// The accepted or proposed reverse path and what `MAIL` declared about the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Independent declarations.
 pub struct MailFrom {
     /// `None` is the null reverse path `<>`, used by delivery reports.
     pub from: Option<Mailbox>,
@@ -175,6 +186,8 @@ pub struct MailFrom {
     pub dsn: MailDsn,
     /// The `REQUIRETLS` parameter was given (RFC 8689 section 4.1).
     pub requiretls: bool,
+    /// `BODY=BINARYMIME` was declared (RFC 3030 section 3): the body is octets, not lines.
+    pub binary_mime: bool,
 }
 
 /// A received message with its envelope. `Debug` shows the length of the content only.
@@ -186,7 +199,8 @@ pub struct Message {
     pub recipients: Vec<Recipient>,
     /// What each of the recipients, in the same order, asked of reports.
     pub recipient_dsn: Vec<RcptDsn>,
-    /// The message, dot-stuffing removed, every line ending in CRLF. No trace header has been added.
+    /// The message, dot-stuffing removed, every line ending in CRLF; of a `BINARYMIME` message only the header
+    /// section is held to that, and the rest is as it was sent. No trace header has been added.
     pub content: Vec<u8>,
 }
 
@@ -233,6 +247,7 @@ enum State {
     Mail(MailFrom),
     Recipient(Recipient, RcptDsn),
     Data(DataReader),
+    Chunk(Chunk),
     Message,
     AwaitingTls,
     Auth,
@@ -246,6 +261,33 @@ struct Transaction {
     mail: MailFrom,
     recipients: Vec<Recipient>,
     dsn: Vec<RcptDsn>,
+    /// What `BDAT` has brought so far; `None` before the first chunk.
+    chunks: Option<Vec<u8>>,
+    /// A chunk failed or `DATA` did not fit: nothing but `RSET` or a new greeting goes on (RFC 3030 section 2).
+    failed: bool,
+}
+
+/// A reply that refuses: code, enhanced status and text.
+type Refusal = (u16, (u16, u16), &'static str);
+
+/// The `BDAT` chunk being read.
+#[derive(Clone, Copy)]
+struct Chunk {
+    /// Octets still to come.
+    left: u64,
+    size: u64,
+    last: bool,
+    /// Why the chunk is read only to be thrown away (RFC 3030 section 2: it is taken before the reply).
+    refusal: Option<Refusal>,
+}
+
+/// The header section with the CRLF that ends its last line, or everything when no empty line ends it.
+fn header_section(content: &[u8]) -> &[u8] {
+    if content.starts_with(b"\r\n") {
+        return &[];
+    }
+    let end = content.windows(4).position(|w| w == b"\r\n\r\n");
+    end.map_or(content, |at| &content[..at + 2])
 }
 
 /// One connection, as the server sees it.
@@ -358,7 +400,15 @@ impl Server {
     /// Whether message data is being received, for a caller that times data and commands differently.
     #[must_use]
     pub fn is_receiving_data(&self) -> bool {
-        matches!(self.state, State::Data(_))
+        matches!(self.state, State::Data(_) | State::Chunk(_))
+    }
+
+    /// How many octets of the peer's are held: what waits unread, and what `BDAT` has brought of a message still
+    /// being sent. A chunk that is refused is not held.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        let chunks = self.transaction.as_ref().and_then(|t| t.chunks.as_ref());
+        self.input.len() + chunks.map_or(0, Vec::len)
     }
 
     /// Append octets received from the transport. Octets offered between [`Event::StartTls`] and
@@ -460,6 +510,8 @@ impl Server {
                     mail,
                     recipients: Vec::new(),
                     dsn: Vec::new(),
+                    chunks: None,
+                    failed: false,
                 });
                 self.reply(250, Some((1, 0)), "OK");
             }
@@ -580,6 +632,13 @@ impl Server {
                     }
                     return event;
                 }
+                State::Chunk(_) => {
+                    let event = self.poll_chunk();
+                    if event.is_none() && matches!(self.state, State::Command) {
+                        continue;
+                    }
+                    return event;
+                }
                 _ => return None,
             };
             match step {
@@ -646,36 +705,165 @@ impl Server {
         };
         self.state = State::Command;
         let transaction = self.transaction.take()?;
-        let owed = if self.config.lmtp {
+        let content = content.map_err(|e| match e {
+            DataError::TooLarge => (552, (3, 4), "Message too large"),
+            _ => (554, (6, 0), "Text line too long"),
+        });
+        self.whole_message(transaction, content)
+    }
+
+    /// The data of a transaction has ended: hand it over, or refuse it, under LMTP once for each recipient.
+    fn whole_message(
+        &mut self,
+        transaction: Transaction,
+        content: Result<Vec<u8>, Refusal>,
+    ) -> Option<Event> {
+        self.owed = if self.config.lmtp {
             transaction.recipients.len()
         } else {
             1
         };
-        self.owed = owed;
+        self.state = State::Message;
         match content {
-            Ok(content) => {
-                self.state = State::Message;
-                Some(Event::Message(Message {
-                    mail: transaction.mail,
-                    recipients: transaction.recipients,
-                    recipient_dsn: transaction.dsn,
-                    content,
-                }))
-            }
-            Err(e) => {
-                let reply = if e == DataError::TooLarge {
-                    Reply::fixed(552, Some((3, 4)), "Message too large")
-                } else {
-                    Reply::fixed(554, Some((6, 0)), "Text line too long")
-                };
-                // Under LMTP, one for each recipient all the same.
-                self.state = State::Message;
+            Ok(content) => Some(Event::Message(Message {
+                mail: transaction.mail,
+                recipients: transaction.recipients,
+                recipient_dsn: transaction.dsn,
+                content,
+            })),
+            Err((code, enhanced, text)) => {
+                let reply = Reply::fixed(code, Some(enhanced), text);
                 while matches!(self.state, State::Message) {
                     self.answer_message(&reply);
                 }
                 None
             }
         }
+    }
+
+    /// `BDAT`: whatever is said of it, the `size` octets behind it are read first.
+    fn bdat(&mut self, size: u64, last: bool) {
+        let refusal = self.chunk_refusal(size);
+        if let Some(t) = &mut self.transaction {
+            if refusal.is_none() {
+                t.chunks.get_or_insert_with(Vec::new);
+            } else {
+                // Nothing of a refused message is wanted, however long its last chunk takes to arrive.
+                t.chunks = None;
+            }
+        }
+        self.state = State::Chunk(Chunk {
+            left: size,
+            size,
+            last,
+            refusal,
+        });
+    }
+
+    /// Why a chunk of `size` octets is not wanted.
+    fn chunk_refusal(&self, size: u64) -> Option<Refusal> {
+        if self.helo.is_none() || !self.extended {
+            let text = if self.config.lmtp {
+                "Send LHLO first"
+            } else {
+                "Send EHLO first"
+            };
+            return Some((503, (5, 1), text));
+        }
+        let Some(t) = &self.transaction else {
+            return Some((503, (5, 1), "Send MAIL first"));
+        };
+        let held = t.chunks.as_ref().map_or(0, Vec::len) as u64;
+        if t.failed {
+            Some((503, (5, 1), "Send RSET first"))
+        } else if t.recipients.is_empty() {
+            let code = if self.config.lmtp { 503 } else { 554 };
+            Some((code, (5, 1), "No valid recipients"))
+        } else if size > (self.config.max_message_size as u64).saturating_sub(held) {
+            Some((552, (3, 4), "Message too large"))
+        } else {
+            None
+        }
+    }
+
+    fn poll_chunk(&mut self) -> Option<Event> {
+        let State::Chunk(chunk) = &mut self.state else {
+            return None;
+        };
+        let octets = self
+            .input
+            .take(usize::try_from(chunk.left).unwrap_or(usize::MAX));
+        chunk.left = chunk.left.saturating_sub(octets.len() as u64);
+        // Only what was accepted is kept, so the size declared never sets what is held.
+        if chunk.refusal.is_none() {
+            if let Some(content) = self.transaction.as_mut().and_then(|t| t.chunks.as_mut()) {
+                content.extend_from_slice(&octets);
+            }
+        }
+        if chunk.left > 0 {
+            return None;
+        }
+        let chunk = *chunk;
+        self.state = State::Command;
+        self.end_of_chunk(chunk)
+    }
+
+    fn end_of_chunk(&mut self, chunk: Chunk) -> Option<Event> {
+        if let Some((code, enhanced, text)) = chunk.refusal {
+            // RFC 2033 section 4.3: the last chunk is answered for each recipient, none when there is none.
+            let replies = if self.config.lmtp && chunk.last {
+                self.transaction.as_ref().map_or(0, |t| t.recipients.len())
+            } else {
+                1
+            };
+            for _ in 0..replies {
+                self.reply(code, Some(enhanced), text);
+            }
+            if chunk.last {
+                self.transaction = None;
+            } else if let Some(t) = &mut self.transaction {
+                t.failed = true;
+                t.chunks = None;
+            }
+            self.count_error();
+            return None;
+        }
+        if !chunk.last {
+            let text = format!("{} octets received", chunk.size);
+            self.reply(250, Some((0, 0)), &text);
+            return None;
+        }
+        let mut transaction = self.transaction.take()?;
+        let content = transaction.chunks.take().unwrap_or_default();
+        let content = self.checked(content, transaction.mail.binary_mime);
+        self.whole_message(transaction, content)
+    }
+
+    /// Hold what `BDAT` brought to the rules of message text: all of it, or the header section of a binary
+    /// message. A missing final CRLF is added to text, as the transfer after `DATA` would have.
+    fn checked(&self, mut content: Vec<u8>, binary: bool) -> Result<Vec<u8>, Refusal> {
+        let text = if binary {
+            header_section(&content)
+        } else {
+            &content[..]
+        };
+        let bad = text.split_inclusive(|&b| b == b'\n').any(|line| {
+            let body = line.strip_suffix(b"\r\n");
+            let body = body.unwrap_or(line);
+            body.contains(&b'\r')
+                || body.contains(&b'\n')
+                || body.len() + 2 > self.config.max_text_line
+        });
+        if bad {
+            return Err((554, (6, 0), "Bare CR or LF, or a text line too long"));
+        }
+        if !binary && !content.is_empty() && !content.ends_with(b"\r\n") {
+            content.extend_from_slice(b"\r\n");
+            if content.len() > self.config.max_message_size {
+                return Err((552, (3, 4), "Message too large"));
+            }
+        }
+        Ok(content)
     }
 
     fn close(&mut self) {
@@ -775,6 +963,7 @@ impl Server {
             Command::Auth { mechanism, initial } => return self.auth(mechanism, initial),
             Command::Lhlo(name) if self.config.lmtp => self.greet(name, true),
             Command::Lhlo(_) => self.error(500, (5, 1), "This is SMTP, not LMTP"),
+            Command::Bdat { size, last } if self.config.chunking => self.bdat(size, last),
             Command::Bdat { .. } => {
                 // Not offered, so the chunk that follows would be read as commands.
                 self.error(502, (5, 1), "CHUNKING not offered");
@@ -801,6 +990,8 @@ impl Server {
                 starttls: self.config.starttls && !self.tls,
                 // RFC 8689 section 2: it may only be used inside TLS, so it is only announced there.
                 require_tls: self.config.requiretls && self.tls,
+                chunking: self.config.chunking,
+                binary_mime: self.config.chunking && self.config.binary_mime,
                 size: Some(self.config.max_message_size as u64),
                 auth: if auth_allowed {
                     self.config.auth_mechanisms.clone()
@@ -862,6 +1053,7 @@ impl Server {
             smtputf8: false,
             dsn: MailDsn::default(),
             requiretls: false,
+            binary_mime: false,
         };
         for (i, p) in params.iter().enumerate() {
             let is = |k: &str| p.keyword.eq_ignore_ascii_case(k);
@@ -883,6 +1075,13 @@ impl Server {
                 match p.value.as_deref() {
                     Some(v) if v.eq_ignore_ascii_case("8BITMIME") => mail.eight_bit = true,
                     Some(v) if v.eq_ignore_ascii_case("7BIT") => {}
+                    Some(v)
+                        if v.eq_ignore_ascii_case("BINARYMIME")
+                            && self.config.chunking
+                            && self.config.binary_mime =>
+                    {
+                        mail.binary_mime = true;
+                    }
                     _ => return Err(bad_value()),
                 }
             } else if is("SMTPUTF8") && self.config.smtputf8 {
@@ -929,7 +1128,11 @@ impl Server {
             return None;
         };
         let utf8 = to.mailbox().is_some_and(|m| !m.is_ascii());
-        if utf8 && !t.mail.smtputf8 {
+        if t.failed {
+            self.error(503, (5, 1), "Send RSET first");
+        } else if t.chunks.is_some() {
+            self.error(503, (5, 1), "BDAT already begun");
+        } else if utf8 && !t.mail.smtputf8 {
             self.error(553, (6, 7), "Address needs SMTPUTF8");
         } else if to.mailbox().is_some_and(|m| self.unqualified(m)) {
             self.error(554, (1, 2), "Recipient domain is not fully qualified");
@@ -973,6 +1176,16 @@ impl Server {
     }
 
     fn data(&mut self) {
+        // RFC 3030: DATA does not mix with BDAT and cannot carry BINARYMIME, and after either mistake the
+        // transaction has to be reset.
+        if let Some(t) = &mut self.transaction {
+            if t.failed || t.chunks.is_some() || t.mail.binary_mime {
+                t.failed = true;
+                t.chunks = None;
+                self.error(503, (5, 1), "Send RSET, then BDAT");
+                return;
+            }
+        }
         match &self.transaction {
             None => self.error(503, (5, 1), "Send MAIL first"),
             Some(t) if t.recipients.is_empty() => {

@@ -33,8 +33,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
-    Client, ClientConfig, ClientError, ClientEvent, Domain, Mailbox, RcptDsn, Recipient, Reply,
-    Return, Stage, TlsPolicy, Transaction,
+    Client, ClientConfig, ClientError, ClientEvent, Domain, MAX_TEXT_LINE, Mailbox, RcptDsn,
+    Recipient, Reply, Return, Stage, TlsPolicy, Transaction, write_data,
 };
 use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
@@ -516,7 +516,14 @@ impl Relay {
                 TlsPolicy::Required
             },
         };
-        let mut client = Client::new(config, transaction).map_err(Trouble::Smtp)?;
+        // What did not arrive as text, only `BDAT` carries: it is never put behind `DATA`.
+        let text = write_data(content, MAX_TEXT_LINE, &mut Vec::new()).is_ok();
+        let client = if text {
+            Client::new(config, transaction)
+        } else {
+            Client::binary(config, transaction)
+        };
+        let mut client = client.map_err(Trouble::Smtp)?;
         let requests = envelope.recipients.iter().map(|r| r.dsn.clone()).collect();
         client.request_notifications(envelope.dsn.clone(), requests);
         if envelope.requiretls {
@@ -775,6 +782,8 @@ fn permanent(error: &ClientError) -> Option<(String, Option<String>)> {
         ClientError::Needs8BitMime => fixed("5.6.3", "554 the smarthost takes no 8 bit mail"),
         ClientError::NeedsSmtpUtf8 => fixed("5.6.7", "550 the smarthost takes no UTF-8 addresses"),
         ClientError::Content(_) => fixed("5.6.0", "554 the message cannot be sent as it is"),
+        // RFC 3030 section 3: what cannot be converted is a permanent failure. Nothing is converted here.
+        ClientError::NeedsBinaryMime => fixed("5.6.3", "the smarthost takes no binary mail"),
         // RFC 8689 section 4.2.1. Not written as a reply: the smarthost did not say it.
         ClientError::RequireTlsUnavailable => {
             fixed("5.7.30", "the smarthost does not offer REQUIRETLS")

@@ -56,7 +56,7 @@ pub struct Transaction {
     pub from: Option<Mailbox>,
     /// The recipients.
     pub recipients: Vec<Recipient>,
-    /// The message, lines ending in CRLF. UTF-8 header fields also need `SMTPUTF8` (RFC 6531 section 3.2);
+    /// The message, lines ending in CRLF (any octets after the header for [`Client::binary`]). UTF-8 header fields also need `SMTPUTF8` (RFC 6531 section 3.2);
     /// only the envelope addresses are examined for that.
     pub content: Vec<u8>,
 }
@@ -88,7 +88,7 @@ pub enum Stage {
     Recipient,
     /// `DATA`.
     Data,
-    /// The message text.
+    /// The message text, after `DATA` or in the `BDAT` chunk.
     Content,
 }
 
@@ -117,6 +117,8 @@ pub enum ClientError {
     TooLarge,
     /// The message requires TLS and the server, inside TLS, does not offer `REQUIRETLS` (RFC 8689 section 4.2.1).
     RequireTlsUnavailable,
+    /// The message is binary and the server does not offer `CHUNKING` and `BINARYMIME` (RFC 3030 section 3).
+    NeedsBinaryMime,
     /// The call does not fit the state.
     State,
     /// Credentials were given and the connection is not inside TLS.
@@ -141,6 +143,7 @@ impl fmt::Display for ClientError {
             Self::Needs8BitMime => f.write_str("server does not offer 8BITMIME"),
             Self::TooLarge => f.write_str("message larger than the server accepts"),
             Self::RequireTlsUnavailable => f.write_str("server does not offer REQUIRETLS"),
+            Self::NeedsBinaryMime => f.write_str("server does not offer BINARYMIME"),
             Self::State => f.write_str("call does not fit the state"),
             Self::AuthNeedsTls => f.write_str("will not authenticate without TLS"),
             Self::AuthUnavailable => f.write_str("server does not offer the AUTH mechanism"),
@@ -227,6 +230,12 @@ pub struct Client {
     recipient_dsn: Vec<RcptDsn>,
     requiretls: bool,
     lmtp: bool,
+    /// The content is to arrive octet for octet.
+    binary: bool,
+    /// Use `BDAT` where the server offers `CHUNKING`.
+    chunking: bool,
+    /// The message of this transaction goes with `BDAT`, so no `DATA` is written.
+    bdat: bool,
     /// The LMTP replies to the data read so far.
     data_replies: Vec<(Recipient, Reply)>,
 }
@@ -253,6 +262,25 @@ impl Client {
         // Refuse bad content before the server is told anything.
         write_data(&transaction.content, MAX_TEXT_LINE, &mut Vec::new())
             .map_err(ClientError::Content)?;
+        Ok(Self::prepared(config, transaction, false))
+    }
+
+    /// As [`new`](Self::new), for a message that is not all text: its content may hold any octets and lines of any
+    /// length. It is sent as `BODY=BINARYMIME` in a `BDAT` chunk, exactly as given, and only to a server that offers
+    /// `CHUNKING` and `BINARYMIME`; to any other nothing of it is sent (RFC 3030 section 3). The header section
+    /// must still be text, which the server may check.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NoRecipients`].
+    pub fn binary(config: ClientConfig, transaction: Transaction) -> Result<Self, ClientError> {
+        if transaction.recipients.is_empty() {
+            return Err(ClientError::NoRecipients);
+        }
+        Ok(Self::prepared(config, transaction, true))
+    }
+
+    fn prepared(config: ClientConfig, transaction: Transaction, binary: bool) -> Self {
         let mailboxes = transaction
             .recipients
             .iter()
@@ -260,7 +288,7 @@ impl Client {
             .chain(&transaction.from);
         let utf8 = { mailboxes }.any(|m| !m.is_ascii());
         let eight_bit = !transaction.content.is_ascii();
-        Ok(Self {
+        Self {
             tls: config.tls == TlsPolicy::Active,
             config,
             transaction,
@@ -281,7 +309,10 @@ impl Client {
             requiretls: false,
             lmtp: false,
             data_replies: Vec::new(),
-        })
+            binary,
+            chunking: false,
+            bdat: false,
+        }
     }
 
     /// Ask for delivery status notifications (RFC 3461): `mail` on `MAIL`, and `recipients` on the `RCPT` of each
@@ -291,6 +322,12 @@ impl Client {
     pub fn request_notifications(&mut self, mail: MailDsn, recipients: Vec<RcptDsn>) {
         self.mail_dsn = mail;
         self.recipient_dsn = recipients;
+    }
+
+    /// Send the message with `BDAT` (RFC 3030) where the server offers `CHUNKING`, in one chunk; with `DATA`
+    /// elsewhere. Call this before the greeting is polled.
+    pub fn use_chunking(&mut self) {
+        self.chunking = true;
     }
 
     /// Speak LMTP (RFC 2033): greet with `LHLO`, with no `HELO` to fall back on, and read one reply for each
@@ -627,6 +664,8 @@ impl Client {
         } else {
             2
         };
+        // Binary content goes as it is.
+        let added = if self.binary { 0 } else { added };
         let length = content.len() as u64 + added;
         let mut params = Vec::new();
         if self.requiretls {
@@ -644,16 +683,22 @@ impl Client {
         if self.utf8 && !ext.smtputf8 {
             return Err(self.abandon(ClientError::NeedsSmtpUtf8));
         }
-        if self.eight_bit && !ext.eight_bit_mime {
+        if self.binary && !(ext.chunking && ext.binary_mime) {
+            return Err(self.abandon(ClientError::NeedsBinaryMime));
+        }
+        if !self.binary && self.eight_bit && !ext.eight_bit_mime {
             return Err(self.abandon(ClientError::Needs8BitMime));
         }
+        let bdat = self.binary || (self.chunking && ext.chunking);
         if let Some(max) = ext.size {
             if max != 0 && length > max {
                 return Err(self.abandon(ClientError::TooLarge));
             }
             params.push(Param::new("SIZE", &length.to_string()));
         }
-        if self.eight_bit {
+        if self.binary {
+            params.push(Param::new("BODY", "BINARYMIME"));
+        } else if self.eight_bit {
             params.push(Param::new("BODY", "8BITMIME"));
         }
         if self.utf8 {
@@ -668,6 +713,7 @@ impl Client {
             }
         }
         let from = self.transaction.from.clone();
+        self.bdat = bdat;
         self.state = State::Mail;
         self.group(Some(Command::Mail { from, params }))
     }
@@ -696,6 +742,24 @@ impl Client {
         }
     }
 
+    /// How many commands the envelope has: an `RCPT` for each recipient, and `DATA` unless `BDAT` is used.
+    fn envelope_len(&self) -> usize {
+        self.transaction.recipients.len() + usize::from(!self.bdat)
+    }
+
+    /// The whole message as one last chunk (RFC 3030 section 2).
+    fn chunk(&mut self) -> Result<(), ClientError> {
+        let content = &self.transaction.content;
+        let add = !self.binary && !content.is_empty() && !content.ends_with(b"\r\n");
+        let size = content.len() as u64 + if add { 2 } else { 0 };
+        self.send(&Command::Bdat { size, last: true }, State::Content)?;
+        self.output.extend_from_slice(&self.transaction.content);
+        if add {
+            self.output.extend_from_slice(b"\r\n");
+        }
+        Ok(())
+    }
+
     /// Write `first`, or else the next envelope command not yet written; with `PIPELINING`, as many after it as
     /// the window holds.
     fn group(&mut self, first: Option<Command>) -> Result<(), ClientError> {
@@ -708,7 +772,7 @@ impl Client {
                 return Ok(());
             }
         }
-        while !self.data_written() {
+        while self.written < self.envelope_len() {
             let command = self.envelope_command(self.written);
             let before = self.output.len();
             command
@@ -728,6 +792,9 @@ impl Client {
 
     /// Await the next reply of the envelope, writing its command if that has not been done.
     fn proceed(&mut self) -> Result<(), ClientError> {
+        if self.bdat && self.next >= self.transaction.recipients.len() {
+            return self.chunk();
+        }
         self.state = if self.next < self.transaction.recipients.len() {
             State::Recipient
         } else {

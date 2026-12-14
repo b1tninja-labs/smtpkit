@@ -13,7 +13,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | M1 | the receiving state machine and the wire codec, sans I/O | built |
 | M2 | a server that can be hosted: sockets, TLS, storage, trace, limits, submission | built, with `AUTH`, submission, and sending on through a smarthost with delivery reports; no streaming |
 | M3 | the sending client, one transaction | built |
-| M4 | DSN, chunking, REQUIRETLS, LMTP | open |
+| M4 | DSN, chunking, REQUIRETLS, LMTP | built |
 | M5 | webmail (`../mxweb`): the store contract it reads | open |
 | M6 | SPF, DKIM, DMARC, ARC, MTA-STS, DANE and the reports around them | open |
 
@@ -34,7 +34,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | [ok] | `smtp.server.starttls_injection`: octets pipelined behind `STARTTLS`, or offered before the handshake ends, close the connection and are never read as protected. | RFC 3207 §4, §6 | `crates/smtpkit/tests/server.rs::starttls_plaintext_injection_is_refused` |
 | [ok] | `smtp.server.commands`: `RSET`, `NOOP`, `QUIT`, `VRFY`, `HELP`, refused `EXPN` and unknown commands, ordering errors and a 421 shutdown. | RFC 5321 §4.1.1, §4.3.2, §4.5.1 | `crates/smtpkit/tests/server.rs::other_commands` |
 | [ok] | `smtp.server.pipelining`: pipelined commands are answered in order and wait while a decision is pending. | RFC 2920 §3.2 | `crates/smtpkit/tests/server.rs::pipelined_commands_wait_for_decisions` |
-| [ok] | `smtp.server.bdat`: `BDAT` is not offered, so it closes the connection before its chunk can be read as commands. | RFC 3030 §2 | `crates/smtpkit/tests/server.rs::unoffered_bdat_closes` |
+| [ok] | `smtp.server.bdat`: where `CHUNKING` is not offered, `BDAT` closes the connection before its chunk can be read as commands. | RFC 3030 §2 | `crates/smtpkit/tests/server.rs::unoffered_bdat_closes` |
 | [ok] | `smtp.server.mail_params`: `SIZE`, `BODY` and their errors; unknown `MAIL` and `RCPT` parameters are answered 555. | RFC 5321 §4.1.1.11; RFC 6152 §2 | `crates/smtpkit/tests/server.rs::mail_parameters` |
 | [ok] | `smtp.server.smtputf8`: `SMTPUTF8` is opt-in, and UTF-8 addresses are refused without the parameter. | RFC 6531 §3.1, §3.5 | `crates/smtpkit/tests/server.rs::smtputf8_addresses` |
 | [ok] | `smtp.server.auth`: the `AUTH` exchange is carried as opaque base64, only inside TLS by default, with 530 where authentication is required and secrets hidden from `Debug`. | RFC 4954 §4, §6; RFC 6409 §4.3 | `crates/smtpkit/tests/server.rs::auth_exchange_is_carried` |
@@ -110,7 +110,7 @@ The first use is hosting a server that receives mail, so the order is server fir
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | `smtp.ext.dsn`: `RET`, `ENVID`, `NOTIFY` and `ORCPT` are parsed, stored and sent, offered to submitters only; the reports they ask for go to the submitter's own mailbox. | RFC 3461 §4, §5.2, §6 | `crates/smtpkit-server/tests/relay.rs::delivery_status_requests_are_stored_and_sent_on` |
-| [open] | `smtp.ext.chunking`: `CHUNKING` and `BINARYMIME`: `BDAT` in both directions. | RFC 3030 §2, §3 | `crates/smtpkit/tests/roadmap_stubs.rs::ext_chunking` |
+| [ok] | `smtp.ext.chunking`: `CHUNKING` and `BINARYMIME`: `BDAT` in both directions. The hosted server offers `BINARYMIME` only where `binarymime on` says so, and converts nothing for a next hop without it. | RFC 3030 §2, §3 | `crates/smtpkit-server/tests/relay.rs::binary_mail_travels_by_bdat_octet_for_octet` |
 | [ok] | `smtp.ext.requiretls`: the `REQUIRETLS` parameter is offered inside TLS, carried with the message and honoured when sending: to the smarthost only if it offers the extension, else the message is reported and not sent. A `TLS-Required: No` header field changes nothing here (`docs/config.md`). | RFC 8689 §2, §4, §5 | `crates/smtpkit-server/tests/relay.rs::a_requiretls_message_goes_only_to_a_server_that_offers_it` |
 | [ok] | `smtp.ext.lmtp`: LMTP: `LHLO` and one reply per accepted recipient after the data, in the server and the client; the hosted server takes it on loopback and stores each recipient's copy on its own. | RFC 2033 §4, §5 | `crates/smtpkit/tests/server.rs::lmtp_greets_with_lhlo_and_answers_each_recipient` |
 

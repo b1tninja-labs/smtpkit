@@ -130,6 +130,8 @@ impl Shared {
         // Announced inside TLS only. What arrives from outside is stored here and never sent on.
         config.requiretls = self.identity.is_some();
         config.lmtp = role.lmtp;
+        config.chunking = true;
+        config.binary_mime = self.settings.binary_mime;
         config
     }
 

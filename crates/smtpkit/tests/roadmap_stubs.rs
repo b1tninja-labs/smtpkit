@@ -46,11 +46,7 @@ fn host_stream() {
 
 // smtp.ext.dsn: built, see ROADMAP.md.
 
-#[test]
-#[ignore = "smtp.ext.chunking"]
-fn ext_chunking() {
-    unimplemented!();
-}
+// smtp.ext.chunking: built, see ROADMAP.md.
 
 // smtp.ext.requiretls: built, see ROADMAP.md.
 

@@ -25,7 +25,7 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 7504 | 521 and 556 reply codes | Proposed Standard, current | updates 1846, 5321 | none | §3: refusing at the greeting | M2 |
 | 3461 | Delivery Status Notifications (SMTP) | Draft Standard, current | obsoletes 1891; updated by 3798, 3885, 5337, 6533, 8098 | 5 verified: 686 (xtext is in §4), others editorial | §4 xtext and parameters, §5, §6 | M1, M4 |
 | 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, both editorial; §2 read | the bounce message | M2 |
-| 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT`; refused until built | M1, M4 |
+| 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT` and `BINARYMIME` in both directions | M1, M4 |
 | 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
 | 8689 | REQUIRETLS | Proposed Standard, current | | none verified (7705 reported on §4.2.1, 8593 rejected) | §2 to §5: offered inside TLS, carried in the queue, required of the smarthost, reported otherwise | M4 |
 | 2033 | LMTP | Informational, current | | none | §4, §5: `LHLO`, a reply per recipient, 503 for `DATA` without one, never port 25 | M1 (codec), M4 |
@@ -38,8 +38,9 @@ What the current specification requires, from §2.3.8 and §4.1.1.4 of RFC 5321:
 - A client MUST NOT send a bare CR or LF.
 - A server MUST NOT accept bare LF line endings, and in particular MUST NOT take `<LF>.<LF>` as the end of data.
 
-What this library does beyond that: a bare CR or LF anywhere ends the connection with 421 (the text does not say what
-to reply), nothing of an unfinished message is delivered, an unoffered `BDAT` closes the connection, and octets
+What this library does beyond that: a bare CR or LF anywhere in a command or after `DATA` ends the connection with 421 (the
+text does not say what to reply; inside a `BDAT` chunk, whose end is counted, it refuses the message with 554 unless it
+is the body of a `BINARYMIME` one), nothing of an unfinished message is delivered, an unoffered `BDAT` closes the connection, and octets
 behind `STARTTLS` are refused. The client refuses content holding a bare CR or LF. No Internet-Draft revising RFC
 5321 is stored in `primarysource`; the datatracker was not checked.
 
@@ -58,6 +59,14 @@ RFC 8689 §2 to §5 and §8.1, §8.2; errata as in the table. The next hop is th
 validation of §4.2.1 (DNSSEC or MTA-STS) does not arise, and with one host and no list of `MX` hosts to work through, a
 TLS failure ends the message. Not followed: §4.2.2, for `TLS-Required: No`, would send without TLS where TLS cannot be
 had; the relay never does (`docs/config.md`). The header field is otherwise passed on unread.
+
+## Read for chunking
+
+RFC 3030 §2 and §3 (erratum 349 is in §4), RFC 2033 §4.3, RFC 3463 §3.7. A refused chunk is read and discarded before
+the reply; after it the transaction wants `RSET`. A refused `BDAT LAST` ends the transaction. Choices: bare CR or LF
+refuses text that came by `BDAT` as it does after `DATA`, and a missing final CRLF is added; of a binary message the
+header section is held to the same; a size that is no 64-bit number closes the connection. The client sends one chunk,
+the last. Nothing converts a binary message for a server without `BINARYMIME` (§3, the third option).
 
 ## Read for LMTP
 

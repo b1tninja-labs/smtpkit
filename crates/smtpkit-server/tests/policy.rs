@@ -202,6 +202,7 @@ fn errors_name_the_line() {
         ("window 0", BadValue),
         ("data-timeout 99999999999999999999", BadValue),
         ("data-grace", BadValue),
+        ("binarymime yes", BadValue),
         ("listen-lmtp 127.0.0.1:25", BadValue),
         ("listen-lmtp 0.0.0.0:2400", BadValue),
         ("listen-lmtp 192.0.2.1:2400", BadValue),

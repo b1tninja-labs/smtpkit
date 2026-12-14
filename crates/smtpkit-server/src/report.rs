@@ -11,7 +11,7 @@
 use std::fmt::Write;
 use std::time::SystemTime;
 
-use smtpkit::{MailDsn, OriginalRecipient, Return};
+use smtpkit::{MAX_TEXT_LINE, MailDsn, OriginalRecipient, Return, write_data};
 
 use crate::trace::date_time;
 
@@ -152,6 +152,8 @@ impl<'a> Report<'a> {
         let full = action == Action::Failed
             && self.dsn.ret == Some(Return::Full)
             && self.original.len() <= MAX_FULL
+            // A binary message is not put into a text one.
+            && write_data(self.original, MAX_TEXT_LINE, &mut Vec::new()).is_ok()
             && !holds(self.original, boundary.as_bytes());
         match (full, self.original.is_ascii()) {
             (false, _) => ("text/rfc822-headers", headers(self.original)),

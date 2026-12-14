@@ -24,6 +24,10 @@ impl Rng {
             "RCPT TO:",
             "DATA",
             "BDAT ",
+            " LAST\r\n",
+            "3\r\n",
+            "18446744073709551615",
+            "BODY=BINARYMIME",
             "AUTH PLAIN",
             "STARTTLS",
             "RSET",
@@ -87,6 +91,8 @@ fn garbage_never_panics() {
     config.allow_plaintext_auth = true;
     config.smtputf8 = true;
     config.dsn = true;
+    config.chunking = true;
+    config.binary_mime = true;
     config.max_message_size = 64;
     for _ in 0..20_000 {
         let junk = rng.junk();
@@ -106,8 +112,9 @@ fn garbage_never_panics() {
         let _ = DataReader::new(16, 32).read(&mut input);
     }
     for round in 0..3_000 {
+        config.lmtp = round % 4 == 3;
         let mut s = Server::new(config.clone()).unwrap();
-        s.receive(b"EHLO bar.com\r\n");
+        s.receive(b"EHLO bar.com\r\nLHLO bar.com\r\n");
         for _ in 0..8 {
             s.receive(&rng.junk());
             while let Some(event) = s.poll() {
