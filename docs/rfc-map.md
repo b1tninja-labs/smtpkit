@@ -48,7 +48,7 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 
 | RFC | Title | Status | Why not here |
 |---|---|---|---|
-| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported; §1 read | a sending MTA's policy, fetched over DNS and HTTPS: belongs in a delivery agent with a resolver and HTTP client, which then asks `Client` for `TlsPolicy::Required` and checks the certificate |
+| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; fetching over DNS and HTTPS and checking the certificate belong to a delivery agent, which then asks `Client` for `TlsPolicy::Required` |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
 | 8460 | SMTP TLS Reporting | Proposed Standard; text not read | reporting by the sending MTA, later than both of the above |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
@@ -170,3 +170,18 @@ recipients are not sent apart with a null return path to a smarthost without `DS
 not told of failures that are not reported (§5.2, a SHOULD for the null path: the log records those). Held erratum
 4222 (local policy may look at the parameters) changes nothing here.
 
+## Read for MTA-STS (2026-12-13)
+
+RFC 8461, Proposed Standard, current; `smtpkit-mtasts`. No verified errata, four reported (6253, 6285, 6525, 7282).
+
+| Section | What it governs |
+|---|---|
+| §3.1, §3.2 | the record and the policy file, their grammar, repeated and unknown fields |
+| §3.3, §3.4 | the HTTPS answer (200, `text/plain`, 64 KiB), no redirects, the cache, refresh, smarthosts and subdomains |
+| §4, §5, §5.1 | matching an MX name, the certificate, the three modes, no permanent failure without asking again |
+| §6, §8 | what is reportable, delegation and removal |
+
+Choices where the text leaves room: a record has to begin with `v=STSv1;`, as the text on selecting records says and
+reported erratum 6285 would make the grammar say, although the grammar allows white space before the `;`; a `max_age`
+above 31557600 is cut to it (the grammar allows ten digits, reported erratum 7282); empty lines in a policy are passed
+over, which the grammar does not provide for; an answer with no `Content-Type` is refused.

@@ -93,6 +93,13 @@ name = "smtpkit-lookup"
 version = "0.1.0"
 
 [[package]]
+name = "smtpkit-mtasts"
+version = "0.1.0"
+dependencies = [
+ "smtpkit-lookup",
+]
+
+[[package]]
 name = "smtpkit-report"
 version = "0.1.0"
 dependencies = [
