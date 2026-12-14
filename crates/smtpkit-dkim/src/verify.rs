@@ -1,7 +1,10 @@
 //! Verifier actions (RFC 6376 section 6).
 
 use crate::key::{Algorithm, PublicKey};
-use crate::message::{Canonicalization, Field, Message, MessageError, is_field_name};
+use crate::message::{
+    BodyHash, BodyHashes, Canonicalization, Field, Message, MessageError, Passing, Wanted,
+    is_field_name,
+};
 use crate::{MAX_SIGNED_NAMES, arc, key, tags};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -460,7 +463,6 @@ pub(crate) fn signature_is_good(key: &PublicKey, digest: &[u8; 32], value: &[u8]
 }
 
 type Answers = BTreeMap<String, Result<Vec<Vec<u8>>, LookupError>>;
-type BodyHashes = BTreeMap<(Canonicalization, Option<u64>), ([u8; 32], u64)>;
 
 pub(crate) struct Verification<'a, 'm, L: ?Sized> {
     message: &'a Message<'m>,
@@ -535,13 +537,24 @@ impl<'a, 'm, L: Lookup + ?Sized> Verification<'a, 'm, L> {
         }
     }
 
-    /// The hash of the whole canonical body, or of its first `length` octets, and its whole length.
-    pub(crate) fn body(&mut self, canon: Canonicalization, length: Option<u64>) -> ([u8; 32], u64) {
-        let message = self.message;
-        *self
-            .bodies
-            .entry((canon, length))
-            .or_insert_with(|| message.body_hash(canon, length))
+    /// Hashes made while the body went past.
+    pub(crate) fn hashed(&mut self, bodies: BodyHashes) {
+        self.bodies = bodies;
+    }
+
+    /// The hash of the whole canonical body, or of its first `length` octets, and its whole length. `None` for a
+    /// body that went past without this hash being made, which no signature then matches.
+    pub(crate) fn body(
+        &mut self,
+        canon: Canonicalization,
+        length: Option<u64>,
+    ) -> Option<BodyHash> {
+        if let Some(known) = self.bodies.get(&(canon, length)) {
+            return Some(*known);
+        }
+        let made = self.message.body_hash(canon, length)?;
+        self.bodies.insert((canon, length), made);
+        Some(made)
     }
 
     /// The time, the key and the hashes of a signature that was read from the field at `index`.
@@ -594,7 +607,9 @@ impl<'a, 'm, L: Lookup + ?Sized> Verification<'a, 'm, L> {
         if record.strict_identity && signature.identity_domain != signature.domain {
             return Err(PermFail::DomainMismatch);
         }
-        let (digest, length) = self.body(signature.body, signature.length);
+        let (digest, length) = self
+            .body(signature.body, signature.length)
+            .ok_or(PermFail::BodyHashMismatch)?;
         if signature.length.is_some_and(|l| l > length) {
             return Err(PermFail::BodyLengthTooLong);
         }
@@ -633,7 +648,15 @@ pub fn verify<L: Lookup + ?Sized>(
 ) -> Result<Report, MessageError> {
     let message = Message::parse(message, options.max_header_bytes, options.max_header_fields)?;
     // `max_signatures` bounds the questions.
-    let mut verification = Verification::new(&message, now, options, lookup, usize::MAX);
+    let verification = Verification::new(&message, now, options, lookup, usize::MAX);
+    Ok(all(&message, verification, options))
+}
+
+fn all<L: Lookup + ?Sized>(
+    message: &Message<'_>,
+    mut verification: Verification<'_, '_, L>,
+    options: &VerifyOptions,
+) -> Report {
     let mut report = Report::default();
     for (index, field) in message.fields.iter().enumerate() {
         if !field.is("DKIM-Signature") {
@@ -647,5 +670,58 @@ pub fn verify<L: Lookup + ?Sized>(
         result.verdict = verification.evaluate(index, &mut result);
         report.signatures.push(result);
     }
-    Ok(report)
+    report
+}
+
+/// The body hashes the signatures of a message will ask for.
+fn wanted(message: &Message<'_>, max_signatures: usize) -> Wanted {
+    message
+        .fields
+        .iter()
+        .filter(|f| f.is("DKIM-Signature"))
+        .take(max_signatures)
+        .filter_map(|f| {
+            let signature = read_signature(f, Kind::Dkim, &mut SignatureResult::unread()).ok()?;
+            Some((signature.body, signature.length))
+        })
+        .collect()
+}
+
+/// [`verify`] for a message that is not held whole: give it in pieces, cut anywhere. Only the header section is
+/// kept, up to [`VerifyOptions::max_header_bytes`].
+pub struct Verifier {
+    options: VerifyOptions,
+    passing: Passing,
+}
+
+impl Verifier {
+    /// Ready for the first octet of a message.
+    #[must_use]
+    pub fn new(options: VerifyOptions) -> Self {
+        let passing = Passing::new(options.max_header_bytes, options.max_header_fields);
+        Self { options, passing }
+    }
+
+    /// The next octets of the message.
+    pub fn update(&mut self, data: &[u8]) {
+        let most = self.options.max_signatures;
+        self.passing.update(data, |m| wanted(m, most));
+    }
+
+    /// The message is complete: what [`verify`] says of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`verify`].
+    pub fn finish<L: Lookup + ?Sized>(
+        mut self,
+        now: u64,
+        lookup: &mut L,
+    ) -> Result<Report, MessageError> {
+        let options = &self.options;
+        let (message, bodies) = self.passing.finish(|m| wanted(m, options.max_signatures))?;
+        let mut verification = Verification::new(&message, now, options, lookup, usize::MAX);
+        verification.hashed(bodies);
+        Ok(all(&message, verification, options))
+    }
 }

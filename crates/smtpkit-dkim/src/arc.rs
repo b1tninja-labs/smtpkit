@@ -26,7 +26,9 @@ mod seal;
 pub use seal::{SealError, SealOptions, seal};
 
 use crate::key::{self, Algorithm};
-use crate::message::{Canonicalization, Message, MessageError, canonical_field};
+use crate::message::{
+    BodyHashes, Canonicalization, Message, MessageError, Passing, Wanted, canonical_field,
+};
 use crate::tags;
 use crate::verify::{
     Kind, MAX_SIGNATURE_FIELD, PermFail, SignatureResult, Verdict, Verification, VerifyOptions,
@@ -372,7 +374,9 @@ fn message_signature<L: Lookup + ?Sized>(
     };
     // Unsigned content is refused here, so that a chain of different `l=` cannot ask for a hash of the body each.
     if let Some(length) = signature.length.take() {
-        let (_, whole) = verification.body(signature.body, None);
+        let Some((_, whole)) = verification.body(signature.body, None) else {
+            return Verdict::PermFail(PermFail::BodyHashMismatch);
+        };
         if length != whole {
             return Verdict::PermFail(if length > whole {
                 PermFail::BodyLengthTooLong
@@ -447,30 +451,87 @@ pub fn validate<L: Lookup + ?Sized>(
     lookup: &mut L,
 ) -> Result<Validation, MessageError> {
     let message = Message::parse(message, options.max_header_bytes, options.max_header_fields)?;
-    let sets = match collect(&message) {
+    Ok(judge(&message, None, now, options, lookup))
+}
+
+/// [`validate`] for a message that is not held whole: give it in pieces, cut anywhere. Only the header section is
+/// kept, up to [`ValidateOptions::max_header_bytes`].
+pub struct Validator {
+    options: ValidateOptions,
+    passing: Passing,
+}
+
+/// A message signature here leaves nothing out, so the whole body is all that is ever hashed, and only where there
+/// is a chain.
+fn wanted(message: &Message<'_>) -> Wanted {
+    if !message.fields.iter().any(|f| f.is(MESSAGE_FIELD)) {
+        return Wanted::new();
+    }
+    Wanted::from([
+        (Canonicalization::Simple, None),
+        (Canonicalization::Relaxed, None),
+    ])
+}
+
+impl Validator {
+    /// Ready for the first octet of a message.
+    #[must_use]
+    pub fn new(options: ValidateOptions) -> Self {
+        let passing = Passing::new(options.max_header_bytes, options.max_header_fields);
+        Self { options, passing }
+    }
+
+    /// The next octets of the message.
+    pub fn update(&mut self, data: &[u8]) {
+        self.passing.update(data, wanted);
+    }
+
+    /// The message is complete: what [`validate`] says of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`validate`].
+    pub fn finish<L: Lookup + ?Sized>(
+        mut self,
+        now: u64,
+        lookup: &mut L,
+    ) -> Result<Validation, MessageError> {
+        let (message, bodies) = self.passing.finish(wanted)?;
+        Ok(judge(&message, Some(bodies), now, &self.options, lookup))
+    }
+}
+
+fn judge<L: Lookup + ?Sized>(
+    message: &Message<'_>,
+    bodies: Option<BodyHashes>,
+    now: u64,
+    options: &ValidateOptions,
+    lookup: &mut L,
+) -> Validation {
+    let sets = match collect(message) {
         Ok(sets) => sets,
-        Err(failure) => return Ok(failed(failure, false)),
+        Err(failure) => return failed(failure, false),
     };
     let Some(newest) = sets.last() else {
-        return Ok(Validation {
+        return Validation {
             status: ChainStatus::None,
             failure: None,
             oldest_pass: None,
             sealers: Vec::new(),
             testing: false,
-        });
+        };
     };
 
     // Step 2: what the newest seal says, before anything else of the chain is looked at.
-    if read_seal(&message, newest).is_ok_and(|s| s.status == ChainStatus::Fail) {
-        return Ok(failed(Failure::SealedAsFailed, false));
+    if read_seal(message, newest).is_ok_and(|s| s.status == ChainStatus::Fail) {
+        return failed(Failure::SealedAsFailed, false);
     }
     // Step 3, the statuses.
     let mut seals = Vec::with_capacity(sets.len());
     for (instance, set) in (1u8..).zip(&sets) {
-        let seal = match read_seal(&message, set) {
+        let seal = match read_seal(message, set) {
             Ok(seal) => seal,
-            Err(reason) => return Ok(failed(Failure::Seal { instance, reason }, false)),
+            Err(reason) => return failed(Failure::Seal { instance, reason }, false),
         };
         let wanted = if instance == 1 {
             ChainStatus::None
@@ -478,7 +539,7 @@ pub fn validate<L: Lookup + ?Sized>(
             ChainStatus::Pass
         };
         if seal.status != wanted {
-            return Ok(failed(Failure::SealStatus, false));
+            return failed(Failure::SealStatus, false);
         }
         seals.push(seal);
     }
@@ -488,23 +549,26 @@ pub fn validate<L: Lookup + ?Sized>(
         clock_skew: options.clock_skew,
         ..VerifyOptions::default()
     };
-    let mut verification = Verification::new(&message, now, &dkim, lookup, options.max_lookups);
+    let mut verification = Verification::new(message, now, &dkim, lookup, options.max_lookups);
+    if let Some(bodies) = bodies {
+        verification.hashed(bodies);
+    }
     let mut testing = false;
 
     // Step 4.
-    let verdict = message_signature(&message, newest, &mut verification, &mut testing);
+    let verdict = message_signature(message, newest, &mut verification, &mut testing);
     if verdict != Verdict::Pass {
         let failure = why(
             verdict,
             verification.limit_reached,
             Failure::MessageSignature,
         );
-        return Ok(failed(failure, testing));
+        return failed(failure, testing);
     }
     // Step 6, newest first.
     for (at, (set, seal)) in sets.iter().zip(&seals).enumerate().rev() {
         let checked = check_seal(
-            &message,
+            message,
             &sets[..at],
             set,
             seal,
@@ -516,14 +580,14 @@ pub fn validate<L: Lookup + ?Sized>(
             let failure = why(verdict, verification.limit_reached, |reason| {
                 Failure::Seal { instance, reason }
             });
-            return Ok(failed(failure, testing));
+            return failed(failure, testing);
         }
     }
     // Step 5.
     let mut oldest_pass = options.oldest_pass.then_some(0);
     if options.oldest_pass {
         for (at, set) in sets.iter().enumerate().rev().skip(1) {
-            if message_signature(&message, set, &mut verification, &mut testing) != Verdict::Pass {
+            if message_signature(message, set, &mut verification, &mut testing) != Verdict::Pass {
                 // The instance above the one that failed, unless it was never asked about.
                 oldest_pass = if verification.limit_reached {
                     None
@@ -535,7 +599,7 @@ pub fn validate<L: Lookup + ?Sized>(
         }
     }
 
-    Ok(Validation {
+    Validation {
         status: ChainStatus::Pass,
         failure: None,
         oldest_pass,
@@ -548,7 +612,7 @@ pub fn validate<L: Lookup + ?Sized>(
             })
             .collect(),
         testing,
-    })
+    }
 }
 
 #[cfg(test)]

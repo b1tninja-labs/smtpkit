@@ -223,7 +223,10 @@ pub fn seal(
     sign_options.oversigned_fields = options.oversigned_fields;
     let names = names(&message, &sign_options)?;
 
-    let (body_hash, _) = message.body_hash(options.body, None);
+    // A message parsed from a slice has its body.
+    let (body_hash, _) = message
+        .body_hash(options.body, None)
+        .ok_or(SignError::Key)?;
     let mut field = Folded::new(&format!("{MESSAGE_FIELD}:"));
     field.push(" ", &format!("i={instance};"));
     field.push(" ", "a=rsa-sha256;");

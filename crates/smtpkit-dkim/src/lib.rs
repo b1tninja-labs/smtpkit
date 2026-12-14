@@ -10,6 +10,9 @@
 //! [`verify`] takes `rsa-sha256` and `ed25519-sha256` (RFC 8463); [`sign`] makes `rsa-sha256` only. `rsa-sha1`
 //! never verifies and RSA keys under 1024 bits are refused (RFC 8301).
 //!
+//! [`Verifier`], [`Signer`] and [`arc::Validator`] do the same for a message that arrives in pieces, keeping its
+//! header section and hashing its body as it passes.
+//!
 //! [`arc`] validates and makes the Authenticated Received Chain of RFC 8617 (experimental).
 //!
 //! A passing signature says nothing about header fields it does not cover, nor that the message has only one `From`
@@ -32,8 +35,10 @@ mod tags;
 mod verify;
 
 pub use message::{Canonicalization, MessageError};
-pub use sign::{DEFAULT_OVERSIGNED_FIELDS, DEFAULT_SIGNED_FIELDS, SignError, SignOptions, sign};
-pub use verify::{PermFail, Report, SignatureResult, Verdict, VerifyOptions, verify};
+pub use sign::{
+    DEFAULT_OVERSIGNED_FIELDS, DEFAULT_SIGNED_FIELDS, SignError, SignOptions, Signer, sign,
+};
+pub use verify::{PermFail, Report, SignatureResult, Verdict, Verifier, VerifyOptions, verify};
 
 /// The smallest RSA modulus that signs or verifies, in bits (RFC 8301 section 3.2).
 pub const MIN_KEY_BITS: usize = 1024;

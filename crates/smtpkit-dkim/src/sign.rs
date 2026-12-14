@@ -1,6 +1,6 @@
 //! Signer actions (RFC 6376 section 5).
 
-use crate::message::{Canonicalization, Message, MessageError, is_field_name};
+use crate::message::{Canonicalization, Message, MessageError, Passing, Wanted, is_field_name};
 use crate::verify::{VerifyOptions, a_labels, is_domain, is_within};
 use crate::{MAX_KEY_BITS, MAX_SIGNED_NAMES, MIN_KEY_BITS};
 use alloc::format;
@@ -315,19 +315,98 @@ pub fn sign(
     key: &RsaPrivateKey,
     options: &SignOptions<'_>,
 ) -> Result<String, SignError> {
+    let identity = checked(key, options)?;
+    let limits = VerifyOptions::default();
+    let message = Message::parse(message, limits.max_header_bytes, limits.max_header_fields)?;
+    let names = names(&message, options)?;
+    // A message parsed from a slice has its body.
+    let body = message
+        .body_hash(options.body, None)
+        .ok_or(SignError::Key)?;
+    write(&message, &names, body.0, key, options, identity)
+}
+
+/// What can be told of the options before there is a message, and `i=` as it is written.
+fn checked(key: &RsaPrivateKey, options: &SignOptions<'_>) -> Result<Option<String>, SignError> {
     let SignOptions {
         domain, selector, ..
     } = *options;
     check_signer(domain, selector, options.timestamp, options.expiration, key)?;
-    let identity = options
+    options
         .identity
         .map(|i| encode_identity(i, domain))
-        .transpose()?;
-    let limits = VerifyOptions::default();
-    let message = Message::parse(message, limits.max_header_bytes, limits.max_header_fields)?;
-    let names = names(&message, options)?;
+        .transpose()
+}
 
-    let (body_hash, _) = message.body_hash(options.body, None);
+/// [`sign`] for a message that is not held whole: give it in pieces, cut anywhere. Only the header section is
+/// kept, up to the limit of [`VerifyOptions::default`].
+pub struct Signer<'a> {
+    key: &'a RsaPrivateKey,
+    options: SignOptions<'a>,
+    identity: Option<String>,
+    passing: Passing,
+}
+
+impl<'a> Signer<'a> {
+    /// Ready for the first octet of a message.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign`], for what is wrong with the key or the options.
+    pub fn new(key: &'a RsaPrivateKey, options: SignOptions<'a>) -> Result<Self, SignError> {
+        let identity = checked(key, &options)?;
+        let limits = VerifyOptions::default();
+        Ok(Self {
+            key,
+            options,
+            identity,
+            passing: Passing::new(limits.max_header_bytes, limits.max_header_fields),
+        })
+    }
+
+    /// The next octets of the message.
+    pub fn update(&mut self, data: &[u8]) {
+        let body = self.options.body;
+        self.passing.update(data, |_| wanted(body));
+    }
+
+    /// The message is complete: the `DKIM-Signature` field [`sign`] would give for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign`].
+    pub fn finish(mut self) -> Result<String, SignError> {
+        let canon = self.options.body;
+        let (message, bodies) = self.passing.finish(|_| wanted(canon))?;
+        let names = names(&message, &self.options)?;
+        let body = bodies.get(&(canon, None)).ok_or(SignError::Key)?;
+        write(
+            &message,
+            &names,
+            body.0,
+            self.key,
+            &self.options,
+            self.identity,
+        )
+    }
+}
+
+fn wanted(canon: Canonicalization) -> Wanted {
+    Wanted::from([(canon, None)])
+}
+
+/// The signature field over the fields `names` of `message` and a body with the hash `body_hash`.
+fn write(
+    message: &Message<'_>,
+    names: &[&str],
+    body_hash: [u8; 32],
+    key: &RsaPrivateKey,
+    options: &SignOptions<'_>,
+    identity: Option<String>,
+) -> Result<String, SignError> {
+    let SignOptions {
+        domain, selector, ..
+    } = *options;
     let mut field = Folded::new("DKIM-Signature:");
     field.push(" ", "v=1;");
     field.push(" ", "a=rsa-sha256;");
@@ -344,7 +423,7 @@ pub fn sign(
     if let Some(x) = options.expiration {
         field.push(" ", &format!("x={x};"));
     }
-    field.push_names(&names);
+    field.push_names(names);
     let body_hash = mxkit_core::base64::encode(&body_hash);
     field.push(" ", &format!("bh={body_hash};"));
     field.push(" ", "b=");
