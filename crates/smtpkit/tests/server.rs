@@ -833,3 +833,54 @@ fn delivery_status_requests_need_the_offer_and_ehlo() {
     send(&mut s, "MAIL FROM:<a@bar.com>\r\n");
     assert!(send(&mut s, "RCPT TO:<b@foo.com> NOTIFY=NEVER\r\n").starts_with("555 "));
 }
+
+#[test]
+fn requiretls_is_offered_and_read_only_inside_tls() {
+    let mut config = config();
+    config.starttls = true;
+    config.requiretls = true;
+    let mut s = server(config);
+    let clear = send(&mut s, "EHLO bar.com\r\n");
+    assert!(!clear.contains("REQUIRETLS"), "{clear}");
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com> REQUIRETLS\r\n"),
+        "555 5.5.4 Parameter not recognized\r\n"
+    );
+    assert!(send(&mut s, "STARTTLS\r\n").starts_with("220 "));
+    s.tls_started().unwrap();
+    let inside = send(&mut s, "EHLO bar.com\r\n");
+    assert!(inside.contains("250-REQUIRETLS\r\n"), "{inside}");
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com> REQUIRETLS=yes\r\n"),
+        "501 5.5.4 Bad parameter value\r\n"
+    );
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com> REQUIRETLS requiretls\r\n"),
+        "501 5.5.4 Parameter repeated\r\n"
+    );
+    for (parameter, tagged) in [(" requiretls", true), ("", false)] {
+        s.receive(format!("RSET\r\nMAIL FROM:<a@bar.com>{parameter}\r\n").as_bytes());
+        let Some(Event::Mail(mail)) = s.poll() else {
+            panic!("no MAIL")
+        };
+        assert_eq!(mail.requiretls, tagged, "{parameter:?}");
+        s.accept().unwrap();
+    }
+
+    // Not asked for, it is neither announced nor known, inside TLS or out.
+    let mut plain_config = config_with_implicit_tls();
+    plain_config.requiretls = false;
+    let mut s = server(plain_config);
+    assert!(!send(&mut s, "EHLO bar.com\r\n").contains("REQUIRETLS"));
+    assert_eq!(
+        send(&mut s, "MAIL FROM:<a@bar.com> REQUIRETLS\r\n"),
+        "555 5.5.4 Parameter not recognized\r\n"
+    );
+}
+
+fn config_with_implicit_tls() -> Config {
+    Config {
+        implicit_tls: true,
+        ..config()
+    }
+}

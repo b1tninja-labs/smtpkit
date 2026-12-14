@@ -66,6 +66,9 @@ pub struct Config {
     /// on with the message. A report goes to the return path, which a stranger can forge: offer this only where
     /// the sender is known.
     pub dsn: bool,
+    /// Offer `REQUIRETLS` (RFC 8689) once inside TLS. A message that carries it ([`MailFrom::requiretls`]) may only
+    /// be sent on as section 4.2.1 of that document says, which the caller has to see to.
+    pub requiretls: bool,
 }
 
 impl Config {
@@ -88,6 +91,7 @@ impl Config {
             require_qualified_domains: false,
             smtputf8: false,
             dsn: false,
+            requiretls: false,
         }
     }
 
@@ -163,6 +167,8 @@ pub struct MailFrom {
     pub smtputf8: bool,
     /// `RET` and `ENVID`, when `DSN` is offered.
     pub dsn: MailDsn,
+    /// The `REQUIRETLS` parameter was given (RFC 8689 section 4.1).
+    pub requiretls: bool,
 }
 
 /// A received message with its envelope. `Debug` shows the length of the content only.
@@ -717,6 +723,8 @@ impl Server {
                 smtputf8: self.config.smtputf8,
                 dsn: self.config.dsn,
                 starttls: self.config.starttls && !self.tls,
+                // RFC 8689 section 2: it may only be used inside TLS, so it is only announced there.
+                require_tls: self.config.requiretls && self.tls,
                 size: Some(self.config.max_message_size as u64),
                 auth: if auth_allowed {
                     self.config.auth_mechanisms.clone()
@@ -772,6 +780,7 @@ impl Server {
             eight_bit: false,
             smtputf8: false,
             dsn: MailDsn::default(),
+            requiretls: false,
         };
         for (i, p) in params.iter().enumerate() {
             let is = |k: &str| p.keyword.eq_ignore_ascii_case(k);
@@ -800,6 +809,11 @@ impl Server {
                     return Err(bad_value());
                 }
                 mail.smtputf8 = true;
+            } else if is("REQUIRETLS") && self.config.requiretls && self.tls {
+                if p.value.is_some() {
+                    return Err(bad_value());
+                }
+                mail.requiretls = true;
             } else if is("RET") && self.config.dsn {
                 let value = p.value.as_deref().ok_or_else(bad_value)?;
                 mail.dsn.ret = Some(Return::parse(value).ok_or_else(bad_value)?);

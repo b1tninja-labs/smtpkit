@@ -125,6 +125,8 @@ impl Shared {
         config.starttls = self.identity.is_some() && !role.implicit_tls;
         // Only to a submitter: a report goes to the return path, which anybody else may forge.
         config.dsn = role.submission;
+        // Announced inside TLS only. What arrives from outside is stored here and never sent on.
+        config.requiretls = self.identity.is_some();
         config
     }
 
@@ -992,6 +994,7 @@ impl Connection<'_> {
             dsn: message.mail.dsn.clone(),
             recipients,
             delayed: false,
+            requiretls: message.mail.requiretls,
         };
         Ok(Some((staged, envelope)))
     }

@@ -553,3 +553,50 @@ fn a_group_fits_the_window() {
     assert_eq!(recipients, 300);
     assert_eq!(step(&mut c, "354 go\r\n"), "hi\r\n.\r\n");
 }
+
+#[test]
+fn requiretls_is_sent_only_where_the_server_offers_it_inside_tls() {
+    let tagged = |tls, from: Option<&str>| {
+        let mut t = transaction(&["b@foo.com"], b"hi\r\n");
+        t.from = from.map(|f| Mailbox::parse(f).unwrap());
+        let mut c = client(tls, t);
+        c.require_tls();
+        c
+    };
+    let sender = Some("a@bar.com");
+
+    let mut c = tagged(TlsPolicy::Active, sender);
+    assert_eq!(
+        greet(&mut c, "250 REQUIRETLS\r\n").unwrap(),
+        "MAIL FROM:<a@bar.com> REQUIRETLS\r\n"
+    );
+
+    let mut c = tagged(TlsPolicy::Active, sender);
+    assert_eq!(
+        greet(&mut c, "250 8BITMIME\r\n"),
+        Err(ClientError::RequireTlsUnavailable)
+    );
+    assert_eq!(sent(&mut c), "QUIT\r\n");
+
+    // Without TLS it is not enough that the server claims the extension.
+    for tls in [TlsPolicy::Never, TlsPolicy::Opportunistic] {
+        let mut c = tagged(tls, sender);
+        assert_eq!(
+            greet(&mut c, "250 REQUIRETLS\r\n"),
+            Err(ClientError::TlsUnavailable)
+        );
+        assert_eq!(sent(&mut c), "QUIT\r\n");
+    }
+
+    // A report is not lost for want of the extension (RFC 8689 section 5).
+    let mut c = tagged(TlsPolicy::Active, None);
+    assert_eq!(
+        greet(&mut c, "250 8BITMIME\r\n").unwrap(),
+        "MAIL FROM:<>\r\n"
+    );
+    let mut c = tagged(TlsPolicy::Active, None);
+    assert_eq!(
+        greet(&mut c, "250 REQUIRETLS\r\n").unwrap(),
+        "MAIL FROM:<> REQUIRETLS\r\n"
+    );
+}

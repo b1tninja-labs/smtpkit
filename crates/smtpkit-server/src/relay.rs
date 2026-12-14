@@ -11,6 +11,11 @@
 //! that does not, section 5.2.2 applies: a recipient whose success was to be reported is reported as relayed, and
 //! the others are reported on as their `NOTIFY` says.
 //!
+//! A message tagged `REQUIRETLS` (RFC 8689) goes only to a smarthost that offers that extension inside TLS. When it
+//! does not, or TLS with it cannot be had, the message is given up on at once (section 4.2.1 forbids sending it, and
+//! there is no second host to try), and its report returns the header section only (section 5). The next hop is the
+//! one the operator named, so no `MX` answer has to be validated.
+//!
 //! A message that has waited `relay-delay-notice` is reported as delayed, once. A recipient is given up on, and the
 //! sender told, when the smarthost refuses it, the sender, or the message with a
 //! 5yz reply. Everything else, a refused login included, is tried again until the message expires, so that a mistake
@@ -29,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime};
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
     Client, ClientConfig, ClientError, ClientEvent, Domain, Mailbox, RcptDsn, Recipient, Reply,
-    Stage, TlsPolicy, Transaction,
+    Return, Stage, TlsPolicy, Transaction,
 };
 use tlskit::tls::{ConfigBuilder, Event};
 use tlskit_io::random;
@@ -53,6 +58,8 @@ const SCAN: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(3 * 3600);
 /// Largest credentials file.
 const MAX_CREDENTIALS: u64 = 4096;
+/// The status of RFC 8689 section 4.2.1 for a TLS session that could not be had.
+const NO_TLS: &str = "5.7.10";
 
 /// The name and password for the smarthost. `Debug` shows neither.
 #[derive(Clone)]
@@ -389,10 +396,15 @@ impl Relay {
             std::process::id(),
             self.reports.fetch_add(1, Ordering::Relaxed)
         );
+        // RFC 8689 section 5: of such a message a report returns the header section, whatever `RET` asked.
+        let mut dsn = envelope.dsn.clone();
+        if envelope.requiretls {
+            dsn.ret = Some(Return::Headers);
+        }
         let report = Report {
             hostname: site.hostname.as_str(),
             postmaster: &site.postmaster,
-            dsn: &envelope.dsn,
+            dsn: &dsn,
             to: from,
             smarthost: &self.settings.host,
             id: &id,
@@ -419,6 +431,25 @@ impl Relay {
                 attempt.unreachable = !attempt.secured;
                 Some(attempt)
             }
+            Err(Trouble::Tls(note)) => {
+                // RFC 8689 section 4.2.1: there is no other host to try.
+                if envelope.requiretls && envelope.from.is_some() {
+                    attempt.failed = addresses(envelope)
+                        .into_iter()
+                        .map(|recipient| Failed {
+                            recipient,
+                            status: NO_TLS.into(),
+                            diagnostic: Some(note.clone()),
+                            orcpt: None,
+                        })
+                        .collect();
+                } else {
+                    attempt.deferred = addresses(envelope);
+                }
+                attempt.note = Some(note);
+                attempt.unreachable = !attempt.secured;
+                Some(attempt)
+            }
             Err(Trouble::Smtp(error)) => {
                 attempt.unreachable = matches!(
                     error,
@@ -428,8 +459,20 @@ impl Relay {
                     ) | ClientError::TlsUnavailable
                         | ClientError::AuthUnavailable
                 );
+                // For a message that requires TLS, a server that will not give it is not tried again.
+                let no_tls = envelope.requiretls
+                    && envelope.from.is_some()
+                    && matches!(
+                        error,
+                        ClientError::TlsUnavailable | ClientError::Refused(Stage::StartTls, _)
+                    );
                 for recipient in addresses(envelope) {
-                    match permanent(&error) {
+                    let permanent = if no_tls {
+                        Some((NO_TLS.into(), Some(error.to_string())))
+                    } else {
+                        permanent(&error)
+                    };
+                    match permanent {
                         Some((status, diagnostic)) => attempt.failed.push(Failed {
                             recipient,
                             status,
@@ -476,6 +519,9 @@ impl Relay {
         let mut client = Client::new(config, transaction).map_err(Trouble::Smtp)?;
         let requests = envelope.recipients.iter().map(|r| r.dsn.clone()).collect();
         client.request_notifications(envelope.dsn.clone(), requests);
+        if envelope.requiretls {
+            client.require_tls();
+        }
         if let Some(login) = &self.login {
             let plain = PlainClient::new("", &login.name, &login.password)
                 .map_err(|e| Trouble::Smtp(ClientError::Auth(e)))?;
@@ -573,7 +619,14 @@ impl Relay {
                     let handled = session.handle_input(&buffer[..n]);
                     // Handshake flights, or the alert that says why not.
                     let sent = stream.write_all(&session.take_output());
-                    handled.map_err(|e| Trouble::Network(format!("TLS: {e}")))?;
+                    handled.map_err(|e| {
+                        let note = format!("TLS: {e}");
+                        if secured {
+                            Trouble::Network(note)
+                        } else {
+                            Trouble::Tls(note)
+                        }
+                    })?;
                     sent.map_err(network)?;
                     while let Some(event) = session.poll_event() {
                         match event {
@@ -653,6 +706,8 @@ fn send(
 enum Trouble {
     Stopped,
     Network(String),
+    /// The handshake failed, the certificate included.
+    Tls(String),
     Smtp(ClientError),
 }
 
@@ -720,6 +775,10 @@ fn permanent(error: &ClientError) -> Option<(String, Option<String>)> {
         ClientError::Needs8BitMime => fixed("5.6.3", "554 the smarthost takes no 8 bit mail"),
         ClientError::NeedsSmtpUtf8 => fixed("5.6.7", "550 the smarthost takes no UTF-8 addresses"),
         ClientError::Content(_) => fixed("5.6.0", "554 the message cannot be sent as it is"),
+        // RFC 8689 section 4.2.1. Not written as a reply: the smarthost did not say it.
+        ClientError::RequireTlsUnavailable => {
+            fixed("5.7.30", "the smarthost does not offer REQUIRETLS")
+        }
         _ => None,
     }
 }

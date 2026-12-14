@@ -115,6 +115,8 @@ pub enum ClientError {
     Needs8BitMime,
     /// The message is larger than the server's stated maximum.
     TooLarge,
+    /// The message requires TLS and the server, inside TLS, does not offer `REQUIRETLS` (RFC 8689 section 4.2.1).
+    RequireTlsUnavailable,
     /// The call does not fit the state.
     State,
     /// Credentials were given and the connection is not inside TLS.
@@ -138,6 +140,7 @@ impl fmt::Display for ClientError {
             Self::NeedsSmtpUtf8 => f.write_str("server does not offer SMTPUTF8"),
             Self::Needs8BitMime => f.write_str("server does not offer 8BITMIME"),
             Self::TooLarge => f.write_str("message larger than the server accepts"),
+            Self::RequireTlsUnavailable => f.write_str("server does not offer REQUIRETLS"),
             Self::State => f.write_str("call does not fit the state"),
             Self::AuthNeedsTls => f.write_str("will not authenticate without TLS"),
             Self::AuthUnavailable => f.write_str("server does not offer the AUTH mechanism"),
@@ -201,6 +204,7 @@ struct Authentication {
 }
 
 /// One connection, as the sending client sees it.
+#[allow(clippy::struct_excessive_bools)] // Independent facts.
 pub struct Client {
     config: ClientConfig,
     transaction: Transaction,
@@ -221,6 +225,7 @@ pub struct Client {
     auth: Option<Authentication>,
     mail_dsn: MailDsn,
     recipient_dsn: Vec<RcptDsn>,
+    requiretls: bool,
 }
 
 impl fmt::Debug for Client {
@@ -270,6 +275,7 @@ impl Client {
             auth: None,
             mail_dsn: MailDsn::default(),
             recipient_dsn: Vec::new(),
+            requiretls: false,
         })
     }
 
@@ -280,6 +286,17 @@ impl Client {
     pub fn request_notifications(&mut self, mail: MailDsn, recipients: Vec<RcptDsn>) {
         self.mail_dsn = mail;
         self.recipient_dsn = recipients;
+    }
+
+    /// Treat the message as tagged `REQUIRETLS` (RFC 8689 section 4.2.1): it is sent only inside TLS to a server
+    /// that offers `REQUIRETLS` there, with the parameter on `MAIL`. A message from the null path is not held back
+    /// (section 5): it carries the parameter where that is offered and is sent without it elsewhere.
+    ///
+    /// The caller has to see to what a state machine cannot: that the certificate was verified against the name of
+    /// the server, and that the name was come by as section 4.2.1 allows (a configured next hop, or an `MX` answer
+    /// validated by DNSSEC or MTA-STS). Call this before the greeting is polled.
+    pub fn require_tls(&mut self) {
+        self.requiretls = true;
     }
 
     /// Authenticate with `mechanism` before sending (RFC 4954), and send nothing if that cannot be done. It is
@@ -554,6 +571,18 @@ impl Client {
         };
         let length = content.len() as u64 + added;
         let mut params = Vec::new();
+        if self.requiretls {
+            if self.tls && ext.require_tls {
+                params.push(Param::flag("REQUIRETLS"));
+            } else if self.transaction.from.is_some() {
+                let error = if self.tls {
+                    ClientError::RequireTlsUnavailable
+                } else {
+                    ClientError::TlsUnavailable
+                };
+                return Err(self.abandon(error));
+            }
+        }
         if self.utf8 && !ext.smtputf8 {
             return Err(self.abandon(ClientError::NeedsSmtpUtf8));
         }

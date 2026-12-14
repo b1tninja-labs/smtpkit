@@ -27,7 +27,7 @@ Read through the `primarysource` RFC tools on 2026-12-12: status and "updated by
 | 3464 | Delivery report format | Draft Standard, current | obsoletes 1894; updated by 4865, 5337, 6533 | 2 verified, both editorial; §2 read | the bounce message | M2 |
 | 3030 | Chunking and binary MIME | Proposed Standard, current | obsoletes 1830 | 1 verified (349, a digit in an example) | §2, §3: `BDAT`; refused until built | M1, M4 |
 | 6531 | Internationalized Email (SMTPUTF8) | Proposed Standard, current | obsoletes 5336 | 1 verified (7580: it extends 5321, does not update it) | §3: parameter, syntax, 550 and 553 | M1, M3 |
-| 8689 | REQUIRETLS | Proposed Standard, current | | none verified (one reported on §4.2.1, one rejected) | §2, §4: recognized in `EHLO`; offering it is later | M4 |
+| 8689 | REQUIRETLS | Proposed Standard, current | | none verified (7705 reported on §4.2.1, 8593 rejected) | §2 to §5: offered inside TLS, carried in the queue, required of the smarthost, reported otherwise | M4 |
 | 2033 | LMTP | Informational, current | | none | §4: `LHLO` parsed; per-recipient replies later | M1 (codec), M4 |
 
 ## Line endings and SMTP smuggling
@@ -51,6 +51,13 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
 | 8460 | SMTP TLS Reporting | Proposed Standard; text not read | reporting by the sending MTA, later than both of the above |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
+
+## Read for REQUIRETLS
+
+RFC 8689 §2 to §5 and §8.1, §8.2; errata as in the table. The next hop is the operator's smarthost, so the `MX`
+validation of §4.2.1 (DNSSEC or MTA-STS) does not arise, and with one host and no list of `MX` hosts to work through, a
+TLS failure ends the message. Not followed: §4.2.2, for `TLS-Required: No`, would send without TLS where TLS cannot be
+had; the relay never does (`docs/config.md`). The header field is otherwise passed on unread.
 
 ## Read for relaying (2026-12-12)
 

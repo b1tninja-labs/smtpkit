@@ -51,6 +51,8 @@ pub struct Envelope {
     pub recipients: Vec<Queued>,
     /// The submitter has been told that the message is waiting.
     pub delayed: bool,
+    /// The message was tagged `REQUIRETLS` (RFC 8689 section 4.1) and may only be sent on as that allows.
+    pub requiretls: bool,
 }
 
 fn seconds(time: SystemTime) -> u64 {
@@ -81,6 +83,9 @@ impl Envelope {
         );
         if self.delayed {
             out.push_str("delayed\n");
+        }
+        if self.requiretls {
+            out.push_str("requiretls\n");
         }
         // The values of RFC 3461 hold no CR or LF: their types see to that.
         if let Some(ret) = self.dsn.ret {
@@ -114,6 +119,7 @@ impl Envelope {
         let next = time(value("next")?)?;
         let mut lines = lines.peekable();
         let delayed = lines.next_if_eq(&"delayed").is_some();
+        let requiretls = lines.next_if_eq(&"requiretls").is_some();
         let mut dsn = MailDsn::default();
         if let Some(value) = lines.peek().and_then(|l| l.strip_prefix("ret ")) {
             dsn.ret = Some(Return::parse(value)?);
@@ -148,6 +154,7 @@ impl Envelope {
             dsn,
             recipients,
             delayed,
+            requiretls,
         })
     }
 }

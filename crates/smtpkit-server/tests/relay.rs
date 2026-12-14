@@ -4,15 +4,16 @@
 mod common;
 
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Secured, data, start_tls};
-use smtpkit::{Notify, Return, base64_encode};
+use smtpkit::{Config, Domain, MailFrom, Notify, Return, Server, base64_encode};
 use smtpkit_dkim::{VerifyOptions, verify};
 use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
@@ -21,6 +22,7 @@ use smtpkit_server::driver::{Host, StartError, StopHandle};
 use smtpkit_server::policy::{Problem, Settings};
 use smtpkit_server::queue::Queue;
 use smtpkit_server::store::DirStore;
+use smtpkit_server::tls::Identity;
 
 /// The lowest iteration count allowed, so that an unoptimised test build is quick.
 const ITERATIONS: u32 = 4096;
@@ -728,5 +730,138 @@ fn a_queue_entry_with_a_bad_request_is_not_read() {
         std::fs::write(&file, format!("{head}{tail}")).unwrap();
         let error = queue.envelope("x").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{tail}");
+    }
+}
+
+/// A smarthost on a TLS port that records what `MAIL` carried of each message it took, offering `REQUIRETLS` or not.
+fn recording_smarthost(requiretls: bool) -> (u16, Arc<Mutex<Vec<MailFrom>>>) {
+    let identity = Identity::load(
+        Path::new(&data("relay-test-only-cert.pem")),
+        Path::new(&data("relay-test-only-key.pem")),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&taken);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut session = identity.session().unwrap();
+            let mut config = Config::new(Domain::parse("smarthost.example").unwrap());
+            config.implicit_tls = true;
+            config.requiretls = requiretls;
+            let mut server = Server::new(config).unwrap();
+            let mut greeted = false;
+            let mut buffer = [0u8; 4096];
+            while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                let received = session.receive(&buffer[..n]);
+                server.receive(&received.plaintext);
+                while let Some(event) = server.poll() {
+                    if let smtpkit::Event::Message(message) = event {
+                        record.lock().unwrap().push(message.mail);
+                    }
+                    server.accept().unwrap();
+                }
+                if session.is_established() {
+                    let output = server.take_output();
+                    greeted |= !output.is_empty();
+                    if greeted && !output.is_empty() {
+                        assert!(session.send(&output));
+                    }
+                }
+                if stream.write_all(&session.take_output()).is_err() || received.closed {
+                    break;
+                }
+            }
+        }
+    });
+    (port, taken)
+}
+
+#[test]
+fn a_requiretls_message_goes_only_to_a_server_that_offers_it() {
+    let body = |report: &str| report.contains("kept private");
+
+    // Offered: the parameter goes on with the message.
+    let near = Scratch::new();
+    let (port, taken) = recording_smarthost(true);
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit_asking(
+        &sender,
+        "alice@example.org",
+        " REQUIRETLS",
+        &[("carol@remote.example", "")],
+    );
+    submit(&sender, "alice@example.org", &["carol@remote.example"]);
+    until("delivery", || taken.lock().unwrap().len() == 2);
+    until("empty queue", || near.queued().is_empty());
+    let mut tags: Vec<bool> = taken.lock().unwrap().iter().map(|m| m.requiretls).collect();
+    tags.sort_unstable();
+    assert_eq!(tags, [false, true]);
+    drop(sender);
+
+    // Not offered: nothing is sent, and the report says so without returning the body, whatever `RET` asked.
+    let near = Scratch::new();
+    let (port, taken) = recording_smarthost(false);
+    let sender = Running::start(&sender_text(&near.0, port, "relay-tls implicit\n"), &near.0);
+    submit_asking(
+        &sender,
+        "alice@example.org",
+        " REQUIRETLS RET=FULL",
+        &[("carol@remote.example", "")],
+    );
+    until("report", || {
+        !near.delivered("example.org", "alice").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
+    assert_eq!(taken.lock().unwrap().len(), 0);
+    let report = &near.delivered("example.org", "alice")[0];
+    assert!(report.contains("Status: 5.7.30\r\n"), "{report}");
+    assert!(report.contains("Subject: a test\r\n"), "{report}");
+    assert!(!body(report), "{report}");
+}
+
+/// TLS that cannot be had ends a `REQUIRETLS` message at once, long before it would expire.
+#[test]
+fn a_requiretls_message_is_given_up_when_tls_cannot_be_had() {
+    for (listener, relay) in [
+        // A certificate from an authority that is not trusted.
+        ("listen-tls", "relay-tls implicit\nrelay-ca"),
+        // No `STARTTLS` on offer.
+        ("listen", ""),
+    ] {
+        let (far, near) = (Scratch::new(), Scratch::new());
+        let other = if listener == "listen" {
+            Running::start(
+                &text(
+                    &far.0,
+                    "domain remote.example\nmailbox carol@remote.example\n",
+                ),
+                &far.0,
+            )
+        } else {
+            smarthost(&far.0, listener)
+        };
+        let port = other.addresses.last().unwrap().port();
+        let extra = if relay.is_empty() {
+            String::new()
+        } else {
+            format!("{relay} {}\n", data("test-only-cert.pem"))
+        };
+        let sender = Running::start(&sender_text(&near.0, port, &extra), &near.0);
+        submit_asking(
+            &sender,
+            "alice@example.org",
+            " REQUIRETLS",
+            &[("carol@remote.example", "")],
+        );
+        until("report", || {
+            !near.delivered("example.org", "alice").is_empty()
+        });
+        until("empty queue", || near.queued().is_empty());
+        let report = &near.delivered("example.org", "alice")[0];
+        assert!(report.contains("Status: 5.7.10\r\n"), "{report}");
+        assert_eq!(far.delivered("remote.example", "carol").len(), 0);
     }
 }

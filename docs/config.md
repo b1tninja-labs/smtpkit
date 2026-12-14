@@ -113,6 +113,23 @@ queue /var/spool/smtpkit
   mistaken sender address reflects nothing. Mail sent from `<>` is never reported on.
 - The smarthost must accept the submitters' addresses as senders.
 
+## Requiring TLS
+
+Every address offers `REQUIRETLS` (RFC 8689) once a connection is inside TLS. A message that carries it is stored here
+like any other; one that is to be sent on is tagged in the queue and goes to the smarthost only if the smarthost offers
+`REQUIRETLS` too. It is then sent with the parameter, and the smarthost takes on the requirement for the rest of the way.
+
+- A smarthost that does not offer it gets nothing of the message: the recipients are reported at once, status `5.7.30`.
+- TLS that cannot be had (no `STARTTLS`, a refused handshake, a certificate that does not verify) is reported at once
+  too, status `5.7.10`, rather than tried until `relay-expire`. A smarthost that cannot be reached at all is tried as
+  for any other message.
+- A report about such a message returns the header section only, `RET=FULL` or not. It is put in the submitter's
+  mailbox like every report, so it does not travel over SMTP.
+- A message from `<>` is not held back when the smarthost lacks the extension.
+- A `TLS-Required: No` header field (RFC 8689 section 3) is left in the message for the smarthost to act on. It does not
+  relax anything here: the link to the smarthost carries the password and other users' mail, so it is always inside TLS
+  with a verified certificate, where section 4.2.2 would have the message go without.
+
 ## Delivery status notifications
 
 The submission ports offer `DSN` (RFC 3461); `listen` and `listen-tls` do not. A report goes to the return path,

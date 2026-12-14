@@ -52,11 +52,7 @@ fn ext_chunking() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "smtp.ext.requiretls"]
-fn ext_requiretls() {
-    unimplemented!();
-}
+// smtp.ext.requiretls: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "smtp.ext.lmtp"]
