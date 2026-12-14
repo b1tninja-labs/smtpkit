@@ -7,7 +7,7 @@ mod dns;
 mod pki;
 mod world;
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, TcpListener};
 use std::thread;
 use std::time::Duration;
 
@@ -90,6 +90,59 @@ fn published() -> Vec<Record> {
         Rdata::A(Ipv4Addr::LOCALHOST),
     ));
     all
+}
+
+/// The record says `id=2` and the exchanger has moved: what a domain publishes when it changes its policy.
+fn moved() -> Vec<Record> {
+    vec![
+        mx("far.lab.test", 10, "new.lab.test"),
+        at("new.lab.test", [127, 0, 0, 1]),
+        dns::record(
+            "_mta-sts.far.lab.test",
+            Rdata::Txt(vec![b"v=STSv1; id=2;".to_vec()]),
+        ),
+        dns::record("mta-sts.far.lab.test", Rdata::A(Ipv4Addr::LOCALHOST)),
+    ]
+}
+
+/// A policy of `mode` is kept, then a newer one is announced that cannot be fetched.
+fn stale_policy_holds(mode: &str) {
+    let certificates = Certificates::new();
+    let policy = certificates.policy_host("200 OK", &body(mode, "mail.lab.test"));
+    let (near, far) = (Scratch::new(), Scratch::new());
+    let other = certificates.exchanger(&far);
+    let port = other.addresses[0].port();
+    {
+        let dns = lab(&published());
+        let sender = sender(&near, &dns, port, &certificates.settings(&policy));
+        submit(&sender, &["carol@far.lab.test"]);
+        until("delivery", || {
+            far.delivered("far.lab.test", "carol").len() == 1
+        });
+        until("empty queue", || near.queued().is_empty());
+    }
+    // Nothing listens here any more.
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let extra = format!(
+        "relay-retry 600\nmta-sts on\nmta-sts-port {gone}\nrelay-ca {}\n",
+        certificates.anchor()
+    );
+    let dns = lab(&moved());
+    let sender = sender(&near, &dns, port, &extra);
+    submit_asking(&sender, " REQUIRETLS", &["carol@far.lab.test"]);
+    waiting(&near);
+    assert_eq!(near.reports().len(), 0, "{:?}", near.reports());
+}
+
+/// RFC 8461 section 5.1: nothing is failed for good while a newer policy is announced.
+#[test]
+fn a_stale_policy_fails_nothing_for_good_while_a_newer_one_is_announced() {
+    stale_policy_holds("enforce");
+    stale_policy_holds("none");
 }
 
 fn lab(records: &[Record]) -> dns::Server {

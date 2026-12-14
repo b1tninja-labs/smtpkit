@@ -253,7 +253,8 @@ struct Failures {
     forbidden: bool,
     /// An exchanger was passed over because the policy does not name it.
     unlisted: bool,
-    /// The policy could not be asked about, so nothing is given up on because of it (RFC 8461 section 5).
+    /// The policy could not be asked about, or a newer one is announced and cannot be had, so nothing is given up on
+    /// because of it (RFC 8461 sections 5 and 5.1).
     unsettled: bool,
 }
 
@@ -432,7 +433,7 @@ impl Direct {
         let mut failures = Failures {
             unsettled: matches!(
                 policy,
-                Applied::Unknown | Applied::Policy { asked: false, .. }
+                Applied::Unknown | Applied::Policy { settled: false, .. }
             ),
             ..Failures::default()
         };

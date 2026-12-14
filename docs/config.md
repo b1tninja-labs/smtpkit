@@ -184,6 +184,8 @@ there.** The `_mta-sts` record is asked for at each attempt, and the policy fetc
   against `relay-ca` for the exchanger's name. Otherwise the next exchanger is tried, and when none will do the
   message waits and is reported when `relay-expire` has passed. It is never sent in clear.
 - Under `mode: testing` delivery is as without a policy. `mode: none` removes one.
+- While the record announces a newer `id` than that of the policy kept, and the new policy cannot be fetched, the kept
+  one still applies, but no message is given up on because of it: it waits.
 - The policy host's certificate has to verify against `relay-ca` too, and `relay-revocation` applies to it: put the
   public authorities there, the system's bundle for instance. No redirect is followed, at most 64 KiB is read, a fetch
   takes at most a minute, and it goes only to addresses delivery may use (`direct-private`).

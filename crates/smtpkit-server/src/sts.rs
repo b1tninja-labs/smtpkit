@@ -23,8 +23,8 @@ use certpath_fetch::https::TlskitConnector;
 use certpath_fetch::url::Url;
 use smtpkit_lookup::Lookup;
 use smtpkit_mtasts::{
-    CachedPolicy, MAX_POLICY, Mode, Policy, RETRY_FETCH_AFTER, Step, discover, next_step,
-    policy_url, record_name,
+    CachedPolicy, MAX_POLICY, Mode, Policy, RETRY_FETCH_AFTER, Step, discover,
+    may_fail_permanently, next_step, policy_url, record_name,
 };
 use smtpkit_resolver::StubResolver;
 use smtpkit_tlsrpt::ResultType;
@@ -43,9 +43,9 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What applies to a delivery to a domain.
 pub(crate) enum Applied {
-    /// This policy, in mode `enforce` or `testing`. `asked` says that the record was asked for and answered now,
-    /// without which nothing may be given up on because of the policy (§5).
-    Policy { policy: Box<Policy>, asked: bool },
+    /// This policy, in mode `enforce` or `testing`. `settled` says that the record was asked for and answered now and
+    /// announces no policy newer than this one, without which nothing may be given up on because of it (§5, §5.1).
+    Policy { policy: Box<Policy>, settled: bool },
     /// The domain has none.
     Nothing,
     /// Whether it has one could not be found out.
@@ -191,18 +191,17 @@ impl Sts {
         let discovered = discover(dns, domain);
         let asked = discovered.is_ok();
         let record = discovered.unwrap_or(None);
-        let apply = |cached: &CachedPolicy| {
-            if cached.policy.mode == Mode::None {
-                Applied::Nothing
-            } else {
-                Applied::Policy {
-                    policy: Box::new(cached.policy.clone()),
-                    asked,
-                }
-            }
+        let apply = |cached: &CachedPolicy, settled: bool| match cached.policy.mode {
+            // A policy that has been withdrawn and replaced by one that cannot be had says nothing.
+            Mode::None if settled => Applied::Nothing,
+            Mode::None => Applied::Unknown,
+            _ => Applied::Policy {
+                policy: Box::new(cached.policy.clone()),
+                settled,
+            },
         };
         match next_step(cached.as_ref(), record.as_ref(), now) {
-            Step::Apply(cached) => apply(cached),
+            Step::Apply(cached) => apply(cached, asked),
             Step::NoPolicy if asked => Applied::Nothing,
             Step::NoPolicy => Applied::Unknown,
             Step::Fetch { fallback } => {
@@ -232,11 +231,13 @@ impl Sts {
                 };
                 match fetched {
                     Some(new) => {
-                        let applied = apply(&new);
+                        let applied = apply(&new, true);
                         self.keep(domain, new);
                         applied
                     }
-                    None => fallback.map_or(Applied::Unknown, apply),
+                    None => fallback.map_or(Applied::Unknown, |old| {
+                        apply(old, may_fail_permanently(old, record.as_ref()))
+                    }),
                 }
             }
         }
