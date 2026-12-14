@@ -4,8 +4,8 @@
 //! derived from the password with `mxkit-sasl`; `PLAIN` is checked by deriving it again from what was presented.
 //! The line is still worth protecting: whoever reads it can try passwords against it at leisure.
 //!
-//! A password is printable ASCII. RFC 4616 recommends preparing strings with `SASLprep`, which is not implemented,
-//! so anything else is refused rather than compared unprepared.
+//! A password is prepared with `SASLprep` (RFC 4013) by `mxkit-sasl` before it is hashed, as RFC 4616 recommends. One
+//! that preparation refuses, such as a character newer than Unicode 3.2, is refused rather than compared unprepared.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -181,7 +181,7 @@ impl Credentials for Users {
 ///
 /// # Errors
 ///
-/// `None` for a password that is empty or not printable ASCII.
+/// `None` for a password that is empty or that `SASLprep` refuses.
 #[must_use]
 pub fn users_line(
     account: &Account,

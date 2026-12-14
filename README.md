@@ -1,6 +1,7 @@
 # smtpkit
 
-SMTP in Rust, with no `unsafe` and no third-party dependency. Two crates:
+SMTP in Rust, with no `unsafe` and no third-party dependency. The two that run a server are below; the sender authentication,
+policy and report libraries have their own sections.
 
 | Crate | What |
 |---|---|

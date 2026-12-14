@@ -360,6 +360,25 @@ fn plain_is_checked_against_the_stored_keys() {
 }
 
 #[test]
+fn a_password_outside_ascii_is_prepared_the_same_way_both_times() {
+    // U+00AD is mapped to nothing by SASLprep, so both spellings are one password.
+    let line = users_line(&account("alice"), "gr\u{fc}\u{ad}n", b"salt", ITERATIONS).unwrap();
+    let users = Users::parse(&line).unwrap();
+    for right in ["gr\u{fc}n", "gru\u{308}n"] {
+        assert!(matches!(
+            users.check("alice@example.org", right.as_bytes()),
+            Verdict::Accepted(_)
+        ));
+    }
+    assert_eq!(users.check("alice@example.org", b"grun"), Verdict::Refused);
+    // A character newer than Unicode 3.2 is refused, not compared unprepared.
+    assert_eq!(
+        users_line(&account("alice"), "\u{1f600}", b"salt", ITERATIONS),
+        None
+    );
+}
+
+#[test]
 fn submission_needs_tls_and_users() {
     let scratch = Scratch::new();
     let full = submission_text(&scratch.0, "");

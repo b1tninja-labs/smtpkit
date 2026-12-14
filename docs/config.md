@@ -78,7 +78,7 @@ One account a line, each a configured `mailbox`; no password is stored. Make a l
 which reads the password from standard input (typed input is echoed; pipe it in to avoid that). A line is
 `account SCRAM-SHA-256 iterations salt stored-key server-key`, the last three in base64, what `SCRAM-SHA-256` stores
 (RFC 5802 section 2.1). Keep the file readable by the server alone: it allows guessing at leisure. A password is
-printable ASCII; `SASLprep` is not implemented. The file is read once, at start.
+prepared with `SASLprep` (RFC 4013), and one with a character newer than Unicode 3.2, such as most emoji, is refused. The file is read once, at start.
 
 A wrong password or unknown account is answered 535; the third on one connection closes it, and after
 `auth-failures-per-window` from one address further passwords are answered 454 without being looked at. An attacker

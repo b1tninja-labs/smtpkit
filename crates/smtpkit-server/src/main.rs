@@ -36,7 +36,7 @@ fn hash_password(account: &str) -> Result<(), String> {
     let password = password.strip_suffix('\r').unwrap_or(password);
     let salt = random_salt().ok_or("the system gave no random octets")?;
     let entry = users_line(&account, password, &salt, DEFAULT_ITERATIONS)
-        .ok_or("a password is one or more printable ASCII characters")?;
+        .ok_or("a password is one or more characters that SASLprep accepts")?;
     println!("{entry}");
     Ok(())
 }
