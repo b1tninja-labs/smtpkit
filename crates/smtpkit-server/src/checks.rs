@@ -15,7 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use smtpkit_dkim::arc::{ChainStatus, ValidateOptions};
 use smtpkit_dkim::{PermFail, SignatureResult, Verdict, VerifyOptions};
 use smtpkit_dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
-use smtpkit_lookup::{Lookup, LookupError};
+use smtpkit_lookup::{Lookup, LookupError, ascii_form};
 use smtpkit_resolver::{Config, ConfigError, StubResolver};
 use smtpkit_spf::{Client, SpfResult};
 
@@ -126,7 +126,7 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
         "spf",
         helo.as_str(),
         "",
-        &[("smtp.helo", Some(subject.helo))],
+        &[("smtp.helo", Some(&ascii_form(subject.helo)))],
     ));
     // With the null path the identity is `postmaster` at the HELO domain (RFC 7208 section 2.4), checked above.
     let (spf, spf_domain) = match (subject.mail_from, subject.mail_from_domain) {
@@ -137,7 +137,7 @@ fn assess_with<L: Lookup>(lookup: &mut L, reject: bool, subject: &Subject<'_>) -
                 "spf",
                 result.as_str(),
                 "",
-                &[("smtp.mailfrom", domain)],
+                &[("smtp.mailfrom", domain.map(ascii_form).as_deref())],
             ));
             (result, domain)
         }
@@ -636,5 +636,67 @@ mod tests {
             "{field}"
         );
         assert!(!field.contains("six.test"), "{field}");
+    }
+
+    fn throwaway_key() -> (cryptokit::rsa::RsaPrivateKey, String) {
+        let file = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+        let value = |name: &str| {
+            file.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .expect("value in the key file")
+        };
+        let number = |name: &str| -> Vec<u8> {
+            let text = value(name);
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let key =
+            cryptokit::rsa::RsaPrivateKey::from_be_bytes(&number("n"), &number("e"), &number("d"));
+        (
+            key.expect("throwaway key"),
+            format!("v=DKIM1; k=rsa; p={}", value("spki")),
+        )
+    }
+
+    /// An internationalized message: U-labels in the envelope, in `From` and in `d=`, and every record published
+    /// under the A-label. All three checks find theirs, the signature is verified over the name as written, and the
+    /// field that records it all is ASCII.
+    #[test]
+    fn mail_eai_is_checked_under_a_labels() {
+        const ASCII: &str = "xn--bcher-kva.example";
+        let (key, record) = throwaway_key();
+        let message = "From: J\u{fc}rgen <j\u{fc}rgen@b\u{fc}cher.example>\r\nSubject: gr\u{fc}n\r\n\r\nHallo.\r\n";
+        let options = smtpkit_dkim::SignOptions::new("b\u{fc}cher.example", "sel");
+        let signature = smtpkit_dkim::sign(message.as_bytes(), &key, &options).unwrap();
+        assert!(signature.contains("d=b\u{fc}cher.example"), "{signature}");
+        let signed = format!("{signature}{message}");
+
+        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        dns.add_txt(&format!("sel._domainkey.{ASCII}"), &record);
+        dns.add_txt(&format!("_dmarc.{ASCII}"), "v=DMARC1; p=reject");
+        dns.add_txt(ASCII, "v=spf1 ip4:192.0.2.7 -all");
+        let subject = Subject {
+            hostname: "mx.example.org",
+            peer: "192.0.2.7".parse().unwrap(),
+            helo: "a.test",
+            mail_from: Some("j\u{fc}rgen@B\u{fc}cher.example"),
+            mail_from_domain: Some("B\u{fc}cher.example"),
+            content: signed.as_bytes(),
+            now: UNIX_EPOCH,
+        };
+        let assessment = assess_with(&mut dns, true, &subject);
+        let field = String::from_utf8(assessment.field).unwrap();
+        for expected in [
+            format!("spf=pass\r\n\t smtp.mailfrom={ASCII}"),
+            format!("dkim=pass\r\n\t header.d={ASCII}"),
+            format!("dmarc=pass\r\n\t header.from={ASCII}"),
+        ] {
+            assert!(field.contains(&expected), "{expected}: {field}");
+        }
+        assert!(field.is_ascii() && assessment.refuse.is_none(), "{field}");
+        let asked: Vec<String> = dns.asked.iter().map(|a| format!("{a:?}")).collect();
+        assert!(asked.iter().all(|a| a.is_ascii()), "{asked:?}");
     }
 }

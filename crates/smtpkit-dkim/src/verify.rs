@@ -66,8 +66,6 @@ pub enum PermFail {
     UnsupportedCanonicalization,
     /// `q=` does not offer `dns/txt`.
     UnsupportedQueryMethod,
-    /// `d=`, `s=` or the `i=` domain is a U-label (RFC 8616 section 5); no conversion to A-labels is implemented.
-    UnsupportedIdn,
     /// The `i=` domain is not `d=` or below it, or is below it where the key forbids that.
     DomainMismatch,
     /// `h=` does not name `From`.
@@ -112,7 +110,6 @@ impl fmt::Display for PermFail {
             Self::UnsupportedAlgorithm => "unsupported algorithm",
             Self::UnsupportedCanonicalization => "unsupported canonicalization",
             Self::UnsupportedQueryMethod => "unsupported query method",
-            Self::UnsupportedIdn => "unsupported internationalized domain name",
             Self::DomainMismatch => "domain mismatch",
             Self::FromNotSigned => "From field not signed",
             Self::FutureTimestamp => "signature timestamp in the future",
@@ -150,7 +147,7 @@ pub enum Verdict {
 pub struct SignatureResult {
     /// The outcome.
     pub verdict: Verdict,
-    /// `d=`, in lower case, if it is a well-formed domain name.
+    /// `d=`, in lower-case A-labels, if it is a well-formed domain name.
     pub domain: Option<String>,
     /// `s=`, in lower case, if it is well formed.
     pub selector: Option<String>,
@@ -239,14 +236,20 @@ pub(crate) fn is_within(name: &str, parent: &str) -> bool {
 }
 
 pub(crate) fn domain_tag(value: &[u8], labels: usize) -> Result<String, PermFail> {
-    if !value.is_ascii() {
-        return Err(PermFail::UnsupportedIdn);
-    }
     core::str::from_utf8(value)
         .ok()
-        .filter(|name| is_domain(name, labels))
-        .map(str::to_ascii_lowercase)
+        .and_then(|name| a_labels(name, labels))
         .ok_or(PermFail::Syntax)
+}
+
+/// The domain name in lower-case A-labels, as it is looked up and compared. A message with internationalized header
+/// fields may write U-labels (RFC 8616 section 5); what is hashed stays as it was written.
+pub(crate) fn a_labels(name: &str, labels: usize) -> Option<String> {
+    if name.ends_with('.') {
+        return None;
+    }
+    let ascii = smtpkit_lookup::ascii_form(name);
+    is_domain(&ascii, labels).then(|| ascii.to_ascii_lowercase())
 }
 
 /// 1 to `digits` decimal digits; a value past `u64` saturates.
@@ -399,16 +402,10 @@ pub(crate) fn read_signature<'a>(
         None => format!("@{domain}"),
     };
     let (_, identity_domain) = identity.rsplit_once('@').ok_or(PermFail::Syntax)?;
-    if !identity_domain.is_ascii() {
-        return Err(PermFail::UnsupportedIdn);
-    }
-    if !is_domain(identity_domain, 2) {
-        return Err(PermFail::Syntax);
-    }
-    if !is_within(identity_domain, &domain) {
+    let identity_domain = a_labels(identity_domain, 2).ok_or(PermFail::Syntax)?;
+    if !is_within(&identity_domain, &domain) {
         return Err(PermFail::DomainMismatch);
     }
-    let identity_domain = identity_domain.to_ascii_lowercase();
     result.identity = Some(identity);
 
     let length = tag("l").map(|l| number(l, 76)).transpose()?;

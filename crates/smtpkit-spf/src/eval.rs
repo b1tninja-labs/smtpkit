@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
-use smtpkit_lookup::{Lookup, LookupError};
+use smtpkit_lookup::{Lookup, LookupError, ascii_form};
 
 use crate::macros::{Values, expand_domain, expand_explanation, uses};
 use crate::record::{self, Hosts, Mechanism, Record};
@@ -65,6 +65,15 @@ pub(crate) fn run<L: Lookup + ?Sized>(
     domain: &str,
     sender: &str,
 ) -> Outcome {
+    // Every U-label is an A-label before it is looked up or expanded by a macro (RFC 8616 §4). The local-part
+    // stays as it is.
+    let domain = ascii_form(domain);
+    let domain: &str = &domain;
+    let helo = ascii_form(client.helo);
+    let client = &Client {
+        helo: &helo,
+        ..*client
+    };
     // A name that cannot be looked up is "none" whatever else is wrong (§4.3).
     if !is_checkable(domain) {
         return Outcome::plain(SpfResult::None);
@@ -73,6 +82,8 @@ pub(crate) fn run<L: Lookup + ?Sized>(
         return Outcome::error(Problem::SenderTooLong);
     }
     let (local, sender_domain) = sender.rsplit_once('@').unwrap_or(("", sender));
+    let sender_domain = ascii_form(sender_domain);
+    let sender_domain: &str = &sender_domain;
     let mut check = Check {
         lookup,
         client,

@@ -90,11 +90,7 @@ fn mail_host_arc_seal() {
     unimplemented!();
 }
 
-#[test]
-#[ignore = "mail.eai"]
-fn mail_eai() {
-    unimplemented!();
-}
+// mail.eai: built, see ROADMAP.md.
 
 #[test]
 #[ignore = "mail.mtasts"]

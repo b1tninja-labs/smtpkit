@@ -4,10 +4,11 @@
 //! [`check_helo`] and [`check_mail_from`] check the two identities of an SMTP session; §2.3 recommends doing both, in
 //! that order. [`check_host`] is the function of §4 itself.
 //!
+//! Internationalized domain names may be given as U-labels or A-labels: they are converted before anything is looked
+//! up or expanded (RFC 8616 §4).
+//!
 //! # What the caller has to do
 //!
-//! - Give internationalized domain names as A-labels (RFC 8616 §4). A domain that is not ASCII gives
-//!   [`SpfResult::None`].
 //! - Bound the time of a check (§4.6.4 allows for no less than 20 seconds) in the [`Lookup`], which can answer
 //!   [`LookupError::Temporary`](smtpkit_lookup::LookupError::Temporary) once it has run out. There is no clock here.
 //! - Treat the explanation of a fail as text written by a third party (§11.5).

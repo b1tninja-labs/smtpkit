@@ -65,10 +65,13 @@ does not soften DMARC. The checks are libraries with no I/O:
 
 | Crate | What it does | Not yet |
 |---|---|---|
-| `smtpkit-spf` | SPF evaluation (RFC 7208) | internationalized domains must already be A-labels |
+| `smtpkit-spf` | SPF evaluation (RFC 7208) | |
 | `smtpkit-dkim` | DKIM verification with `rsa-sha256` and `ed25519-sha256`, signing with `rsa-sha256` | Ed25519 signing; RSA signing has no blinding |
 | `smtpkit-dkim`, `arc` | ARC validation and sealing (RFC 8617, experimental) | the server seals nothing; untried against other implementations |
-| `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports; full IDNA normalization |
+| `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | reports |
+
+All three take internationalized domain names (RFC 8616): U-labels are lower-cased and Punycode-encoded before they
+are looked up or compared, without the IDNA2008 validity tests, which need the Unicode tables.
 
 They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
 `dnskit`, from resolvers you name, using dnskit's stub resolver for retries and the memory of failures; it does not validate

@@ -1,7 +1,7 @@
 //! Signer actions (RFC 6376 section 5).
 
 use crate::message::{Canonicalization, Message, MessageError, is_field_name};
-use crate::verify::{VerifyOptions, is_domain, is_within};
+use crate::verify::{VerifyOptions, a_labels, is_domain, is_within};
 use crate::{MAX_KEY_BITS, MAX_SIGNED_NAMES, MIN_KEY_BITS};
 use alloc::format;
 use alloc::string::String;
@@ -54,7 +54,8 @@ pub const DEFAULT_OVERSIGNED_FIELDS: &[&str] = &[
 /// What [`sign`] puts in the signature. The body is always signed whole: no `l=` is written (section 8.2).
 #[derive(Clone, Debug)]
 pub struct SignOptions<'a> {
-    /// `d=`: the signing domain, in A-labels.
+    /// `d=`: the signing domain, in A-labels; U-labels, which RFC 8616 section 5 prefers there, are for a message
+    /// with internationalized header fields, and are written as given.
     pub domain: &'a str,
     /// `s=`: the selector.
     pub selector: &'a str,
@@ -219,7 +220,7 @@ fn encode_identity(identity: &str, domain: &str) -> Result<String, SignError> {
         || !identity.is_ascii()
         || identity.bytes().any(|b| b.is_ascii_control())
         || !is_domain(at_domain, 2)
-        || !is_within(at_domain, domain)
+        || !is_within(at_domain, &smtpkit_lookup::ascii_form(domain))
     {
         return Err(SignError::Identity);
     }
@@ -283,9 +284,7 @@ pub(crate) fn check_signer(
     expiration: Option<u64>,
     key: &RsaPrivateKey,
 ) -> Result<(), SignError> {
-    if !is_domain(domain, 2) {
-        return Err(SignError::Domain);
-    }
+    let domain = a_labels(domain, 2).ok_or(SignError::Domain)?;
     let query = selector.len() + "._domainkey.".len() + domain.len();
     if !is_domain(selector, 1) || query > 253 {
         return Err(SignError::Selector);

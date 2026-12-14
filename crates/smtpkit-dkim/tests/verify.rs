@@ -266,10 +266,21 @@ fn required_tags_and_syntax() {
     fails(&with("c=simple/"), PermFail::UnsupportedCanonicalization);
     fails(&with("q=http/get"), PermFail::UnsupportedQueryMethod);
     assert_eq!(verdict(&with("q=x/y : dns/txt")), Verdict::Pass);
+    // No key is published for the A-label of a U-label `d=`.
     fails(
         &message(&tags().replace("d=example.com", "d=ex\u{e4}mple.com")),
-        PermFail::UnsupportedIdn,
+        PermFail::NoKey,
     );
+    for bad in [
+        "d=ex\u{3002}com",
+        "d=ex\u{e4}mple.com.",
+        "d=ex\u{e4} mple.com",
+    ] {
+        fails(
+            &message(&tags().replace("d=example.com", bad)),
+            PermFail::Syntax,
+        );
+    }
     fails(&with("l=+1"), PermFail::Syntax);
     fails(&with("t=1234567890123"), PermFail::Syntax);
     fails(

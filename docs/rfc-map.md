@@ -60,6 +60,16 @@ validation of §4.2.1 (DNSSEC or MTA-STS) does not arise, and with one host and 
 TLS failure ends the message. Not followed: §4.2.2, for `TLS-Required: No`, would send without TLS where TLS cannot be
 had; the relay never does (`docs/config.md`). The header field is otherwise passed on unread.
 
+## Read for internationalized domain names
+
+RFC 8616 §3 to §6 and RFC 5891 §5. A U-label becomes an A-label before a lookup or a comparison (SPF, DKIM `d=`, `s=`
+and `i=`, DMARC, ARC, `Authentication-Results`); a DKIM hash is over the header as written; a term that would expand a
+non-ASCII local-part matches nothing. **Not done:** the tests of RFC 5891 §5.4 (NFC, disallowed and unassigned code
+points, context and bidi rules), which it requires before a lookup and which need the Unicode tables; only case is
+mapped, and `--` in the third and fourth place and the other full stops are refused. A string that is no U-label is
+looked up under a name that should not exist, which a wildcard zone would still answer. The signer writes `d=` in
+whichever form it is given; the server's configuration gives A-labels, which RFC 8616 §5 allows but does not prefer.
+
 ## Read for chunking
 
 RFC 3030 §2 and §3 (erratum 349 is in §4), RFC 2033 §4.3, RFC 3463 §3.7. A refused chunk is read and discarded before
@@ -116,7 +126,7 @@ flush between slow deliveries; it listens on loopback only, stricter than the "S
 | RFC | For | Sections read | Errata that changed the code |
 |---|---|---|---|
 | 7208 | `smtpkit-spf` | §2 to §8, §11, §12, appendix A | 4001, 4453 (held), 6216, 4751 (reported) |
-| 8616 | `smtpkit-spf`, `smtpkit-dkim` | §4, §5 | |
+| 8616 | `smtpkit-spf`, `smtpkit-dkim`, `smtpkit-dmarc`, `smtpkit-lookup` | §3 to §6 | none on file |
 | 6376 | `smtpkit-dkim` | §2.8, §2.11, §3, §5.3 to §5.6, §6, §8 | 5252, 8998, 5070, 5839, 3017 (held) |
 | 8301 | `smtpkit-dkim` | §3 | |
 | 8463 | `smtpkit-dkim` | §3 to §6, appendix A | |

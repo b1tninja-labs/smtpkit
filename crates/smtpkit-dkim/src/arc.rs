@@ -19,7 +19,7 @@
 //!
 //! The instance tag comes first in all three fields, as the grammar has it. A message signature whose `l=` leaves part
 //! of the body unsigned does not verify, and one whose `h=` names an ARC field does not either. `d=` and `s=` in
-//! U-label form, which section 4.1.4 allows, are not converted and do not verify.
+//! U-label form, which section 4.1.4 allows, are looked up as A-labels and hashed as written.
 
 mod seal;
 

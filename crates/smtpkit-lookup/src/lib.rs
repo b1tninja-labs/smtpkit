@@ -8,6 +8,10 @@
 
 extern crate alloc;
 
+mod idna;
+
+pub use idna::{ascii_form, to_ascii};
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

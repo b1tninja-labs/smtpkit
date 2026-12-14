@@ -58,7 +58,6 @@ fn helo_that_is_not_a_multi_label_domain_is_none() {
         "a..example.com",
         ".example.com",
         "exa mple.com",
-        "b\u{fc}cher.example",
         "",
     ] {
         let mut dns = zone(&[(helo, "v=spf1 -all")]);
@@ -750,4 +749,42 @@ fn no_record_panics() {
         let mut dns = zone(&[("example.com", &record[..end])]);
         check(&mut dns, "2001:db8::1");
     }
+}
+
+/// RFC 8616 section 4: U-labels become A-labels for the first lookup and in macro expansion, and a term that would
+/// expand a non-ASCII local-part matches nothing.
+#[test]
+fn internationalized_domains_are_evaluated_as_a_labels() {
+    let mut dns = MemoryLookup::default();
+    dns.add_txt(
+        "xn--bcher-kva.example",
+        "v=spf1 exists:%{l}.local.example exists:%{o}.%{h}.of.example -all",
+    );
+    let both = "xn--bcher-kva.example.xn--mller-kva.example.of.example";
+    dns.add_ipv4(both, "192.0.2.1".parse().unwrap());
+    dns.add_ipv4("joe.local.example", "192.0.2.1".parse().unwrap());
+    let client = Client::new("192.0.2.3".parse().unwrap(), "m\u{fc}ller.example");
+
+    for sender in [
+        "j\u{fc}rgen@b\u{fc}cher.example",
+        "j\u{fc}rgen@B\u{dc}CHER.example",
+        "j\u{fc}rgen@xn--bcher-kva.example",
+    ] {
+        dns.asked.clear();
+        assert_eq!(
+            check_mail_from(&mut dns, &client, sender).result,
+            SpfResult::Pass,
+            "{sender}"
+        );
+        assert!(format!("{:?}", dns.asked).is_ascii(), "{:?}", dns.asked);
+    }
+    assert_eq!(
+        check_mail_from(&mut dns, &client, "joe@b\u{fc}cher.example").result,
+        SpfResult::Pass
+    );
+    // What is not a name even so is "none".
+    assert_eq!(
+        check_mail_from(&mut dns, &client, "a@b\u{fc}cher\u{3002}example").result,
+        SpfResult::None
+    );
 }

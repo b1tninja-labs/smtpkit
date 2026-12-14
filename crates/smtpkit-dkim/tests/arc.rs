@@ -652,11 +652,7 @@ fn tags_that_arc_forbids_fail() {
     for (from, to, reason) in [
         ("rsa-sha256", "rsa-sha1", PermFail::Sha1),
         ("rsa-sha256", "rsa-sha512", PermFail::UnsupportedAlgorithm),
-        (
-            "d=d1.example",
-            "d=b\u{fc}cher.example",
-            PermFail::UnsupportedIdn,
-        ),
+        ("d=d1.example", "d=b\u{fc}cher.example", PermFail::NoKey),
         ("s=sel;", "", PermFail::MissingTag),
     ] {
         assert_eq!(
