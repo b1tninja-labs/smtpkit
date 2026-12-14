@@ -12,8 +12,8 @@ publish = false
 smtpkit = { path = "../smtpkit", version = "0.1.0" }
 # The smarthost's certificate: a path to a trust anchor and the host name, with tlskit checking the signatures.
 certpath = { path = "../../../certpath", version = "0.1.0" }
-# Its CRLs and OCSP answers: fetched over plain HTTP with bounds and an address rule.
-certpath-fetch = { path = "../../../certpath/extras/certpath-fetch", version = "0.1.0" }
+# Its CRLs and OCSP answers, fetched over plain HTTP with bounds and an address rule; MTA-STS policies over HTTPS.
+certpath-fetch = { path = "../../../certpath/extras/certpath-fetch", version = "0.1.0", features = ["https"] }
 certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
 mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
 # Reads the DKIM signing keys: tlskit-pki's loader gives a key of another cryptokit build.
@@ -27,6 +27,8 @@ smtpkit-dmarc-report = { path = "../smtpkit-dmarc-report", version = "0.1.0" }
 # Feedback reports about what was sent.
 smtpkit-feedback = { path = "../smtpkit-feedback", version = "0.1.0" }
 smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
+# The sender's side of MTA-STS.
+smtpkit-mtasts = { path = "../smtpkit-mtasts", version = "0.1.0" }
 smtpkit-resolver = { path = "../smtpkit-resolver", version = "0.1.0" }
 smtpkit-spf = { path = "../smtpkit-spf", version = "0.1.0" }
 tlskit = { path = "../../../tlskit", version = "0.2.0" }

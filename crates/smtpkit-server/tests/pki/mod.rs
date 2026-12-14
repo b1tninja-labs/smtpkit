@@ -4,6 +4,8 @@
 //! The authority signs with the throwaway DKIM key; the certificate it issues carries the public key of the relay
 //! test certificate, whose private key the smarthost already has. Nothing here is trusted outside these tests.
 
+#![allow(dead_code)] // Each test binary uses its own part.
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -152,6 +154,47 @@ fn leaf_spki() -> Vec<u8> {
     der[at..at + 91].to_vec()
 }
 
+/// The authority's own certificate.
+fn authority_certificate(key: &RsaPrivateKey) -> Vec<u8> {
+    let public = std::fs::read_to_string(data("throwaway-dkim-key.pub")).unwrap();
+    let authority_spki = base64_decode(public.trim().as_bytes()).unwrap();
+    certificate(
+        "smtpkit test authority",
+        &authority_spki,
+        1,
+        &[
+            extension(19, true, &seq(&[&tlv(0x01, &[&[0xff]])])),
+            // keyCertSign and cRLSign.
+            extension(15, true, &tlv(0x03, &[&[1, 0x06]])),
+        ],
+        key,
+    )
+}
+
+/// The authority, in PEM.
+pub fn authority() -> String {
+    pem(&authority_certificate(&authority_key()))
+}
+
+/// A certificate of the authority for `names`, over the key of the relay test certificate; it names no CRL.
+pub fn issue(names: &[&str]) -> String {
+    let server_auth = oid(&[0x2b, 6, 1, 5, 5, 7, 3, 1]);
+    let names: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| tlv(0x82, &[name.as_bytes()]))
+        .collect();
+    pem(&certificate(
+        "smtpkit test host",
+        &leaf_spki(),
+        SERIAL + 1,
+        &[
+            extension(17, false, &seq(&[&names.concat()])),
+            extension(37, false, &seq(&[&server_auth])),
+        ],
+        &authority_key(),
+    ))
+}
+
 /// The authority, its certificate for the smarthost at 127.0.0.1, and the server of its CRL.
 pub struct Authority {
     pub anchor: String,
@@ -166,19 +209,7 @@ impl Authority {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let uri = format!("http://{}/ca.crl", listener.local_addr().unwrap());
 
-        let public = std::fs::read_to_string(data("throwaway-dkim-key.pub")).unwrap();
-        let authority_spki = base64_decode(public.trim().as_bytes()).unwrap();
-        let anchor = certificate(
-            "smtpkit test authority",
-            &authority_spki,
-            1,
-            &[
-                extension(19, true, &seq(&[&tlv(0x01, &[&[0xff]])])),
-                // keyCertSign and cRLSign.
-                extension(15, true, &tlv(0x03, &[&[1, 0x06]])),
-            ],
-            &key,
-        );
+        let anchor = authority_certificate(&key);
         let server_auth = oid(&[0x2b, 6, 1, 5, 5, 7, 3, 1]);
         let point = tlv(0xa0, &[&tlv(0xa0, &[&tlv(0x86, &[uri.as_bytes()])])]);
         let leaf = certificate(

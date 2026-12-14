@@ -1,0 +1,342 @@
+//! MTA-STS (RFC 8461) as direct delivery applies it: the record from the DNS, the policy over HTTPS with a verified
+//! certificate, and the policies kept.
+//!
+//! The record is asked for at every attempt and the policy fetched when its `id` is new or it is a day old. A fetched
+//! policy is kept in memory and in the queue directory for its `max_age`, so that a restart, or somebody who can stop
+//! the next fetch, does not take it away (§3.3). A domain without one, or whose policy cannot be had and was never
+//! had, is delivered to as if it had none, as §3.3 requires.
+//!
+//! The policy host's name is built from a stranger's domain, so it is resolved by the configured resolvers, connected
+//! to only at addresses delivery may use, never redirected, and read up to 64 KiB.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use certpath_fetch::http::{Client, Config, Limits, Redirects, Request, Resolver};
+use certpath_fetch::https::TlskitConnector;
+use certpath_fetch::url::Url;
+use smtpkit_lookup::Lookup;
+use smtpkit_mtasts::{
+    CachedPolicy, MAX_POLICY, Mode, Policy, RETRY_FETCH_AFTER, Step, discover, next_step,
+    policy_url, record_name,
+};
+use smtpkit_resolver::StubResolver;
+
+use crate::revocation::{Checker, Finding};
+use crate::verify::{Anchors, Judged, Verifier};
+
+/// The most policies kept, and the most failed fetches remembered.
+const MAX_CACHED: usize = 1000;
+/// The longest file of a kept policy that is read.
+const MAX_FILE: u64 = 2 * MAX_POLICY as u64;
+/// The suggested limit on one fetch (§3.3).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest wait for one address, read or write of a fetch.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What applies to a delivery to a domain.
+pub(crate) enum Applied {
+    /// This policy, in mode `enforce` or `testing`. `asked` says that the record was asked for and answered now,
+    /// without which nothing may be given up on because of the policy (§5).
+    Policy { policy: Box<Policy>, asked: bool },
+    /// The domain has none.
+    Nothing,
+    /// Whether it has one could not be found out.
+    Unknown,
+}
+
+#[derive(Default)]
+struct State {
+    policies: HashMap<String, CachedPolicy>,
+    /// The `id` a fetch failed for, and until when the policy host is left alone.
+    failed: HashMap<String, (String, Instant)>,
+}
+
+/// Where policies come from and are kept.
+pub(crate) struct Sts {
+    anchors: Anchors,
+    /// The port of the policy host: 443, unless the settings say otherwise.
+    port: u16,
+    /// Addresses that are not public may be connected to.
+    private: bool,
+    directory: PathBuf,
+    state: Mutex<State>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Addresses from the configured resolvers, never from the system's.
+struct Addresses {
+    dns: StubResolver,
+    port: u16,
+}
+
+impl Resolver for Addresses {
+    fn resolve(&self, host: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
+        let mut dns = self.dns.clone();
+        let v6 = dns.ipv6(host).unwrap_or_default();
+        let v4 = dns.ipv4(host).unwrap_or_default();
+        let all: Vec<SocketAddr> = v6
+            .into_iter()
+            .map(IpAddr::from)
+            .chain(v4.into_iter().map(IpAddr::from))
+            .take(8)
+            .map(|ip| SocketAddr::new(ip, self.port))
+            .collect();
+        if all.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(all)
+    }
+}
+
+/// The name of the file a domain's policy is kept in: a digest, so that no name from outside is made into a path.
+fn file_name(domain: &str) -> String {
+    let digest = cryptokit::sha2::sha256(domain.as_bytes());
+    digest.iter().fold(String::new(), |mut name, b| {
+        // Writing to a `String` cannot fail.
+        let _ = write!(name, "{b:02x}");
+        name
+    })
+}
+
+/// The domain, the record's `id`, the time of the fetch, then the lines of the policy.
+fn read_policy(text: &str) -> Option<(String, CachedPolicy)> {
+    let mut parts = text.splitn(4, '\n');
+    let domain = parts.next()?.to_owned();
+    let id = parts.next()?.to_owned();
+    let fetched = parts.next()?.parse().ok()?;
+    let policy = Policy::parse(parts.next()?.as_bytes()).ok()?;
+    let cached = CachedPolicy {
+        policy,
+        id,
+        fetched,
+    };
+    Some((domain, cached))
+}
+
+impl Sts {
+    /// Read what is kept in `directory`, creating it when absent and dropping what has expired.
+    pub(crate) fn open(
+        anchors: Anchors,
+        port: u16,
+        private: bool,
+        directory: PathBuf,
+    ) -> Result<Self, String> {
+        let wrong = |e: io::Error| format!("{}: {e}", directory.display());
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&directory).map_err(wrong)?;
+        let mut state = State::default();
+        for entry in fs::read_dir(&directory).map_err(wrong)? {
+            let path = entry.map_err(wrong)?.path();
+            let mut text = String::new();
+            let read = fs::File::open(&path)
+                .and_then(|f| f.take(MAX_FILE).read_to_string(&mut text))
+                .is_ok();
+            let kept = read
+                .then(|| read_policy(&text))
+                .flatten()
+                .filter(|(_, c)| c.is_valid(now()));
+            match kept {
+                Some((domain, cached)) if state.policies.len() < MAX_CACHED => {
+                    state.policies.insert(domain, cached);
+                }
+                // Expired, cut short or not this program's.
+                _ => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        Ok(Self {
+            anchors,
+            port,
+            private,
+            directory,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // Maps: whole after a panic elsewhere.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The policy that applies to mail for `domain` now.
+    pub(crate) fn applied(
+        &self,
+        dns: &mut StubResolver,
+        revocation: &Checker,
+        domain: &str,
+    ) -> Applied {
+        if record_name(domain).is_none() {
+            return Applied::Nothing;
+        }
+        let now = now();
+        let cached = self.state().policies.get(domain).cloned();
+        let discovered = discover(dns, domain);
+        let asked = discovered.is_ok();
+        let record = discovered.unwrap_or(None);
+        let apply = |cached: &CachedPolicy| {
+            if cached.policy.mode == Mode::None {
+                Applied::Nothing
+            } else {
+                Applied::Policy {
+                    policy: Box::new(cached.policy.clone()),
+                    asked,
+                }
+            }
+        };
+        match next_step(cached.as_ref(), record.as_ref(), now) {
+            Step::Apply(cached) => apply(cached),
+            Step::NoPolicy if asked => Applied::Nothing,
+            Step::NoPolicy => Applied::Unknown,
+            Step::Fetch { fallback } => {
+                // A fetch is chosen only where there is a record.
+                let id = record.as_ref().map_or("", |r| r.id.as_str());
+                let lately = self
+                    .state()
+                    .failed
+                    .get(domain)
+                    .is_some_and(|(failed, until)| failed == id && Instant::now() < *until);
+                let fetched = if lately {
+                    None
+                } else {
+                    match self.fetch(dns, revocation, domain) {
+                        Ok(policy) => Some(CachedPolicy {
+                            policy,
+                            id: id.to_owned(),
+                            fetched: now,
+                        }),
+                        Err(why) => {
+                            eprintln!("MTA-STS policy of {domain}: {why}");
+                            self.remember_failure(domain, id);
+                            None
+                        }
+                    }
+                };
+                match fetched {
+                    Some(new) => {
+                        let applied = apply(&new);
+                        self.keep(domain, new);
+                        applied
+                    }
+                    None => fallback.map_or(Applied::Unknown, apply),
+                }
+            }
+        }
+    }
+
+    fn remember_failure(&self, domain: &str, id: &str) {
+        let mut state = self.state();
+        let now = Instant::now();
+        state.failed.retain(|_, (_, until)| now < *until);
+        if state.failed.len() < MAX_CACHED {
+            let until = now + Duration::from_secs(RETRY_FETCH_AFTER);
+            state
+                .failed
+                .insert(domain.to_owned(), (id.to_owned(), until));
+        }
+    }
+
+    fn keep(&self, domain: &str, cached: CachedPolicy) {
+        let text = format!(
+            "{domain}\n{}\n{}\n{}\n",
+            cached.id,
+            cached.fetched,
+            cached.policy.lines.join("\n")
+        );
+        let mut state = self.state();
+        state.failed.remove(domain);
+        if state.policies.len() >= MAX_CACHED && !state.policies.contains_key(domain) {
+            // Room is made by the one that would expire first.
+            let first = state
+                .policies
+                .iter()
+                .min_by_key(|(_, c)| c.fetched + u64::from(c.policy.max_age))
+                .map(|(domain, _)| domain.clone());
+            if let Some(first) = first {
+                state.policies.remove(&first);
+                let _ = fs::remove_file(self.directory.join(file_name(&first)));
+            }
+        }
+        state.policies.insert(domain.to_owned(), cached);
+        // Written under the lock, so that two writers of one domain do not interleave.
+        let path = self.directory.join(file_name(domain));
+        let temporary = path.with_extension("tmp");
+        let written = fs::File::create(&temporary)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| fs::rename(&temporary, &path));
+        if let Err(e) = written {
+            eprintln!("the MTA-STS policy of {domain} is not kept past a restart: {e}");
+        }
+    }
+
+    /// One `GET` of the policy (§3.3).
+    fn fetch(
+        &self,
+        dns: &StubResolver,
+        revocation: &Checker,
+        domain: &str,
+    ) -> Result<Policy, String> {
+        let url = policy_url(domain).ok_or("not a domain name")?;
+        let url = Url::parse(&url).map_err(|_| "not a usable URL")?;
+        let config = Config {
+            limits: Limits {
+                max_body: MAX_POLICY + 1,
+                max_redirects: 0,
+                connect_timeout: STEP_TIMEOUT,
+                io_timeout: STEP_TIMEOUT,
+                total_timeout: FETCH_TIMEOUT,
+                ..Limits::default()
+            },
+            redirects: Redirects::Refuse,
+            allow_non_global: self.private,
+            user_agent: "smtpkit".into(),
+        };
+        let judged = Judged::default();
+        let (anchors, kept) = (self.anchors.clone(), Arc::clone(&judged));
+        let private = self.private;
+        let client = Client::new(config)
+            .with_resolver(Box::new(Addresses {
+                dns: dns.clone(),
+                port: self.port,
+            }))
+            .with_address_filter(Box::new(move |ip| crate::direct::permitted(ip, private)))
+            .with_tls(Box::new(TlskitConnector::new(move |host: &str| {
+                Verifier::new(anchors.clone(), host, Arc::clone(&kept), false)
+            })));
+        let response = client
+            .send(&Request::get(&url, "text/plain"))
+            .map_err(|e| e.to_string())?;
+        // Before the answer is believed.
+        let accepted = judged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .and_then(Result::ok)
+            .ok_or("the certificate was not judged")?;
+        if revocation.check(&accepted) != Finding::Good {
+            return Err(
+                "the certificate is revoked, or its status could not be established".into(),
+            );
+        }
+        Policy::from_response(
+            response.status,
+            response.header("content-type"),
+            &response.body,
+        )
+        .map_err(|e| e.to_string())
+    }
+}

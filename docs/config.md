@@ -163,11 +163,36 @@ attempt in clear text on a new connection. So this protects against nobody who c
 message is encrypted when the other side and the path allow it, no more.
 
 **`REQUIRETLS`** (RFC 8689) needs the server's certificate to verify against `relay-ca` for the exchanger's name, and
-the server to offer the extension; nothing is sent otherwise, in clear least of all. It also needs the `MX` answer to
-be validated. This server cannot validate one, so **a message that requires TLS is delivered only to a domain without
-`MX` records**, and is reported with `5.7.30` for any other.
+the server to offer the extension; nothing is sent otherwise, in clear least of all. Where the domain has `MX`
+records it also needs an MTA-STS policy that names the exchanger (below), since the `MX` answer itself is not
+validated: without `mta-sts on`, or for a domain without a policy, such a message is reported with `5.7.30`.
 
 Revocation (below) is asked about for a certificate that has to be verified, not for opportunistic TLS.
+
+### MTA-STS
+
+```text
+mta-sts on
+```
+
+With `mta-sts on`, the policy a recipient domain publishes (RFC 8461) is honoured. **It is off unless this line is
+there.** The `_mta-sts` record is asked for at each attempt, and the policy fetched from
+`https://mta-sts.<domain>/.well-known/mta-sts.txt` when its `id` is new or the policy kept is a day old.
+
+- Under `mode: enforce` mail goes only to exchangers the policy names, inside TLS, with a certificate that verifies
+  against `relay-ca` for the exchanger's name. Otherwise the next exchanger is tried, and when none will do the
+  message waits and is reported when `relay-expire` has passed. It is never sent in clear.
+- Under `mode: testing` delivery is as without a policy. `mode: none` removes one.
+- The policy host's certificate has to verify against `relay-ca` too, and `relay-revocation` applies to it: put the
+  public authorities there, the system's bundle for instance. No redirect is followed, at most 64 KiB is read, a fetch
+  takes at most a minute, and it goes only to addresses delivery may use (`direct-private`).
+- A domain whose policy cannot be had, and never was, is delivered to as if it had none, as RFC 8461 section 3.3
+  requires: the first contact with a domain can be kept from learning of its policy.
+- Policies are kept for their `max_age` in `mta-sts` under the queue directory, at most 1000 of them, so that a restart
+  does not forget them. They are refreshed only while mail is being sent to the domain.
+- `mta-sts-port` is the policy host's port, 443. It is there for tests and closed networks; the public internet uses 443.
+
+Mail through a smarthost needs no policy: the smarthost is always verified against `relay-ca` for `relay-host`.
 
 ## LMTP
 
@@ -470,6 +495,8 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `direct` | `on` or `off`: deliver to each domain's mail exchangers | once; needs a submission listener, `resolver`, `relay-ca` and `queue`, and no `relay-host` | `off` |
 | `direct-private` | `on` or `off`: deliver to addresses that are not public too | once, with `direct on` | `off` |
 | `direct-address` | an IP address this host is reached at | at most 16, with `direct on` | none |
+| `mta-sts` | `on` or `off`: honour MTA-STS policies | once, with `direct on` | `off` |
+| `mta-sts-port` | 1 to 65535: the port of policy hosts | once, with `mta-sts on` | 443 |
 | `relay-port` | 1 to 65535 | once | 587, or 465 with implicit TLS; 25 with `direct on` |
 | `relay-tls` | `starttls` or `implicit` | once | `starttls` |
 | `relay-ca` | PEM file of the trusted authorities, the rest of the line | once, with `relay-host` or `direct on` | |

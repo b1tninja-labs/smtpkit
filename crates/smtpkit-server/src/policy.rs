@@ -181,6 +181,8 @@ pub struct DirectSettings {
     pub private: bool,
     /// Further addresses this host is reached at, for telling that an exchanger is this host.
     pub own: Vec<IpAddr>,
+    /// MTA-STS policies (RFC 8461) are honoured, fetched from this port.
+    pub mta_sts: Option<u16>,
 }
 
 /// The local addresses, and the account each delivers to.
@@ -340,6 +342,8 @@ struct RelayDraft {
     direct: Option<bool>,
     direct_private: Option<bool>,
     own: Vec<IpAddr>,
+    mta_sts: Option<bool>,
+    mta_sts_port: Option<u16>,
 }
 
 fn switch(value: &str) -> Result<bool, Problem> {
@@ -384,6 +388,8 @@ impl RelayDraft {
             "relay-revocation-private" => self.revocation_private = Some(switch(value)?),
             "direct" => self.direct = Some(switch(value)?),
             "direct-private" => self.direct_private = Some(switch(value)?),
+            "mta-sts" => self.mta_sts = Some(switch(value)?),
+            "mta-sts-port" => self.mta_sts_port = Some(integer(value, 1, 65535)?),
             "direct-address" => {
                 let address: IpAddr = value.parse().map_err(|_| Problem::BadValue)?;
                 if self.own.contains(&address) {
@@ -402,8 +408,16 @@ impl RelayDraft {
     /// `None` when nothing is to be sent on.
     fn finish(self, resolvers: &[SocketAddr]) -> Result<Option<RelaySettings>, Problem> {
         let direct = self.direct == Some(true);
-        if !direct && (self.direct_private.is_some() || !self.own.is_empty()) {
+        let belongs_to_direct = self.direct_private.is_some()
+            || !self.own.is_empty()
+            || self.mta_sts.is_some()
+            || self.mta_sts_port.is_some();
+        if !direct && belongs_to_direct {
             return Err(Problem::Missing("direct"));
+        }
+        let mta_sts = (self.mta_sts == Some(true)).then(|| self.mta_sts_port.unwrap_or(443));
+        if mta_sts.is_none() && self.mta_sts_port.is_some() {
+            return Err(Problem::Missing("mta-sts"));
         }
         let unused = self.port.is_none()
             && self.implicit_tls.is_none()
@@ -427,6 +441,7 @@ impl RelayDraft {
                 resolvers: resolvers.to_vec(),
                 private: self.direct_private.unwrap_or(false),
                 own: self.own,
+                mta_sts,
             })
         } else {
             let Some(host) = self.host else {
@@ -575,7 +590,9 @@ impl Draft {
                     _ => return Err(Problem::BadValue),
                 });
             }
-            "queue" | "direct" | "direct-private" => self.relay.line(key, value)?,
+            "queue" | "direct" | "direct-private" | "mta-sts" | "mta-sts-port" => {
+                self.relay.line(key, value)?;
+            }
             _ if key.starts_with("relay-") => self.relay.line(key, value)?,
             "max-tracked-peers" => limits.max_tracked_peers = integer(value, 1, MAX_TRACKED_PEERS)?,
             "window" => limits.window = seconds(value, 1)?,

@@ -164,7 +164,7 @@ Asked for by the owner on 2026-12-12. SPF (`smtpkit-spf`), DKIM with RSA (`smtpk
 made by another implementation has been tried against either. The server runs the checks on arriving mail when a
 `resolver` is configured (`docs/config.md`). Status of each RFC was read with `rfc_info`; for an open row a section
 number is where to start reading, and the text and errata are to be read before it is built. The libraries for MTA-STS,
-TLS reports, DMARC aggregate reports and reading feedback reports are built; the server uses none of them yet.
+TLS reports, DMARC aggregate reports and reading feedback reports are built; the server's use of each has its own row.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
@@ -188,8 +188,19 @@ TLS reports, DMARC aggregate reports and reading feedback reports are built; the
 | [ok] | `mail.host.arc`: the ARC result of arriving mail is recorded in `Authentication-Results` where checks are configured, and changes nothing about what DMARC refuses. | RFC 8617 §6, §7.2.1 (experimental) | `crates/smtpkit-server/tests/checks.rs::an_arc_chain_is_recorded_and_does_not_override_dmarc` |
 | [open] | `mail.host.arc.seal`: a message this host passes on is sealed with its assessment. It passes on submitted mail only: RFC 8617 §5 has an ARC Sealer seal what it sends onward and did not originate locally, and what an authenticated submitter hands in originates here and is not assessed, so nothing is sealed until received mail is sent on. | RFC 8617 §5, §5.1, §7.1 (experimental) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_host_arc_seal` |
 | [ok] | `mail.eai`: SPF, DKIM and DMARC use the right form of internationalized domain names: A-labels to look up and compare, the header's own form in a DKIM hash. U-labels are not validated against IDNA2008 (`docs/rfc-map.md`). | RFC 8616 §3 to §6 | `crates/smtpkit-server/src/checks.rs::mail_eai_is_checked_under_a_labels` |
-| [ok] | `mail.mtasts.policy`: MTA-STS records and policy files are read, a cached policy is chosen, MX names are matched and what a failed check means is decided, with no I/O; nothing fetches a policy or applies it to a delivery. | RFC 8461 §3, §4.1, §5 | `crates/smtpkit-mtasts/tests/mtasts.rs::the_example_policy_and_its_matching` |
-| [open] | `mail.mtasts`: a recipient domain's MTA-STS policy is honoured when sending. | RFC 8461 §3.3, §3.4, §4.2, §5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_mtasts` |
+| [ok] | `mail.mtasts.policy`: MTA-STS records and policy files are read, a cached policy is chosen, MX names are matched and what a failed check means is decided, with no I/O; the server fetches and applies them (`mail.mtasts`). | RFC 8461 §3, §4.1, §5 | `crates/smtpkit-mtasts/tests/mtasts.rs::the_example_policy_and_its_matching` |
+| [ok] | `mail.mtasts`: with `mta-sts on`, direct delivery fetches a recipient domain's policy over verified HTTPS, keeps it, and under `enforce` delivers only inside verified TLS. | RFC 8461 §3.3, §4.2, §5 | `crates/smtpkit-server/tests/mtasts.rs::an_enforced_policy_is_fetched_once_and_delivery_is_verified` |
+| [ok] | `mail.mtasts.enforce.tls`: under `enforce` an exchanger without TLS gets nothing and the message waits. | RFC 8461 §5 | `crates/smtpkit-server/tests/mtasts.rs::an_enforced_policy_keeps_mail_from_an_exchanger_without_tls` |
+| [ok] | `mail.mtasts.enforce.name`: nor does one the policy does not name. | RFC 8461 §4.1 | `crates/smtpkit-server/tests/mtasts.rs::an_enforced_policy_keeps_mail_from_an_exchanger_it_does_not_name` |
+| [ok] | `mail.mtasts.enforce.certificate`: nor one whose certificate does not verify. | RFC 8461 §4.2 | `crates/smtpkit-server/tests/mtasts.rs::an_enforced_policy_keeps_mail_from_a_certificate_that_does_not_verify` |
+| [ok] | `mail.mtasts.testing`: a `testing` policy holds nothing back. | RFC 8461 §5 | `crates/smtpkit-server/tests/mtasts.rs::a_testing_policy_holds_nothing_back` |
+| [ok] | `mail.mtasts.redirect`: a redirect is not followed, and a policy that cannot be had leaves delivery as without one. | RFC 8461 §3.3 | `crates/smtpkit-server/tests/mtasts.rs::a_redirect_is_not_followed` |
+| [ok] | `mail.mtasts.host`: a policy host that does not prove its name is not believed. | RFC 8461 §3.3 | `crates/smtpkit-server/tests/mtasts.rs::a_policy_from_a_host_with_another_name_is_not_believed` |
+| [ok] | `mail.mtasts.revocation`: nor is one whose certificate fails the revocation setting. | RFC 8461 §3.3; RFC 5280 §6.3 | `crates/smtpkit-server/tests/mtasts.rs::a_policy_hosts_revocation_is_asked_about` |
+| [ok] | `mail.mtasts.kept`: a kept policy applies after a restart when neither record nor policy can be had. | RFC 8461 §3.3, §5.1 | `crates/smtpkit-server/tests/mtasts.rs::a_kept_policy_applies_after_a_restart_when_it_can_no_longer_be_had` |
+| [ok] | `mail.mtasts.requiretls`: a policy that names the exchanger lets a message that requires TLS follow the `MX` record. | RFC 8689 §4.2.1; RFC 8461 §4.1 | `crates/smtpkit-server/tests/mtasts.rs::a_policy_vouches_for_the_exchanger_of_a_message_that_requires_tls` |
+| [ok] | `mail.mtasts.requiretls.name`: and one that does not name it ends such a message with `5.7.30`. | RFC 8689 §4.2.1 | `crates/smtpkit-server/tests/mtasts.rs::a_message_that_requires_tls_does_not_go_to_an_exchanger_the_policy_omits` |
+| [ok] | `mail.mtasts.settings`: `mta-sts` belongs to direct delivery. | docs/config.md | `crates/smtpkit-server/tests/mtasts.rs::mta_sts_belongs_to_direct_delivery` |
 | [open] | `mail.dane`: DANE TLSA records are honoured when sending, from validated DNSSEC answers only. | RFC 7672 (text read only in §1) | `crates/smtpkit/tests/roadmap_stubs.rs::mail_dane` |
 | [ok] | `mail.tlsrpt.report`: the `_smtp._tls` record is read, sessions are counted into the JSON report, and the report is compressed and composed as its message, with no I/O; nothing counts a real session, signs or sends. | RFC 8460 §3, §4, §5 | `crates/smtpkit-tlsrpt/tests/tlsrpt.rs::the_report_and_its_message` |
 | [open] | `mail.tlsrpt`: TLS failures when sending are reported to domains that ask. | RFC 8460 §3, §5.3 to §5.5 | `crates/smtpkit/tests/roadmap_stubs.rs::mail_tlsrpt` |

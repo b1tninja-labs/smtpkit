@@ -268,7 +268,10 @@ impl Relay {
                 let login = smarthost.credentials.as_ref().map(read_login).transpose()?;
                 Way::Smarthost(smarthost.clone(), login)
             }
-            Route::Direct(direct) => Way::Direct(Box::new(Direct::new(direct, settings.port)?)),
+            Route::Direct(direct) => {
+                let direct = Direct::new(direct, &settings, &anchors)?;
+                Way::Direct(Box::new(direct))
+            }
         };
         let queue = Queue::open(&settings.queue)
             .and_then(|q| q.sweep().map(|()| q))
@@ -635,6 +638,11 @@ impl Relay {
             .map_err(|e| e.to_string())?;
         eprintln!("reported {} recipient(s): {action:?}", recipients.len());
         Ok(())
+    }
+
+    /// How certificates that have to be verified are asked about.
+    pub(crate) fn revocation(&self) -> &Checker {
+        &self.revocation
     }
 
     /// Try to send to every recipient of `envelope`, all of which are for `destination`. `None` when told to stop.

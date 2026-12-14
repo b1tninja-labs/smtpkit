@@ -20,6 +20,8 @@ version = "0.1.0"
 dependencies = [
  "berkit",
  "certpath",
+ "tlskit",
+ "tlskit-io",
  "x509kit",
 ]
 
@@ -163,6 +165,7 @@ dependencies = [
  "smtpkit-dmarc-report",
  "smtpkit-feedback",
  "smtpkit-lookup",
+ "smtpkit-mtasts",
  "smtpkit-resolver",
  "smtpkit-spf",
  "tlskit",

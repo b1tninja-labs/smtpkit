@@ -19,6 +19,7 @@ mod seal;
 mod signing;
 mod spool;
 pub mod store;
+mod sts;
 pub mod tls;
 pub mod trace;
 mod unsubscribe;

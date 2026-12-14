@@ -48,9 +48,14 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 
 | RFC | Title | Status | Why not here |
 |---|---|---|---|
-| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; fetching over DNS and HTTPS and checking the certificate belong to a delivery agent, which then asks `Client` for `TlsPolicy::Required` |
+| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; `smtpkit-server` fetches over DNS and HTTPS, checks the certificates and asks `Client` for `TlsPolicy::Required` |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
 | 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; counting sessions, signing and sending belong to the delivery agent |
+
+## Read for MTA-STS when sending (2026-12-13)
+
+RFC 8461 §2 (with DANE), §3.3, §3.4, §4, §5, §5.1; errata as in the table. Not done: the proactive refresh of §3.3 for
+domains nothing is being sent to, and the failure reports of §6 (they belong to TLS reporting).
 
 ## Read for direct delivery (2026-12-13)
 

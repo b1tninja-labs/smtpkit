@@ -12,7 +12,10 @@
 //! **TLS is opportunistic** (RFC 7435): used where the exchanger offers it, whatever its certificate, and given up for
 //! one attempt in clear when the handshake fails. A message that requires TLS (RFC 8689) is held to it: a verified
 //! certificate for the exchanger's name and `REQUIRETLS` offered inside TLS, and an exchanger named by an `MX` record
-//! only when that record can be validated, which here it cannot.
+//! only when an MTA-STS policy names it too.
+//!
+//! **MTA-STS** (RFC 8461, `mta-sts on`): a domain whose policy is in `enforce` mode is delivered to only at the
+//! exchangers it names, inside TLS with a verified certificate; otherwise the message waits.
 //!
 //! Another address is tried when one cannot be connected to or does not let the server in. What a server says of the
 //! sender, a recipient or the message is its domain's answer, and once content has been sent no other server is
@@ -27,15 +30,18 @@ use std::time::{Duration, Instant};
 use smtpkit::ClientError;
 use smtpkit::Stage;
 use smtpkit_lookup::{Lookup, LookupError, ascii_form};
+use smtpkit_mtasts::Mode;
 use smtpkit_resolver::{Config, StubResolver};
 use tlskit::tls::Random;
 use tlskit_io::random::OsRandom;
 
-use crate::policy::DirectSettings;
+use crate::policy::{DirectSettings, RelaySettings};
 use crate::queue::Envelope;
 use crate::relay::{
     Attempt, CONNECT_TIMEOUT, Demand, Hop, NO_TLS, Relay, Site, Trouble, prepare, refused_whole,
 };
+use crate::sts::{Applied, Sts};
+use crate::verify::Anchors;
 
 /// The most `MX` records used, the most preferred ones.
 const MAX_EXCHANGERS: usize = 16;
@@ -54,6 +60,16 @@ pub(crate) struct Direct {
     private: bool,
     own: Vec<IpAddr>,
     port: u16,
+    sts: Option<Sts>,
+}
+
+/// Whether an address a stranger's DNS gave may be connected to; `private` allows those that are not public.
+pub(crate) fn permitted(address: IpAddr, private: bool) -> bool {
+    let address = address.to_canonical();
+    let nobody = address.is_unspecified()
+        || address.is_multicast()
+        || matches!(address, IpAddr::V4(v4) if v4.is_broadcast());
+    !nobody && (private || certpath_fetch::addr::is_global(address))
 }
 
 /// The exchangers of a domain, with their preferences, best first.
@@ -179,6 +195,7 @@ fn addresses(dns: &mut StubResolver, name: &str) -> Result<Vec<IpAddr>, LookupEr
 
 /// What the addresses tried so far came to.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent things learned, not a state.
 struct Failures {
     /// How many were connected to.
     tried: usize,
@@ -192,14 +209,26 @@ struct Failures {
     unanswered: bool,
     /// An exchanger has an address that may not be connected to.
     forbidden: bool,
+    /// An exchanger was passed over because the policy does not name it.
+    unlisted: bool,
+    /// The policy could not be asked about, so nothing is given up on because of it (RFC 8461 section 5).
+    unsettled: bool,
 }
 
 impl Failures {
     /// What becomes of the message when no server took or refused it.
     fn outcome(self, envelope: &Envelope, required: bool, implicit: bool) -> Attempt {
+        let may_fail = required && !self.unanswered && !self.unsettled;
         if self.tried == 0 {
-            return if self.unanswered {
+            let why = if self.unanswered {
                 Unroutable::NotNow("the addresses of the exchangers could not be looked up")
+            } else if self.unlisted && may_fail {
+                Unroutable::Never(
+                    NO_REQUIRETLS,
+                    "no exchanger is named by the domain's MTA-STS policy",
+                )
+            } else if self.unlisted {
+                Unroutable::NotNow("no exchanger is named by the domain's MTA-STS policy")
             } else if self.forbidden {
                 Unroutable::Never(
                     "5.4.4",
@@ -209,15 +238,13 @@ impl Failures {
                 Unroutable::Never("5.1.2", "the domain has neither MX nor address records")
             } else {
                 Unroutable::Never("5.4.4", "the domain's mail exchangers have no address")
-            }
-            .attempt(envelope);
+            };
+            return why.attempt(envelope);
         }
         let note = self.note.unwrap_or_default();
         match self.no_tls {
             // Every server that was reached would not give what the message requires.
-            Some(status) if required && !self.passing && !self.unanswered => {
-                Attempt::fail(envelope, status, &note)
-            }
+            Some(status) if may_fail && !self.passing => Attempt::fail(envelope, status, &note),
             _ => {
                 let mut attempt = Attempt::defer(envelope, note);
                 attempt.unreachable = !envelope.requiretls;
@@ -227,25 +254,44 @@ impl Failures {
     }
 }
 
+/// What becomes of a message that requires TLS when no policy is there to vouch for the exchangers.
+fn unvouched(policy: &Applied, envelope: &Envelope) -> Option<Attempt> {
+    match policy {
+        Applied::Policy { .. } => None,
+        Applied::Unknown => {
+            let why = "whether the domain has an MTA-STS policy could not be found out";
+            Some(Unroutable::NotNow(why).attempt(envelope))
+        }
+        Applied::Nothing => Some(Attempt::fail(
+            envelope,
+            NO_REQUIRETLS,
+            "the MX records of the domain cannot be validated, which REQUIRETLS needs",
+        )),
+    }
+}
+
 impl Direct {
-    pub(crate) fn new(settings: &DirectSettings, port: u16) -> Result<Self, String> {
+    pub(crate) fn new(
+        settings: &DirectSettings,
+        relay: &RelaySettings,
+        anchors: &Anchors,
+    ) -> Result<Self, String> {
         let resolver = StubResolver::new(Config::new(settings.resolvers.clone()))
             .map_err(|e| format!("resolver: {e}"))?;
+        let sts = settings
+            .mta_sts
+            .map(|port| {
+                let kept = relay.queue.join("mta-sts");
+                Sts::open(anchors.clone(), port, settings.private, kept)
+            })
+            .transpose()?;
         Ok(Self {
             resolver,
             private: settings.private,
             own: settings.own.clone(),
-            port,
+            port: relay.port,
+            sts,
         })
-    }
-
-    /// Whether an address a stranger's DNS gave may be connected to.
-    fn permitted(&self, address: IpAddr) -> bool {
-        let address = address.to_canonical();
-        let nobody = address.is_unspecified()
-            || address.is_multicast()
-            || matches!(address, IpAddr::V4(v4) if v4.is_broadcast());
-        !nobody && (self.private || certpath_fetch::addr::is_global(address))
     }
 
     /// Whether `address` is one this host is known by, on the port mail is sent to.
@@ -272,28 +318,45 @@ impl Direct {
             Ok(exchangers) => exchangers,
             Err(why) => return Some(why.attempt(envelope)),
         };
+        let policy = match &self.sts {
+            Some(sts) => sts.applied(&mut dns, relay.revocation(), domain),
+            None => Applied::Nothing,
+        };
         // A bounce is not held back (RFC 8689 section 4.2.1).
         let required = envelope.requiretls && envelope.from.is_some();
-        if required && !exchangers.implicit {
-            return Some(Attempt::fail(
-                envelope,
-                NO_REQUIRETLS,
-                "the MX records of the domain cannot be validated, which REQUIRETLS needs",
-            ));
+        // The MX answer is not validated, so a policy has to vouch for the name.
+        let vouched = required && !exchangers.implicit;
+        if let Some(attempt) = unvouched(&policy, envelope).filter(|_| vouched) {
+            return Some(attempt);
         }
+        let enforced = matches!(
+            &policy,
+            Applied::Policy { policy, .. } if policy.mode == Mode::Enforce
+        );
+        let rules = Rules {
+            domain,
+            policy: &policy,
+            listed_only: enforced || vouched,
+        };
         let job = Job {
             relay,
             site,
             envelope,
             content,
-            demand: if required {
+            demand: if required || enforced {
                 Demand::Verified
             } else {
                 Demand::Opportunistic
             },
             deadline,
         };
-        let mut failures = Failures::default();
+        let mut failures = Failures {
+            unsettled: matches!(
+                policy,
+                Applied::Unknown | Applied::Policy { asked: false, .. }
+            ),
+            ..Failures::default()
+        };
         'levels: for (level, records) in exchangers.list.chunk_by(|a, b| a.0 == b.0).enumerate() {
             let mut hosts = Vec::new();
             for (_, name) in records {
@@ -317,31 +380,60 @@ impl Direct {
                 break;
             }
             for (name, list) in hosts {
-                failures.forbidden |= list.iter().any(|&ip| !self.permitted(ip));
-                let usable = list.into_iter().filter(|&ip| self.permitted(ip));
-                for ip in usable.take(MAX_PER_HOST) {
-                    // Connecting takes a while: looked at between addresses, not only inside a session.
-                    if site.stop.load(Ordering::SeqCst) {
-                        return None;
-                    }
-                    if failures.tried == MAX_ADDRESSES || Instant::now() > deadline {
-                        break 'levels;
-                    }
-                    failures.tried += 1;
-                    match self.at_address(&job, name, ip, &mut failures) {
-                        Next::Done(attempt) => return attempt,
-                        Next::Another => {}
-                        Next::Myself if level == 0 => return Some(LOOPS.attempt(envelope)),
-                        Next::Myself => {
-                            failures.passing = true;
-                            failures.note = Some(format!("{name} [{ip}] is this host"));
-                            break 'levels;
-                        }
-                    }
+                match self.at_host(&job, &rules, name, list, &mut failures) {
+                    Host::Done(attempt) => return attempt,
+                    Host::Next => {}
+                    Host::Myself if level == 0 => return Some(LOOPS.attempt(envelope)),
+                    Host::Enough | Host::Myself => break 'levels,
                 }
             }
         }
         Some(failures.outcome(envelope, required, exchangers.implicit))
+    }
+
+    /// The addresses of one exchanger, in turn.
+    fn at_host(
+        &self,
+        job: &Job<'_>,
+        rules: &Rules<'_>,
+        name: &str,
+        list: Vec<IpAddr>,
+        failures: &mut Failures,
+    ) -> Host {
+        let unlisted = matches!(
+            rules.policy,
+            Applied::Policy { policy, .. } if !policy.matches_mx(name)
+        );
+        if unlisted && rules.listed_only {
+            eprintln!(
+                "{name}: not named by the MTA-STS policy of {}",
+                rules.domain
+            );
+            failures.unlisted = true;
+            return Host::Next;
+        }
+        failures.forbidden |= list.iter().any(|&ip| !permitted(ip, self.private));
+        let usable = list.into_iter().filter(|&ip| permitted(ip, self.private));
+        for ip in usable.take(MAX_PER_HOST) {
+            // Connecting takes a while: looked at between addresses, not only inside a session.
+            if job.site.stop.load(Ordering::SeqCst) {
+                return Host::Done(None);
+            }
+            if failures.tried == MAX_ADDRESSES || Instant::now() > job.deadline {
+                return Host::Enough;
+            }
+            failures.tried += 1;
+            match self.at_address(job, name, ip, failures) {
+                Next::Done(attempt) => return Host::Done(attempt),
+                Next::Another => {}
+                Next::Myself => {
+                    failures.passing = true;
+                    failures.note = Some(format!("{name} [{ip}] is this host"));
+                    return Host::Myself;
+                }
+            }
+        }
+        Host::Next
     }
 
     /// One address: a session, and a second one in clear when opportunistic TLS failed.
@@ -441,7 +533,7 @@ impl Direct {
             .map_err(network)
             .and_then(|(peer, local, stream)| {
                 // What was connected to, not only what was asked for.
-                if !self.permitted(peer) {
+                if !permitted(peer, self.private) {
                     return Err(Trouble::Network("the address may not be used".into()));
                 }
                 // A listener on every address: connecting to one of one's own is connecting to oneself.
@@ -475,6 +567,25 @@ struct Job<'a> {
     content: &'a File,
     demand: Demand,
     deadline: Instant,
+}
+
+/// What the policy of the domain asks of its exchangers.
+struct Rules<'a> {
+    domain: &'a str,
+    policy: &'a Applied,
+    /// Only exchangers the policy names are used.
+    listed_only: bool,
+}
+
+/// What follows from one exchanger.
+enum Host {
+    /// The attempt is over; `None` when told to stop.
+    Done(Option<Attempt>),
+    Next,
+    /// No more is to be tried.
+    Enough,
+    /// The server there is this host.
+    Myself,
 }
 
 /// What follows from one address.
