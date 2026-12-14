@@ -1,0 +1,18 @@
+[package]
+name = "smtpkit-tlsrpt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SMTP TLS reports (RFC 8460): the record, the JSON report and the message, with no I/O."
+publish = false
+
+[dependencies]
+smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
+smtpkit-report = { path = "../smtpkit-report", version = "0.1.0" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }

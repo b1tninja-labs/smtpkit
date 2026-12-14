@@ -50,7 +50,7 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 |---|---|---|---|
 | 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; fetching over DNS and HTTPS and checking the certificate belong to a delivery agent, which then asks `Client` for `TlsPolicy::Required` |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395); §1 read | needs DNSSEC-validated TLSA lookups and the TLS verifier: belongs with the resolver and the TLS driver |
-| 8460 | SMTP TLS Reporting | Proposed Standard; text not read | reporting by the sending MTA, later than both of the above |
+| 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; counting sessions, signing and sending belong to the delivery agent |
 | 7505 | Null MX | Proposed Standard; §3 read | MX resolution belongs to a sender's resolver |
 
 ## Read for REQUIRETLS
@@ -185,3 +185,22 @@ Choices where the text leaves room: a record has to begin with `v=STSv1;`, as th
 reported erratum 6285 would make the grammar say, although the grammar allows white space before the `;`; a `max_age`
 above 31557600 is cut to it (the grammar allows ten digits, reported erratum 7282); empty lines in a policy are passed
 over, which the grammar does not provide for; an answer with no `Content-Type` is refused.
+
+## Read for TLS reports (2026-12-13)
+
+RFC 8460, Proposed Standard, current; `smtpkit-tlsrpt`. Verified erratum 8070 (the reporter, not the receiver, chooses
+the endpoint); held 5889 and 6241; reported 8303; rejected 8582.
+
+| RFC | Sections read | What it governs |
+|---|---|---|
+| 8460 | §3, §4, §5 | the record, the JSON members and result types, the file name, gzip, the message and its fields |
+| 1951 | §3.2 (two reported errata) | DEFLATE blocks and the fixed codes, in `smtpkit-report` |
+| 1952 | §2, §8 (verified erratum 7517, editorial) | the gzip member and its CRC |
+| 6068 | §2 (verified errata 4020, 7919) | the address of a `mailto` URI |
+| 3339 | §5.6 | the report's date and time |
+| 7493 | §2 | I-JSON: UTF-8, no noncharacter, the range of numbers |
+| 8259 | §7 (verified erratum 5318) | escaping in strings |
+
+Choices where the text leaves room: `mx-host` is written as an array, as §4.4 says it is (appendix B shows a string,
+held erratum 6241); the report covers the caller's two seconds inclusive; a destination with an unencoded `!` is passed
+over. The gzip output was compared by hand with Python's `gzip` module; no receiver of reports has been tried.

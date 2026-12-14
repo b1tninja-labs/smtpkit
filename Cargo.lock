@@ -149,6 +149,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "smtpkit-tlsrpt"
+version = "0.1.0"
+dependencies = [
+ "mxkit-message",
+ "smtpkit-lookup",
+ "smtpkit-report",
+]
+
+[[package]]
 name = "tlskit"
 version = "0.2.0"
 dependencies = [
