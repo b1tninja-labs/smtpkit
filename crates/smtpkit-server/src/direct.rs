@@ -196,8 +196,9 @@ struct Exchanger {
     expanded: Option<String>,
 }
 
-/// The addresses of an exchanger, the two families taking turns, IPv6 first. An error only when nothing was learned.
-fn addresses(dns: &mut StubResolver, name: &str) -> Result<Exchanger, LookupError> {
+/// The addresses of an exchanger, the two families taking turns, IPv6 first. An error when nothing was learned, and
+/// under DANE (`strict`) when either question failed (RFC 7672 section 2.2.2).
+fn addresses(dns: &mut StubResolver, name: &str, strict: bool) -> Result<Exchanger, LookupError> {
     let v6 = dns.addresses(name, true);
     let v4 = dns.addresses(name, false);
     let mut found = Exchanger {
@@ -216,6 +217,9 @@ fn addresses(dns: &mut StubResolver, name: &str) -> Result<Exchanger, LookupErro
     }
     // A family without addresses says nothing while the other could not be asked.
     let unasked = [v6.as_ref().err(), v4.as_ref().err()].contains(&Some(&LookupError::Temporary));
+    if strict && unasked {
+        return Err(LookupError::Temporary);
+    }
     let answered: Vec<_> = [&v6, &v4].into_iter().flatten().collect();
     found.secure = answered.iter().all(|a| a.validated);
     found.expanded = answered.iter().find_map(|a| a.expanded.clone());
@@ -441,7 +445,7 @@ impl Direct {
                 if Instant::now() > deadline {
                     break 'levels;
                 }
-                match addresses(&mut dns, name) {
+                match addresses(&mut dns, name, dane) {
                     Ok(found) => hosts.push(found),
                     Err(_) => failures.unanswered = true,
                 }

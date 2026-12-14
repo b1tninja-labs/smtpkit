@@ -213,8 +213,8 @@ validating, makes `dane on` worthless or worse; with a non-validating one that n
   an authority in the chain it presents (usage 2, `DANE-TA`; names and dates are looked at). `relay-ca` and
   `relay-revocation` play no part.
 - Records of other usages (0 and 1), or malformed, require TLS of the exchanger without authenticating it.
-- A `TLSA` question that fails, which is what a validating resolver does with forged data, leaves the exchanger
-  unused: the next is tried, or the message waits.
+- An address or `TLSA` question that fails, which is what a validating resolver does with forged data, leaves the
+  exchanger unused: the next is tried, or the message waits. Without `dane on` one address family's answer is enough.
 - Where records apply they are what authenticates the exchanger, also under an MTA-STS `enforce` policy, which still
   says which exchangers may be used. A policy never overrides a failed DANE check (RFC 8461 section 2).
 - A `DANE-TA` record that holds only a public key (`2 1 0`) authenticates only a chain that includes the authority's

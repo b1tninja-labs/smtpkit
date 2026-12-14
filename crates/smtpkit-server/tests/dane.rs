@@ -23,6 +23,8 @@ struct Signed {
     insecure: Vec<&'static str>,
     /// Names whose questions fail, as bogus data does.
     failing: Vec<&'static str>,
+    /// One name and the one type whose question for it fails.
+    failing_one: Option<(&'static str, Type)>,
     /// Say `AD` whether or not it was asked for.
     sloppy: bool,
 }
@@ -43,6 +45,9 @@ fn resolver(zone: Signed) -> dns::Server {
         for _ in 0..4 {
             validated &= !zone.insecure.iter().any(|i| is(&name, i));
             failing |= zone.failing.iter().any(|f| is(&name, f));
+            failing |= zone
+                .failing_one
+                .is_some_and(|(f, t)| is(&name, f) && question.qtype == t);
             let alias = zone.records.iter().find_map(|r| match &r.rdata {
                 Rdata::Cname(target) if r.name == name => Some((r.clone(), target.clone())),
                 _ => None,
@@ -303,6 +308,31 @@ fn a_mismatch_is_reported_under_the_tlsa_policy() {
     ] {
         assert!(json.contains(wanted), "{wanted} not in {json}");
     }
+}
+
+/// RFC 7672 section 2.2.2: the other family's answer does not make up for one that failed.
+#[test]
+fn an_address_question_that_fails_leaves_the_exchanger_unused() {
+    let certificates = Certificates::new();
+    let (near, far) = (Scratch::new(), Scratch::new());
+    let other = certificates.exchanger(&far, "leaf.pem");
+    let port = other.addresses[0].port();
+    let mut signed = zone(port, &[certificates.ee()]);
+    signed.failing_one = Some(("mail.lab.test", Type::AAAA));
+    let dns = resolver(signed);
+    let sender = sender(&near, &dns, port, DANE);
+    submit(&sender, &["carol@far.lab.test"]);
+    let arrived = || far.delivered("far.lab.test", "carol").len() == 1;
+    let queue = smtpkit_server::queue::Queue::open(near.0.join("queue")).unwrap();
+    until("an outcome", || {
+        arrived()
+            || near
+                .queued()
+                .iter()
+                .any(|id| queue.envelope(id).is_ok_and(|e| e.attempts > 0))
+    });
+    assert!(!arrived());
+    assert_eq!(near.reports().len(), 0);
 }
 
 /// The message is held from a peer without TLS, which is told nothing of it.
