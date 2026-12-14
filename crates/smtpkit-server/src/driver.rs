@@ -973,30 +973,7 @@ impl<'a> Connection<'a> {
         // Nobody else may have written results in this host's name (RFC 8601 section 5).
         let head = strip_claimed(spool.head(), &self.own_names());
         let content = Content { head: &head, spool };
-        // Signed last, over the message as it will be stored and sent (RFC 6376 section 5.3).
-        added.push_str(list_fields.as_deref().unwrap_or_default());
-        let oversigned = match list_fields {
-            Some(_) => unsubscribe::OVERSIGNED,
-            None => &[],
-        };
-        let signed = self
-            .sign(&added, &content, now, oversigned)
-            .map_err(|e| failed(&e))?;
-        let dkim = match &signed {
-            None => "",
-            Some(Ok(_)) => ", signed",
-            Some(Err(_)) => ", not signed",
-        };
-        if let Some(Err(why)) = &signed {
-            eprintln!("not signing {id} from {peer}: {why}");
-        }
-        // RFC 8058 section 4: list mail goes out signed or not at all.
-        if list_fields.is_some() && !matches!(signed, Some(Ok(_))) {
-            return Err((554, "5.7.0 List mail must be signed, and this cannot be"));
-        }
-        if let Some(Ok(field)) = &signed {
-            added.insert_str(0, field);
-        }
+        let dkim = self.sign_accepted(&mut added, &content, now, list_fields.as_deref(), &id)?;
         // The results stand above the other trace fields (RFC 8601 section 4).
         let received = received_field(&info);
         let mut trace = trace_fields(&info);
@@ -1012,6 +989,43 @@ impl<'a> Connection<'a> {
         );
         self.report_on(checked, spool, &id);
         Ok(())
+    }
+
+    /// Sign what is kept, last of all, over the message as it will be stored and sent (RFC 6376 section 5.3).
+    /// Says what the log line is to say about it.
+    fn sign_accepted(
+        &self,
+        added: &mut String,
+        content: &Content<'_>,
+        now: SystemTime,
+        list_fields: Option<&str>,
+        id: &str,
+    ) -> Result<&'static str, (u16, &'static str)> {
+        let peer = self.peer;
+        added.push_str(list_fields.unwrap_or_default());
+        let oversigned = match list_fields {
+            Some(_) => unsubscribe::OVERSIGNED,
+            None => &[],
+        };
+        let signed = self.sign(added, content, now, oversigned).map_err(|e| {
+            eprintln!("could not store {id} from {peer}: {e}");
+            (451, "4.3.0 Message not stored, try later")
+        })?;
+        if let Some(Err(why)) = &signed {
+            eprintln!("not signing {id} from {peer}: {why}");
+        }
+        // RFC 8058 section 4: list mail goes out signed or not at all.
+        if list_fields.is_some() && !matches!(signed, Some(Ok(_))) {
+            return Err((554, "5.7.0 List mail must be signed, and this cannot be"));
+        }
+        Ok(match signed {
+            None => "",
+            Some(Ok(field)) => {
+                added.insert_str(0, &field);
+                ", signed"
+            }
+            Some(Err(_)) => ", not signed",
+        })
     }
 
     /// Deliver and queue an accepted message.

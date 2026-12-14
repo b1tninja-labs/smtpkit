@@ -130,7 +130,7 @@ fn smarthost(store: &Path) -> Running {
 fn sender_text(store: &Path, port: u16, extra: &str) -> String {
     let all = format!(
         "listen-submission 127.0.0.1:0\ntls-certificate {}\ntls-key {}\nqueue {}\n\
-         relay-host 127.0.0.1\nrelay-port {port}\nrelay-tls implicit\nrelay-ca {}\nrelay-retry 1\n\
+         relay-host 127.0.0.1\nrelay-port {port}\nrelay-tls implicit\nrelay-ca {}\nrelay-retry 1\nrelay-revocation off\n\
          dkim example.org sel {}\nalias news@example.org alice@example.org\n{extra}",
         data("test-only-cert.pem"),
         data("test-only-key.pem"),
