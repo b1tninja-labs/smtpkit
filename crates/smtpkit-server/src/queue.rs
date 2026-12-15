@@ -207,11 +207,9 @@ impl Queue {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(&directory)?;
-        // Make the directory's own name last. The parent may be one this process cannot flush.
-        if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = sync_dir(parent);
-        }
+        // Each level made is flushed in the directory it is in; the parent of the first may be one this process
+        // cannot flush.
+        durable::create_dirs(&directory, &mut builder)?;
         Ok(Self { directory })
     }
 

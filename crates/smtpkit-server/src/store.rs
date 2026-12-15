@@ -132,7 +132,7 @@ impl DirStore {
     /// [`StoreError::NotADirectory`] or [`StoreError::Io`].
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        if let Err(error) = dir_builder().recursive(true).create(&root) {
+        if let Err(error) = durable::create_dirs(&root, &mut dir_builder()) {
             return Err(if root.is_file() {
                 StoreError::NotADirectory
             } else {
@@ -142,10 +142,6 @@ impl DirStore {
         let root = fs::canonicalize(root)?;
         if !fs::metadata(&root)?.is_dir() {
             return Err(StoreError::NotADirectory);
-        }
-        if let Some(parent) = root.parent() {
-            // Best effort: a service may well not be allowed to open the directory above its store.
-            let _ = sync_dir(parent);
         }
         Ok(Self { root })
     }
