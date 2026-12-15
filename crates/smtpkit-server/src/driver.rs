@@ -1584,7 +1584,10 @@ mod tests {
     fn a_users_file_over_the_limit_is_refused_not_cut_short() {
         let path = users_scratch("over");
         // A comment line fills the limit; what follows would be an account that is silently lost.
-        let mut text = format!("#{}\n", "x".repeat(MAX_USERS_FILE as usize));
+        let mut text = format!(
+            "#{}\n",
+            "x".repeat(usize::try_from(MAX_USERS_FILE).unwrap())
+        );
         text.push_str("alice@example.org SCRAM-SHA-256 4096 AAAA AAAA AAAA\n");
         std::fs::write(&path, &text).unwrap();
         let refused = read_users_file(&path);
@@ -1599,7 +1602,7 @@ mod tests {
     #[test]
     fn a_users_file_of_exactly_the_limit_is_read_whole() {
         let path = users_scratch("exact");
-        let mut text = "#".repeat(MAX_USERS_FILE as usize - 1);
+        let mut text = "#".repeat(usize::try_from(MAX_USERS_FILE).unwrap() - 1);
         text.push('\n');
         std::fs::write(&path, &text).unwrap();
         let read = read_users_file(&path);
