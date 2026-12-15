@@ -523,15 +523,28 @@ impl Host {
     }
 }
 
+/// The text of the users file. A file longer than [`MAX_USERS_FILE`] is refused whole: reading the first part of it
+/// would drop the accounts after it without a word. Nothing of the file is in an error.
+fn read_users_file(path: &std::path::Path) -> Result<String, StartError> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_USERS_FILE + 1).read_to_string(&mut text))
+        .map_err(|e| StartError::Users(format!("cannot read {}: {e}", path.display())))?;
+    if text.len() as u64 > MAX_USERS_FILE {
+        return Err(StartError::Users(format!(
+            "{} is larger than {MAX_USERS_FILE} octets",
+            path.display()
+        )));
+    }
+    Ok(text)
+}
+
 /// The users file, every account of which must be a configured mailbox.
 fn load_users(
     path: &std::path::Path,
     settings: &Settings,
 ) -> Result<Arc<dyn Credentials>, StartError> {
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_USERS_FILE).read_to_string(&mut text))
-        .map_err(|e| StartError::Users(format!("cannot read {}: {e}", path.display())))?;
+    let text = read_users_file(path)?;
     let users = Users::parse(&text).map_err(|e| StartError::Users(e.to_string()))?;
     if let Some(account) = users.accounts().find(|a| !settings.policy.is_mailbox(a)) {
         return Err(StartError::Users(format!(
@@ -1561,6 +1574,37 @@ mod tests {
         fn may_send_as(&self, _: &Account, _: &str, _: &str) -> SendAs {
             SendAs::Refused
         }
+    }
+
+    fn users_scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("smtpkit-users-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn a_users_file_over_the_limit_is_refused_not_cut_short() {
+        let path = users_scratch("over");
+        // A comment line fills the limit; what follows would be an account that is silently lost.
+        let mut text = format!("#{}\n", "x".repeat(MAX_USERS_FILE as usize));
+        text.push_str("alice@example.org SCRAM-SHA-256 4096 AAAA AAAA AAAA\n");
+        std::fs::write(&path, &text).unwrap();
+        let refused = read_users_file(&path);
+        let _ = std::fs::remove_file(&path);
+        let Err(StartError::Users(what)) = refused else {
+            panic!("an oversized users file was taken");
+        };
+        assert!(what.contains("larger than"), "{what}");
+        assert!(!what.contains("alice") && !what.contains("SCRAM"), "{what}");
+    }
+
+    #[test]
+    fn a_users_file_of_exactly_the_limit_is_read_whole() {
+        let path = users_scratch("exact");
+        let mut text = "#".repeat(MAX_USERS_FILE as usize - 1);
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        let read = read_users_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.unwrap().len() as u64, MAX_USERS_FILE);
     }
 
     #[test]
