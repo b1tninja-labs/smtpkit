@@ -17,7 +17,7 @@ tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
 
 # The end-to-end test runs all the checks over loopback DNS.
 [dev-dependencies]
-cryptokit = { path = "../../../cryptokit", version = "0.1.0", default-features = false, features = ["rsa", "bignum", "sha2"] }
+cryptokit = { path = "../../../cryptokit", version = "0.2.0", default-features = false, features = ["rsa", "bignum", "sha2"] }
 smtpkit-dkim = { path = "../smtpkit-dkim", version = "0.1.0" }
 smtpkit-dmarc = { path = "../smtpkit-dmarc", version = "0.1.0" }
 smtpkit-spf = { path = "../smtpkit-spf", version = "0.1.0" }
