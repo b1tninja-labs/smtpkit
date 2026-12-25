@@ -8,8 +8,47 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: smtpkit
     steps:
+      # The manifests name sibling checkouts by relative path (../../../<name>), so this
+      # repository and each sibling it reaches are checked out side by side.
       - uses: actions/checkout@v4
+        with:
+          path: smtpkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/mxkit
+          path: mxkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/dnskit
+          path: dnskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/tlskit
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -21,7 +60,46 @@ jobs:
           RUSTDOCFLAGS: -D warnings
   msrv:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: smtpkit
     steps:
+      # The manifests name sibling checkouts by relative path (../../../<name>), so this
+      # repository and each sibling it reaches are checked out side by side.
       - uses: actions/checkout@v4
+        with:
+          path: smtpkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/cryptokit
+          path: cryptokit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/mxkit
+          path: mxkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/dnskit
+          path: dnskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/tlskit
+          path: tlskit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/certpath
+          path: certpath
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/pemkit
+          path: pemkit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/x509kit
+          path: x509kit
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja-labs/berkit
+          path: berkit
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo test
