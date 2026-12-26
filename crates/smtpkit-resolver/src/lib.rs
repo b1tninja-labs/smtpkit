@@ -331,6 +331,26 @@ impl StubResolver {
         })
     }
 
+    /// The name servers in the `NS` records of `name` (RFC 1035 section 3.3.11), in the order of the answer. For a
+    /// name that is not the top of a zone a resolver has no such records to give, and the list is empty.
+    ///
+    /// This is not part of [`Lookup`]: checking mail needs no name servers. It is here for a caller that must see
+    /// where a domain is delegated.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    pub fn name_servers(&mut self, name: &str) -> Result<Vec<String>, LookupError> {
+        Ok(self
+            .records(name::parse(name)?, Type::NS)?
+            .into_iter()
+            .filter_map(|rdata| match rdata {
+                Rdata::Ns(server) => Some(name::text(&server)),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// The `AAAA` records of `name`, or with `v6` off its `A` records, and what the answer came with.
     ///
     /// # Errors

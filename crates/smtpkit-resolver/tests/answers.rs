@@ -42,6 +42,8 @@ fn lab() -> Server {
             ),
             cname("alias.lab.test", "host.lab.test"),
             cname("dangling.lab.test", "missing.lab.test"),
+            record("lab.test", Rdata::Ns(name("NS1.host.test"))),
+            record("lab.test", Rdata::Ns(name("ns2.host.test"))),
         ],
     )])
 }
@@ -74,6 +76,25 @@ fn addresses_and_mx_in_preference_order() {
         ])
     );
     assert_eq!(resolver.mx("null.lab.test"), Ok(vec![".".to_string()]));
+}
+
+#[test]
+fn name_servers_are_returned() {
+    let server = lab();
+    let mut resolver = server.resolver();
+    let mut servers = resolver.name_servers("LAB.test.").unwrap();
+    servers.sort();
+    assert_eq!(servers, ["NS1.host.test", "ns2.host.test"]);
+    // A name inside the zone has none, and that is an answer; a name that does not exist is not.
+    assert_eq!(resolver.name_servers("host.lab.test"), Ok(vec![]));
+    assert_eq!(
+        resolver.name_servers("missing.lab.test"),
+        Err(LookupError::NoSuchDomain)
+    );
+    assert_eq!(
+        resolver.name_servers("bad..name"),
+        Err(LookupError::BadName)
+    );
 }
 
 #[test]
