@@ -12,8 +12,8 @@ dnskit = { path = "../../../dnskit/crates/dnskit", version = "0.1.1" }
 smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
 # Operating-system entropy for query IDs: std has no safe call for it on Windows and `unsafe` is forbidden here. tlskit re-exports
 # the `Random` trait that source implements.
-tlskit = { path = "../../../tlskit", version = "0.2.0" }
-tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
+tlskit = { path = "../../../tlskit", version = "0.3.0" }
+tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.3.0" }
 
 # The end-to-end test runs all the checks over loopback DNS.
 [dev-dependencies]

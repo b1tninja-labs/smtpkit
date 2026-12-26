@@ -32,14 +32,14 @@ smtpkit-mtasts = { path = "../smtpkit-mtasts", version = "0.1.0" }
 smtpkit-tlsrpt = { path = "../smtpkit-tlsrpt", version = "0.1.0" }
 smtpkit-resolver = { path = "../smtpkit-resolver", version = "0.1.0" }
 smtpkit-spf = { path = "../smtpkit-spf", version = "0.1.0" }
-tlskit = { path = "../../../tlskit", version = "0.2.0" }
-tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
-tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.2.0" }
+tlskit = { path = "../../../tlskit", version = "0.3.0" }
+tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.3.0" }
+tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.3.0" }
 
 [dev-dependencies]
 # A loopback DNS server for the sender checks.
 dnskit = { path = "../../../dnskit/crates/dnskit", version = "0.1.1" }
-tlskit = { path = "../../../tlskit", version = "0.2.0" }
+tlskit = { path = "../../../tlskit", version = "0.3.0" }
 
 [lints]
 workspace = true
