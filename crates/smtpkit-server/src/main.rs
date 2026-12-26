@@ -95,7 +95,10 @@ fn run() -> Result<(), String> {
     }
     let path = path.ok_or(USAGE)?;
     let settings = read_settings(&path)?;
-    let store = DirStore::open(settings.store.clone()).map_err(|e| e.to_string())?;
+    let mut store = DirStore::open(settings.store.clone()).map_err(|e| e.to_string())?;
+    if let Some(bytes) = settings.max_account_bytes {
+        store = store.with_byte_quota(bytes);
+    }
     let has_tls = settings.tls.is_some();
     let host = Host::bind(settings, Arc::new(store)).map_err(|e| e.to_string())?;
     let addresses = host.local_addrs().map_err(|e| e.to_string())?;

@@ -40,6 +40,8 @@ const CHECK_BUDGET: Duration = Duration::from_secs(60);
 const MIN_MESSAGE_SIZE: u64 = 64 * 1024;
 /// A long message is written to disk as it arrives: this bounds what one can take there, not in memory.
 const MAX_MESSAGE_SIZE: u64 = 1 << 30;
+/// The largest byte quota that can be set, as `imapkit-server` has it.
+const MAX_ACCOUNT_BYTES: u64 = 1 << 60;
 const DEFAULT_MESSAGE_SIZE: usize = 10 << 20;
 const MAX_CONNECTIONS: u64 = 100_000;
 /// The most peers the limiter may be told to remember.
@@ -78,6 +80,10 @@ pub struct Settings {
     pub binary_mime: bool,
     /// Largest message accepted, in octets.
     pub max_message_size: usize,
+    /// The most octets of messages one mailbox may hold; `None` is no quota. The binary gives it to
+    /// [`DirStore::with_byte_quota`](crate::store::DirStore::with_byte_quota); a program that makes its own store
+    /// does that itself.
+    pub max_account_bytes: Option<u64>,
     /// Who mail is accepted for.
     pub policy: Policy,
     /// Connection and rate limits.
@@ -343,6 +349,7 @@ struct Draft {
     store: Option<PathBuf>,
     binary_mime: bool,
     max_message_size: Option<usize>,
+    max_account_bytes: Option<u64>,
     limits: LimitsConfig,
     domains: HashSet<String>,
     mailboxes: Vec<(usize, Account)>,
@@ -617,6 +624,9 @@ impl Draft {
                 let size = integer(value, MIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE)?;
                 self.max_message_size = Some(size);
             }
+            "max-account-bytes" => {
+                self.max_account_bytes = Some(integer(value, 1, MAX_ACCOUNT_BYTES)?);
+            }
             "max-connections" => limits.max_connections = integer(value, 1, MAX_CONNECTIONS)?,
             "max-per-peer" => limits.max_per_peer = integer(value, 1, MAX_CONNECTIONS)?,
             "messages-per-window" => {
@@ -775,6 +785,7 @@ impl Draft {
             store,
             binary_mime: self.binary_mime,
             max_message_size: self.max_message_size.unwrap_or(DEFAULT_MESSAGE_SIZE),
+            max_account_bytes: self.max_account_bytes,
             policy: Policy {
                 domains: self.domains,
                 routes,

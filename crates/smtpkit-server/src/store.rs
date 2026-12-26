@@ -9,6 +9,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Account;
@@ -24,6 +25,10 @@ const NAME_ATTEMPTS: u32 = 1000;
 /// Shared by every store of the process, so two stores on one directory do not repeat each other.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Held from the look at the mailboxes to the renames into them, where there is a quota, so that two deliveries of
+/// this process do not both find the same room. Shared by every store, as [`COUNTER`] is.
+static QUOTA: Mutex<()> = Mutex::new(());
+
 /// Why a message was not stored. It holds no message text, no path and no account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -35,6 +40,10 @@ pub enum StoreError {
     NotADirectory,
     /// Every name tried was already taken.
     NoFreeName,
+    /// The message would take a mailbox past its byte quota; its owner can make room. No recipient has a copy.
+    OverQuota,
+    /// The message, as it would be stored, is larger than the whole byte quota. No recipient has a copy.
+    LargerThanQuota,
     /// The file system refused. No recipient has a copy.
     Io(io::ErrorKind),
     /// The file system refused, and a copy already placed could not be removed. A retry will duplicate it.
@@ -50,6 +59,8 @@ impl fmt::Display for StoreError {
                 f.write_str("the store has something else where a directory goes")
             }
             Self::NoFreeName => f.write_str("no free message name"),
+            Self::OverQuota => f.write_str("a mailbox is full"),
+            Self::LargerThanQuota => f.write_str("the message is larger than a mailbox may hold"),
             Self::Io(kind) => write!(f, "storing failed: {kind}"),
             Self::LeftBehind(kind) => {
                 write!(f, "storing failed and a placed copy remains: {kind}")
@@ -74,6 +85,15 @@ pub trait Source {
     ///
     /// Of reading what it is made from, and of `out`.
     fn write_to(&self, out: &mut dyn Write) -> io::Result<()>;
+}
+
+/// The byte quota of one mailbox, and what it holds now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    /// The most octets of messages the mailbox may hold; it may reach this and not pass it.
+    pub limit: u64,
+    /// The octets it holds.
+    pub used: u64,
 }
 
 /// Where accepted messages go.
@@ -110,12 +130,42 @@ pub trait Delivery: Send + Sync {
         message.write_to(&mut all)?;
         self.deliver(to, &[&all], now)
     }
+
+    /// The quota of `account`, so that a full mailbox or too large a message is refused before the message is sent;
+    /// `None` where there is none, which is what is answered as given here. It is what was so when it was asked:
+    /// a store that has a quota checks it again when it delivers, and answers [`StoreError::OverQuota`] or
+    /// [`StoreError::LargerThanQuota`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`].
+    fn quota(&self, account: &Account) -> Result<Option<Quota>, StoreError> {
+        let _ = account;
+        Ok(None)
+    }
+
+    /// [`deliver_from`](Self::deliver_from) for a notice the server itself writes to its own users: a delivery status
+    /// notification or a report. A quota does not refuse it, since a notice that is lost, or that holds its queue
+    /// entry back, costs more than the room it takes. As given here it is `deliver_from`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`].
+    fn deliver_notice_from(
+        &self,
+        to: &[Account],
+        message: &dyn Source,
+        now: SystemTime,
+    ) -> Result<String, StoreError> {
+        self.deliver_from(to, message, now)
+    }
 }
 
 /// The store `docs/store.md` describes: `<root>/<domain>/<local>/{tmp,new}/<name>`.
 #[derive(Debug, Clone)]
 pub struct DirStore {
     root: PathBuf,
+    byte_quota: Option<u64>,
 }
 
 struct Mailbox {
@@ -143,7 +193,42 @@ impl DirStore {
         if !fs::metadata(&root)?.is_dir() {
             return Err(StoreError::NotADirectory);
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            byte_quota: None,
+        })
+    }
+
+    /// Give every mailbox a quota of `bytes` octets of messages; `u64::MAX` is no quota, which is the default.
+    ///
+    /// What a mailbox holds is the size of every regular file of its `new` that has a message name, trace fields
+    /// included, whoever wrote it; `tmp` is not counted. A delivery that would take a mailbox past the quota is
+    /// refused, for all of its recipients; reaching it exactly is allowed. [`Delivery::deliver_notice_from`] is not
+    /// refused. The check and the renames are one step for the deliveries of this process only: another process
+    /// that writes the same store is counted by what it has written, and is not held off.
+    #[must_use]
+    pub fn with_byte_quota(mut self, bytes: u64) -> Self {
+        self.byte_quota = (bytes != u64::MAX).then_some(bytes);
+        self
+    }
+
+    /// The octets the mailbox of `account` holds; none when it has no `new` directory. A link is not followed.
+    fn used(&self, account: &Account) -> Result<u64, StoreError> {
+        // A store that has gone, such as a disk not mounted, is not an empty one.
+        if !fs::metadata(&self.root)?.is_dir() {
+            return Err(StoreError::NotADirectory);
+        }
+        let mut path = self.root.clone();
+        for name in [account.domain(), account.local(), "new"] {
+            path.push(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Ok(0),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(octets_in(&path)?)
     }
 
     /// The directories of one account, made if missing. Only an [`Account`] ever names them.
@@ -183,6 +268,35 @@ impl Delivery for DirStore {
         message: &dyn Source,
         now: SystemTime,
     ) -> Result<String, StoreError> {
+        self.store(to, message, now, self.byte_quota)
+    }
+
+    fn quota(&self, account: &Account) -> Result<Option<Quota>, StoreError> {
+        let Some(limit) = self.byte_quota else {
+            return Ok(None);
+        };
+        let used = self.used(account)?;
+        Ok(Some(Quota { limit, used }))
+    }
+
+    fn deliver_notice_from(
+        &self,
+        to: &[Account],
+        message: &dyn Source,
+        now: SystemTime,
+    ) -> Result<String, StoreError> {
+        self.store(to, message, now, None)
+    }
+}
+
+impl DirStore {
+    fn store(
+        &self,
+        to: &[Account],
+        message: &dyn Source,
+        now: SystemTime,
+        quota: Option<u64>,
+    ) -> Result<String, StoreError> {
         if to.is_empty() {
             return Err(StoreError::NoRecipients);
         }
@@ -198,12 +312,76 @@ impl Delivery for DirStore {
         for _ in 0..NAME_ATTEMPTS {
             let name = next_name(now);
             if stage(&mailboxes, &name, message)? {
+                // Staged first, which gives the size as stored; the lock is not held while that is written.
+                let _held = quota.map(|_| QUOTA.lock().unwrap_or_else(PoisonError::into_inner));
+                if let Some(limit) = quota {
+                    if let Err(e) = fits(&mailboxes, &name, limit) {
+                        for mailbox in &mailboxes {
+                            let _ = fs::remove_file(mailbox.tmp.join(&name));
+                        }
+                        return Err(e);
+                    }
+                }
                 publish(&mailboxes, &name)?;
                 return Ok(name);
             }
         }
         Err(StoreError::NoFreeName)
     }
+}
+
+/// Whether the message staged as `name` leaves every mailbox within `limit` octets.
+fn fits(mailboxes: &[Mailbox], name: &str, limit: u64) -> Result<(), StoreError> {
+    let Some(first) = mailboxes.first() else {
+        return Ok(());
+    };
+    let size = fs::symlink_metadata(first.tmp.join(name))?.len();
+    if size > limit {
+        return Err(StoreError::LargerThanQuota);
+    }
+    for mailbox in mailboxes {
+        if octets_in(&mailbox.new)? > limit - size {
+            return Err(StoreError::OverQuota);
+        }
+    }
+    Ok(())
+}
+
+/// The octets of the regular files of `new` that have a message name (`docs/store.md`). One that goes while it is
+/// looked at counts for nothing.
+fn octets_in(new: &Path) -> io::Result<u64> {
+    let mut octets = 0_u64;
+    for entry in fs::read_dir(new)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(is_message_name) {
+            continue;
+        }
+        // Neither call follows a link.
+        match entry.file_type().and_then(|t| {
+            if t.is_file() {
+                entry.metadata().map(|m| m.len())
+            } else {
+                Ok(0)
+            }
+        }) {
+            Ok(size) => octets = octets.saturating_add(size),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(octets)
+}
+
+/// The names [`next_name`] makes, and those other writers of the store make in the same form.
+fn is_message_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = name.split('.');
+    name.len() <= 255
+        && parts.next().is_some_and(|s| s.len() >= 12 && digits(s))
+        && parts.next().is_some_and(|s| s.len() == 9 && digits(s))
+        && parts.next().is_some_and(digits)
+        && parts.next().is_some_and(digits)
+        && parts.next().is_none()
 }
 
 /// `seconds.nanoseconds.process.counter`. Uniqueness does not rest on these differing: [`stage`] checks.

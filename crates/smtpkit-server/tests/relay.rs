@@ -81,8 +81,13 @@ struct Running {
 
 impl Running {
     fn start(text: &str, store: &Path) -> Self {
+        Self::start_with_quota(text, store, u64::MAX)
+    }
+
+    fn start_with_quota(text: &str, store: &Path, quota: u64) -> Self {
         let settings = Settings::parse(text).unwrap();
-        let host = Host::bind(settings, Arc::new(DirStore::open(store).unwrap())).unwrap();
+        let delivery = DirStore::open(store).unwrap().with_byte_quota(quota);
+        let host = Host::bind(settings, Arc::new(delivery)).unwrap();
         Self {
             addresses: host.local_addrs().unwrap(),
             stop: host.stop_handle(),
@@ -285,6 +290,22 @@ fn a_refused_recipient_is_reported_to_the_submitter() {
     }
     assert!(!report.contains("carol@"), "{report}");
     assert!(!report.contains("kept private"), "{report}");
+}
+
+#[test]
+fn a_full_mailbox_still_gets_the_report_of_its_own_mail() {
+    let (far, near) = (Scratch::new(), Scratch::new());
+    let other = smarthost(&far.0, "listen-tls");
+    let port = other.addresses[1].port();
+    let text = sender_text(&near.0, port, "relay-tls implicit\n");
+    // No report fits one octet.
+    let sender = Running::start_with_quota(&text, &near.0, 1);
+
+    submit(&sender, "alice@example.org", &["nobody@remote.example"]);
+    until("report", || {
+        !near.delivered("example.org", "alice").is_empty()
+    });
+    until("empty queue", || near.queued().is_empty());
 }
 
 #[test]

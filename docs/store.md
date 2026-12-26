@@ -103,6 +103,12 @@ directories it flushes: without it, delivery fails with a temporary error rather
 None of this survives a disk or a file system that reports a flush it has not done. Durability has not been tested by
 cutting power on any system.
 
+## Quota
+
+Where the operator has set a quota (`max-account-bytes`, `DirStore::with_byte_quota`), what a mailbox holds is the sum
+of the sizes of the regular files of its `new` whose names match the pattern above. `tmp` and other entries are not
+counted. Another writer that adds files to `new` under such names is therefore counted. See `docs/config.md`.
+
 ## What a reader may do
 
 - List `<root>/<domain>/<local>/new`.

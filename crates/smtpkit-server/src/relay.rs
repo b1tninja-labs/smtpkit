@@ -658,7 +658,7 @@ impl Relay {
             after: &after,
         };
         site.delivery
-            .deliver_from(&[owner], &message, now)
+            .deliver_notice_from(&[owner], &message, now)
             .map_err(|e| e.to_string())?;
         eprintln!("reported {} recipient(s): {action:?}", recipients.len());
         Ok(())

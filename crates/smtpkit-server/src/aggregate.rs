@@ -520,7 +520,12 @@ pub(crate) fn send_report(
     let return_path = format!("Return-Path: <{from}>\r\n");
     let parts: [&[u8]; 3] = [return_path.as_bytes(), signature.as_bytes(), &message];
     for some in mailboxes.chunks(MAX_RECIPIENTS) {
-        if let Err(e) = outbox.delivery.deliver(some, &parts, now) {
+        let notice = Joined {
+            before: &parts,
+            file: None,
+            after: &[],
+        };
+        if let Err(e) = outbox.delivery.deliver_notice_from(some, &notice, now) {
             eprintln!("report {id} not delivered here: {e}");
         }
     }

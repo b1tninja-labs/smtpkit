@@ -570,6 +570,8 @@ struct Connection<'a> {
     remote: Vec<String>,
     /// The message being received.
     message: Option<Receiving>,
+    /// The size `MAIL` declared for the transaction under way (RFC 1870).
+    declared: Option<u64>,
 }
 
 /// A message as it arrives.
@@ -808,6 +810,7 @@ impl<'a> Connection<'a> {
             resolved: Vec::new(),
             remote: Vec::new(),
             message: None,
+            declared: None,
         }
     }
 
@@ -829,6 +832,7 @@ impl<'a> Connection<'a> {
         match event {
             Event::Mail(mail) => {
                 self.forget_recipients();
+                self.declared = mail.size;
                 match self.may_send_as(mail.from.as_ref()) {
                     // A decision is pending, so accepting cannot fail.
                     SendAs::Allowed => {
@@ -957,9 +961,38 @@ impl<'a> Connection<'a> {
             reject(server, 452, "4.5.3 Too many recipients");
             return;
         }
+        if let Some((code, text)) = self.no_room(&accounts) {
+            reject(server, code, text);
+            return;
+        }
         self.accounts.extend(new);
         self.resolved.push((to.clone(), accounts));
         let _ = server.accept();
+    }
+
+    /// Why the quota of one of `accounts` refuses the recipient before its data: the mailbox is full, or the size
+    /// declared does not go into it (RFC 1870 section 6.4). The store has the last word when it delivers.
+    fn no_room(&self, accounts: &[Account]) -> Option<(u16, &'static str)> {
+        let declared = self.declared.unwrap_or(0);
+        let mut full = None;
+        for account in accounts {
+            match self.shared.delivery.quota(account) {
+                Ok(None) => {}
+                Ok(Some(quota)) if declared > quota.limit => {
+                    return quota_refusal(StoreError::LargerThanQuota);
+                }
+                Ok(Some(quota)) => {
+                    if quota.used >= quota.limit || declared > quota.limit - quota.used {
+                        full = quota_refusal(StoreError::OverQuota);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cannot tell what {account} holds: {e}");
+                    return Some((451, "4.3.0 Cannot take mail for this mailbox, try later"));
+                }
+            }
+        }
+        full
     }
 
     /// A recipient that is not delivered here: it is sent on, or refused.
@@ -1116,7 +1149,16 @@ impl<'a> Connection<'a> {
         let at = trace.len() - received.len();
         trace.splice(at..at, results);
         self.keep(message, &info, &trace, added.as_bytes(), &content)
-            .map_err(|e| failed(&e))?;
+            .map_err(|e| {
+                let store = e.get_ref().and_then(|e| e.downcast_ref::<StoreError>());
+                match store.copied().and_then(quota_refusal) {
+                    Some(refusal) => {
+                        eprintln!("could not store {id} from {peer}: {e}");
+                        refusal
+                    }
+                    None => failed(&e),
+                }
+            })?;
         eprintln!(
             "accepted {id} from {peer}: {} octets, {} mailbox(es), {} to send on, dmarc {dmarc}{dkim}",
             spool.len(),
@@ -1243,8 +1285,8 @@ impl<'a> Connection<'a> {
             recipient: recipient.as_deref(),
             now,
         });
-        // An account named twice gets one copy, and both names the same answer.
-        let mut done: Vec<(Account, bool)> = Vec::new();
+        // An account named twice gets one copy, and both names the same answer. `None` is stored.
+        let mut done: Vec<(Account, Option<(u16, &str)>)> = Vec::new();
         for to in &message.recipients {
             let accounts = self.accounts_of(to);
             let new: Vec<Account> = accounts
@@ -1252,6 +1294,7 @@ impl<'a> Connection<'a> {
                 .filter(|a| !done.iter().any(|(d, _)| d == *a))
                 .cloned()
                 .collect();
+            let mut group = None;
             if !new.is_empty() {
                 let copy = Joined {
                     before: &[&trace, spool.head()],
@@ -1259,22 +1302,35 @@ impl<'a> Connection<'a> {
                     after: &[],
                 };
                 let result = shared.delivery.deliver_from(&new, &copy, now);
-                if let Err(e) = &result {
+                let refusal = result.err().map(|e| {
                     for account in &new {
                         eprintln!("could not store {id} for {account}: {e}");
                     }
+                    // One full mailbox of a group does not answer for the others: each that is also named by
+                    // itself is tried by itself.
+                    if let Some(refusal) = quota_refusal(e) {
+                        if new.len() > 1 {
+                            group = Some(refusal);
+                        }
+                        return refusal;
+                    }
+                    (451, "4.3.0 Message not stored, try later")
+                });
+                if group.is_none() {
+                    done.extend(new.into_iter().map(|a| (a, refusal)));
                 }
-                done.extend(new.into_iter().map(|a| (a, result.is_ok())));
             }
             // A group is stored when every one of its mailboxes has the message.
-            let stored = !accounts.is_empty()
-                && accounts
-                    .iter()
-                    .all(|a| done.iter().any(|(d, ok)| d == a && *ok));
-            let (code, text) = if stored {
-                (250, "2.0.0 OK")
-            } else {
-                (451, "4.3.0 Message not stored, try later")
+            let failed = accounts
+                .iter()
+                .find_map(|a| match done.iter().find(|(d, _)| d == a) {
+                    Some((_, refusal)) => *refusal,
+                    None => group.or(Some((451, "4.3.0 Message not stored, try later"))),
+                });
+            let (code, text) = match failed {
+                None if !accounts.is_empty() => (250, "2.0.0 OK"),
+                None => (451, "4.3.0 Message not stored, try later"),
+                Some(refusal) => refusal,
             };
             if let Ok(reply) = Reply::new(code, text) {
                 // One reply for each recipient: this cannot fail.
@@ -1284,8 +1340,8 @@ impl<'a> Connection<'a> {
         eprintln!(
             "handed over {id}: {} octets, {} of {} mailbox(es) stored",
             spool.len(),
-            done.iter().filter(|(_, stored)| *stored).count(),
-            done.len()
+            done.iter().filter(|(_, refusal)| refusal.is_none()).count(),
+            self.accounts.len()
         );
     }
 
@@ -1329,11 +1385,14 @@ impl<'a> Connection<'a> {
             now,
         }
         .write(Action::Delivered, &delivered);
-        self.shared.delivery.deliver(
-            std::slice::from_ref(user),
-            &[b"Return-Path: <>\r\n", &report],
-            now,
-        )?;
+        let notice = Joined {
+            before: &[b"Return-Path: <>\r\n", &report],
+            file: None,
+            after: &[],
+        };
+        self.shared
+            .delivery
+            .deliver_notice_from(std::slice::from_ref(user), &notice, now)?;
         Ok(())
     }
 
@@ -1548,6 +1607,19 @@ fn may_have_arrived(found: &Resolution, accounts: &[Account]) -> bool {
         Resolution::Deliver(found) => found.iter().any(|a| accounts.contains(a)),
         Resolution::TryLater => true,
         Resolution::Unknown => false,
+    }
+}
+
+/// The reply to a delivery a quota refused. A full mailbox is a persistent transient failure (RFC 3463 section 3.3,
+/// `X.2.2`), so that the sender tries again when there may be room; a message larger than the whole quota never fits
+/// (`X.2.3`). 452 and 552 are those of RFC 1870 section 6.
+fn quota_refusal(error: StoreError) -> Option<(u16, &'static str)> {
+    match error {
+        StoreError::OverQuota => Some((452, "4.2.2 Mailbox full, try later")),
+        StoreError::LargerThanQuota => {
+            Some((552, "5.2.3 Message larger than the mailbox may hold"))
+        }
+        _ => None,
     }
 }
 

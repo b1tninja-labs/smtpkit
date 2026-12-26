@@ -242,11 +242,39 @@ listen-lmtp 127.0.0.1:2400
 ```
 
 It takes recipients that are local mailboxes and answers for each of them after the data: `250` once that recipient's
-copy is durable, `451` when storing it failed, so that only that one is sent again. It relays nothing and offers no
+copy is durable, `452` or `552` when the quota refuses it (see "Mailbox quota"), `451` when storing it failed, so that only that one is sent again. It relays nothing and offers no
 `AUTH`. **The mail server in front is trusted**: nothing about the sender is checked, `Authentication-Results` it wrote
 are left in place, and the per-window limits do not apply to it (the connection limits, sizes and timeouts do). Anybody
 who can connect can do the same, so only a loopback address is accepted, and never port 25 (section 5). A
 configuration may have `listen-lmtp` and no `listen`.
+
+## Mailbox quota
+
+`max-account-bytes` gives every mailbox the same quota; there is none unless it is given. What a mailbox holds is the
+size of every message file of its `new` (`docs/store.md`), trace fields included, and whatever another program put
+there, such as an IMAP server's `APPEND`. Give `imapkit-server`'s `max-account-bytes` the same number.
+
+| When | Reply |
+|---|---|
+| `RCPT` to a mailbox that holds the quota or more | `452 4.2.2`: mailbox full, try later |
+| `RCPT` after a `SIZE` larger than what is left | `452 4.2.2` |
+| `RCPT` after a `SIZE` larger than the whole quota | `552 5.2.3`: never |
+| end of the data, the message as stored does not fit what is left | `452 4.2.2` |
+| end of the data, the message as stored is larger than the whole quota | `552 5.2.3` |
+
+Over SMTP one reply at the end of the data covers every recipient: when one mailbox has no room nobody gets the
+message, and it is tried again for all of them. A sender that declares `SIZE` is refused the full one at `RCPT` and
+delivers to the rest; one that does not may hold the others back until it gives up. Over LMTP each recipient is answered
+alone. An address that goes to several mailboxes (a `Directory`'s) is refused while one of them has no room. The
+postmaster's mailbox has the same quota as any other.
+
+The delivery status notifications and reports this server writes to its own users are not refused, though they count.
+
+The quota is not a bound on the disk: `tmp`, `.spool` and the queue are outside it. It is exact only among the
+deliveries of one server process. Another process that writes the same store (a second server, an IMAP server's
+`APPEND` or `COPY`) is counted by what it has written and is not held off, so two writers at once can pass the quota by
+one message each. The answer at `RCPT` is what was so then; the store decides when it delivers. Each `RCPT` and each
+delivery reads the directory once for each mailbox.
 
 ## Chunking and binary mail
 
@@ -595,6 +623,7 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `alias` | `local@domain` and the mailbox it delivers to | any number | |
 | `postmaster` | a configured mailbox | once, required | |
 | `max-message-size` | octets, 65536 to 1073741824 | once | 10485760 |
+| `max-account-bytes` | octets, 1 to 2^60: the quota of each mailbox (see below) | once | none: no quota |
 | `max-connections` | open at once, 1 to 100000 | once | 100 |
 | `max-per-peer` | open at once from one address, 1 to 100000 | once | 10 |
 | `messages-per-window` | messages from one address per window, at least 1 | once | 100 |

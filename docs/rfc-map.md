@@ -158,6 +158,16 @@ refusal found after data has been written down discards it, and the reply is the
 | RFC 4291 §2.5.1, §2.5.5.2 | grouping IPv6 peers, mapped IPv4 |
 | RFC 5321 §4.3.2, §4.5.3.1.10; RFC 3463 §3.5, §3.6 (2026-12-14; no verified errata on these) | 451 at `MAIL` and `RCPT` and `X.4.3` while the directory cannot answer; 452 and `X.5.3` past the mailboxes of one delivery |
 
+Read for the mailbox quota (2026-12-25; no errata on RFC 1870 or RFC 2033, none verified on RFC 3463 §3.3):
+
+| Section | What it governs |
+|---|---|
+| RFC 3463 §3.3 | `X.2.2` mailbox full, a persistent transient failure; `X.2.3` message length past a per-mailbox limit, permanent |
+| RFC 5321 §4.2.2, §4.3.2, §4.5.3.1.10 | 452 and 552, at `RCPT` and after `DATA` |
+| RFC 1870 §6 | refusing a declared size at `RCPT` for one recipient, 452 or 552; no 552 after the data that the declared size did not foretell (should) |
+| RFC 2033 §4.2 | a reply for each recipient; its example answers 452 for a recipient over quota |
+| RFC 5321 §4.5.1, §6.1 | every reasonable effort for `postmaster`; a notification is not to be lost |
+
 ## Read for sender authentication (2026-12-13)
 
 | RFC | For | Sections read | Errata that changed the code |
