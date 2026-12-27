@@ -3,6 +3,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use dnskit::client::Transport;
@@ -34,6 +35,18 @@ fn remaining(end: Instant) -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
+/// Give up on a socket after `error`: at once, or after a timeout not before `end`. A socket's timeout can fire early (on
+/// Windows, by part of a millisecond), and the stub, asked what is next with time still left before its deadline, would
+/// send one query more into it. The socket is not read again: after a timeout its state is not to be relied on.
+fn give_up(error: &std::io::Error, end: Instant) -> Option<()> {
+    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+        if let Some(left) = remaining(end) {
+            thread::sleep(left);
+        }
+    }
+    None
+}
+
 fn over_udp(
     server: SocketAddr,
     message: &[u8],
@@ -56,7 +69,7 @@ fn over_udp(
         let length = match socket.recv(buffer) {
             Ok(length) => length,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(error) => return give_up(&error, end),
         };
         if taken(buffer.get(..length)?) {
             return Some(());
@@ -81,7 +94,7 @@ fn over_tcp(
             Ok(0) => return None,
             Ok(length) => length,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(error) => return give_up(&error, end),
         };
         let mut input = buffer.get(..length)?;
         while let Some(message) = messages.next_message(&mut input).ok()? {
@@ -89,5 +102,22 @@ fn over_tcp(
                 return Some(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_that_fires_early_is_waited_out_and_another_error_is_not() {
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            let end = Instant::now() + Duration::from_millis(200);
+            assert_eq!(give_up(&kind.into(), end), None);
+            assert!(Instant::now() >= end, "{kind:?}");
+        }
+        let end = Instant::now() + Duration::from_secs(60);
+        assert_eq!(give_up(&ErrorKind::ConnectionRefused.into(), end), None);
+        assert!(Instant::now() < end);
     }
 }
