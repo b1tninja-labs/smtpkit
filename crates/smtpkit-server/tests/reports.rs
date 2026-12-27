@@ -587,9 +587,12 @@ fn what_arrives_is_reported_to_the_domains_that_ask() {
     assert_eq!(delivered, 2);
 
     reports.send_now();
+    // The smarthost has the report before this server has read its reply: stopped in between, the report would stay
+    // queued, to be sent again, and be counted twice below.
     until("report", || {
         !far.delivered("remote.example", "carol").is_empty()
             && near.delivered("example.org", "alice").len() > delivered
+            && near.queued().is_empty()
     });
     let arrived = &far.delivered("remote.example", "carol")[0];
     assert!(
