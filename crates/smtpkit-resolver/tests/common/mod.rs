@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dnskit::server::{Config as ServerConfig, Reply, RequestContext, Responder};
 use dnskit::stream::{self, Reassembler};
@@ -105,14 +105,28 @@ impl Server {
         self.seen.lock().unwrap().clone()
     }
 
-    /// A resolver for tests that expect an answer: it waits long enough that a loaded machine does not fail them.
+    /// What was seen once there are `count` queries, for a test whose resolver gave up without waiting for the server
+    /// to read what it sent. After thirty seconds, whatever there is.
+    pub fn seen_at_least(&self, count: usize) -> Vec<Seen> {
+        let start = Instant::now();
+        while self.seen().len() < count && start.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.seen()
+    }
+
+    /// A resolver for tests that expect an answer: see [`patient`].
     pub fn resolver(&self) -> StubResolver {
-        let patient = Config {
-            timeout: Duration::from_secs(20),
-            deadline: Duration::from_secs(60),
-            ..config(&[self.address])
-        };
-        StubResolver::new(patient).unwrap()
+        StubResolver::new(patient(&[self.address])).unwrap()
+    }
+}
+
+/// For tests that expect an answer: waits long enough that a loaded machine does not fail them.
+pub fn patient(servers: &[SocketAddr]) -> Config {
+    Config {
+        timeout: Duration::from_secs(20),
+        deadline: Duration::from_secs(60),
+        ..config(servers)
     }
 }
 

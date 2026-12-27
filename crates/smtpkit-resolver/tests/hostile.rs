@@ -6,7 +6,9 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Server, a, config, encode, name, record, respond, responder, response, zone};
+use common::{
+    Server, a, config, encode, name, patient, record, respond, responder, response, zone,
+};
 use dnskit::wire::{Message, Rcode, Rdata, Type};
 use smtpkit_lookup::{Lookup, LookupError};
 use smtpkit_resolver::{Config, ConfigError, Random, RandomError, StubResolver};
@@ -74,7 +76,7 @@ fn datagram_from_another_port_is_ignored() {
         thread::sleep(Duration::from_millis(50));
         listener.send_to(&good(&query), peer).unwrap();
     });
-    let mut resolver = StubResolver::new(config(&[address])).unwrap();
+    let mut resolver = StubResolver::new(patient(&[address])).unwrap();
     assert_eq!(resolver.ipv4("host.lab.test"), Ok(vec![GOOD]));
 }
 
@@ -85,27 +87,31 @@ fn silence_is_temporary_after_the_configured_attempts() {
     let mut resolver = StubResolver::new(Config {
         timeout: Duration::from_millis(100),
         attempts: 3,
+        // Far off: a slow machine must not end the question before the attempts do.
+        deadline: Duration::from_secs(60),
         ..config(&[first.address, second.address])
     })
     .unwrap();
     assert_eq!(resolver.ipv4("host.lab.test"), Err(LookupError::Temporary));
-    assert_eq!((first.seen().len(), second.seen().len()), (3, 3));
+    let asked = (first.seen_at_least(3).len(), second.seen_at_least(3).len());
+    assert_eq!(asked, (3, 3));
 }
 
 #[test]
 fn deadline_bounds_the_whole_question() {
     let server = Server::start(|_, _| Vec::new());
     let mut resolver = StubResolver::new(Config {
-        timeout: Duration::from_secs(3),
+        timeout: Duration::from_secs(30),
         attempts: 3,
-        deadline: Duration::from_millis(300),
+        deadline: Duration::from_secs(2),
         ..config(&[server.address])
     })
     .unwrap();
     let start = Instant::now();
     assert_eq!(resolver.ipv4("host.lab.test"), Err(LookupError::Temporary));
-    assert!(start.elapsed() < Duration::from_secs(2));
-    assert_eq!(server.seen().len(), 1);
+    // Well under the first wait, which the deadline cuts short, with room for a loaded machine.
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(server.seen_at_least(1).len(), 1);
 }
 
 #[test]
@@ -115,7 +121,7 @@ fn ignored_datagrams_do_not_extend_the_timeout() {
         bad.header.id = bad.header.id.wrapping_add(1);
         let bad = encode(&bad);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(4) {
+        while start.elapsed() < Duration::from_secs(30) {
             let _ = listener.send_to(&bad, peer);
             thread::sleep(Duration::from_millis(10));
         }
@@ -127,7 +133,8 @@ fn ignored_datagrams_do_not_extend_the_timeout() {
     .unwrap();
     let start = Instant::now();
     assert_eq!(resolver.ipv4("host.lab.test"), Err(LookupError::Temporary));
-    assert!(start.elapsed() < Duration::from_secs(2));
+    // Had each datagram started the wait again, it would have lasted as long as they came.
+    assert!(start.elapsed() < Duration::from_secs(20));
 }
 
 #[test]
@@ -141,7 +148,7 @@ fn failure_codes_are_temporary_and_the_next_server_is_asked() {
             "{rcode:?}"
         );
         let working = Server::start(|query, _| vec![good(query)]);
-        let mut resolver = StubResolver::new(config(&[failing.address, working.address])).unwrap();
+        let mut resolver = StubResolver::new(patient(&[failing.address, working.address])).unwrap();
         assert_eq!(resolver.ipv4("host.lab.test"), Ok(vec![GOOD]), "{rcode:?}");
     }
 }
