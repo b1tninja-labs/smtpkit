@@ -350,3 +350,17 @@ a report that is set aside is still delivered, not refused.
 Choices: reports go by mail only, through the queue to the smarthost, so the TLS the report asks of its transport is
 assured only as far as the smarthost; what is counted is not kept across a restart.
 
+## Read for the record questions (2026-12-27)
+
+`RecordLookup` in `smtpkit-lookup`, answered by `smtpkit-resolver`.
+
+| Text | Sections read | What it decided |
+|---|---|---|
+| RFC 1035 (errata of §3.3.13: one, a typo) | §3.3.9, §3.3.13 | the fields of `MX` and `SOA` |
+| RFC 2181 (none on these sections) | §6.1, §10.1 | a zone has one `SOA`, so two are a failure; an alias has no other data |
+| RFC 7505 (no errata) | §3 | a null MX is preference 0 and `.` |
+| RFC 8659 (verified erratum 5934, on §7; held 7139, on the §4.2 ABNF: neither touches the record) | §3, §4.1 | the record's layout, the tag's characters, reserved flags passed on for the caller to ignore, climbing left to the caller |
+| IANA DNS parameters | RR TYPE 257 | the `CAA` type code |
+
+Choices: `CNAME` is followed as for every other question; a `CAA` record that cannot be read fails the whole set, since
+dropping it could hide a restriction; the value of a `CAA` record is handed over uninterpreted.

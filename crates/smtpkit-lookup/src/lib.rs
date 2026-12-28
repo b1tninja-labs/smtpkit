@@ -66,6 +66,78 @@ pub trait Lookup {
     fn ptr(&mut self, address: IpAddr) -> Result<Vec<String>, LookupError>;
 }
 
+/// The fields of an `SOA` record (RFC 1035 section 3.3.13). The names are presentation format without the trailing
+/// dot; a dot inside a label, as the mailbox in `RNAME` can have, is written `\.`. The times are in seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Soa {
+    /// `MNAME`: the primary name server.
+    pub mname: String,
+    /// `RNAME`: the mailbox of the person responsible, as a domain name.
+    pub rname: String,
+    /// The version number of the zone.
+    pub serial: u32,
+    /// When a secondary refreshes the zone.
+    pub refresh: u32,
+    /// When a failed refresh is tried again.
+    pub retry: u32,
+    /// When the zone stops being authoritative without a refresh.
+    pub expire: u32,
+    /// The `MINIMUM` field.
+    pub minimum: u32,
+}
+
+/// One `CAA` record (RFC 8659 section 4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caa {
+    /// The flags octet as published. Its reserved bits are to be ignored: see [`Caa::critical`].
+    pub flags: u8,
+    /// The property tag, ASCII letters and digits in the case published. Tags are matched without regard to case.
+    pub tag: String,
+    /// The property value, any octets.
+    pub value: Vec<u8>,
+}
+
+impl Caa {
+    /// Whether the Issuer Critical flag, the most significant bit, is set.
+    #[must_use]
+    pub const fn critical(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+}
+
+/// Questions for a caller that looks at what a domain publishes, beside those of [`Lookup`], which checking mail
+/// does not need. Each follows `CNAME` chains, as [`Lookup`] does; an implementation bounds them.
+///
+/// A name that exists without the record is an empty answer, a name that does not exist is
+/// [`LookupError::NoSuchDomain`], and [`LookupError::Temporary`] says that nothing is known.
+pub trait RecordLookup {
+    /// The `MX` records as preference and exchange, most preferred (lowest) first. A null MX (RFC 7505 section 3) is
+    /// preference 0 with the exchange `.`; records are returned as published, a null MX beside others included.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    fn mx_preferences(&mut self, name: &str) -> Result<Vec<(u16, String)>, LookupError>;
+
+    /// The `SOA` record at `name`, which the top of a zone has and no other name does: `None` for those. An alias is
+    /// followed, so for one the record is that of the name it leads to.
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`].
+    fn soa(&mut self, name: &str) -> Result<Option<Soa>, LookupError>;
+
+    /// The `CAA` records at `name` itself: the tree is not climbed. A caller after the Relevant Resource Record Set of
+    /// RFC 8659 section 3 asks again for each parent while the answer is empty or [`LookupError::NoSuchDomain`], and
+    /// stops at [`LookupError::Temporary`].
+    ///
+    /// # Errors
+    ///
+    /// See [`LookupError`]. A set with a record that cannot be read is [`LookupError::Temporary`], never a shorter
+    /// set.
+    fn caa(&mut self, name: &str) -> Result<Vec<Caa>, LookupError>;
+}
+
 /// Records held in memory, for tests. A name exists once anything is added under it or below it; every other name is
 /// [`LookupError::NoSuchDomain`].
 #[derive(Debug, Default)]
@@ -73,7 +145,9 @@ pub struct MemoryLookup {
     txt: BTreeMap<String, Vec<Vec<u8>>>,
     ipv4: BTreeMap<String, Vec<Ipv4Addr>>,
     ipv6: BTreeMap<String, Vec<Ipv6Addr>>,
-    mx: BTreeMap<String, Vec<String>>,
+    mx: BTreeMap<String, Vec<(u16, String)>>,
+    soa: BTreeMap<String, Vec<Soa>>,
+    caa: BTreeMap<String, Vec<Caa>>,
     ptr: BTreeMap<IpAddr, Vec<String>>,
     names: BTreeSet<String>,
     failing: BTreeSet<String>,
@@ -121,10 +195,32 @@ impl MemoryLookup {
         self.ipv6.entry(name).or_default().push(address);
     }
 
-    /// Add an `MX` record; records are returned in the order added.
+    /// Add an `MX` record with preference 10, or 0 for the null MX `.`; records of one preference are returned in the
+    /// order added.
     pub fn add_mx(&mut self, name: &str, exchange: &str) {
+        let preference = if exchange == "." { 0 } else { 10 };
+        self.add_mx_preference(name, preference, exchange);
+    }
+
+    /// Add an `MX` record with its preference.
+    pub fn add_mx_preference(&mut self, name: &str, preference: u16, exchange: &str) {
         let name = self.add(name);
-        self.mx.entry(name).or_default().push(exchange.to_string());
+        let records = self.mx.entry(name).or_default();
+        records.push((preference, exchange.to_string()));
+        // Stable: equal preferences keep the order added.
+        records.sort_by_key(|&(preference, _)| preference);
+    }
+
+    /// Set the `SOA` record of a name, in place of any set before.
+    pub fn add_soa(&mut self, name: &str, soa: Soa) {
+        let name = self.add(name);
+        self.soa.insert(name, alloc::vec![soa]);
+    }
+
+    /// Add a `CAA` record.
+    pub fn add_caa(&mut self, name: &str, caa: Caa) {
+        let name = self.add(name);
+        self.caa.entry(name).or_default().push(caa);
     }
 
     /// Add a `PTR` record for an address.
@@ -187,7 +283,11 @@ impl Lookup for MemoryLookup {
     }
 
     fn mx(&mut self, name: &str) -> Result<Vec<String>, LookupError> {
-        Self::find(&self.names, &self.failing, &self.mx, &mut self.asked, name)
+        Ok(self
+            .mx_preferences(name)?
+            .into_iter()
+            .map(|(_, exchange)| exchange)
+            .collect())
     }
 
     fn ptr(&mut self, address: IpAddr) -> Result<Vec<String>, LookupError> {
@@ -199,5 +299,20 @@ impl Lookup for MemoryLookup {
             .get(&address)
             .cloned()
             .ok_or(LookupError::NoSuchDomain)
+    }
+}
+
+impl RecordLookup for MemoryLookup {
+    fn mx_preferences(&mut self, name: &str) -> Result<Vec<(u16, String)>, LookupError> {
+        Self::find(&self.names, &self.failing, &self.mx, &mut self.asked, name)
+    }
+
+    fn soa(&mut self, name: &str) -> Result<Option<Soa>, LookupError> {
+        let records = Self::find(&self.names, &self.failing, &self.soa, &mut self.asked, name)?;
+        Ok(records.into_iter().next())
+    }
+
+    fn caa(&mut self, name: &str) -> Result<Vec<Caa>, LookupError> {
+        Self::find(&self.names, &self.failing, &self.caa, &mut self.asked, name)
     }
 }

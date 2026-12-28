@@ -1,4 +1,5 @@
-//! A DNS stub resolver: [`StubResolver`] answers the [`Lookup`] questions of SPF, DKIM and DMARC by asking recursive
+//! A DNS stub resolver: [`StubResolver`] answers the [`Lookup`] questions of SPF, DKIM and DMARC, and the
+//! [`RecordLookup`] ones of a caller looking at what a domain publishes, by asking recursive
 //! resolvers the caller names. It blocks, over `std` sockets; dnskit does the wire format, the response matching and
 //! the TCP framing.
 //!
@@ -39,6 +40,7 @@
 //!
 //! An answer is at most one DNS message, so no more than 65535 octets.
 
+mod caa;
 mod name;
 mod transport;
 
@@ -49,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use dnskit::client::stub::{self, Policy, Step};
 use dnskit::wire::{Name, Rcode, Rdata, Type};
-use smtpkit_lookup::{Lookup, LookupError};
+use smtpkit_lookup::{Caa, Lookup, LookupError, RecordLookup, Soa};
 
 pub use tlskit::tls::{Random, RandomError};
 /// The operating system's generator, the default source of query IDs.
@@ -467,5 +469,42 @@ impl Lookup for StubResolver {
                 _ => None,
             })
             .collect())
+    }
+}
+
+impl RecordLookup for StubResolver {
+    fn mx_preferences(&mut self, name: &str) -> Result<Vec<(u16, String)>, LookupError> {
+        Ok(self.mx_records(name)?.records)
+    }
+
+    fn soa(&mut self, name: &str) -> Result<Option<Soa>, LookupError> {
+        let mut found = self
+            .records(name::parse(name)?, Type::SOA)?
+            .into_iter()
+            .filter_map(|rdata| match rdata {
+                Rdata::Soa(soa) => Some(Soa {
+                    mname: name::text(&soa.mname),
+                    rname: name::text(&soa.rname),
+                    serial: soa.serial,
+                    refresh: soa.refresh,
+                    retry: soa.retry,
+                    expire: soa.expire,
+                    minimum: soa.minimum,
+                }),
+                _ => None,
+            });
+        let soa = found.next();
+        // A zone has one (RFC 2181 section 6.1): with more, neither can be taken for it.
+        if found.next().is_some() {
+            return Err(LookupError::Temporary);
+        }
+        Ok(soa)
+    }
+
+    fn caa(&mut self, name: &str) -> Result<Vec<Caa>, LookupError> {
+        self.records(name::parse(name)?, caa::TYPE)?
+            .iter()
+            .map(|rdata| caa::decode(rdata).ok_or(LookupError::Temporary))
+            .collect()
     }
 }
