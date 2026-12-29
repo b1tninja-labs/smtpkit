@@ -275,8 +275,28 @@ TLS reports, DMARC aggregate reports and reading feedback reports are built; the
 Not rows, because no RFC defines them here: DKIM2 (no draft of it is stored in `primarysource`; the datatracker was not
 checked), BIMI and sender rewriting for forwarded mail (SRS).
 
+## M7 accounts and sending from elsewhere
+
+Written 2026-12-28: the owner wants to run the server away from the sending machine, with logins for its users, and the webmail (`../mxweb`) needs the same. The account model is `mxkit-host`'s. Smarthost sending with credentials from a file is built (`smtp.host.submission.relay`, `smtp.host.relay.auth`). None of these rows depends on how the webmail's open W6 and W7 are decided.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `smtp.host.submission.from`: a submitted message whose `From` is not an address of the authenticated account is refused, for a password login and a trusted local one alike. Today only the envelope sender is checked and a foreign `From` is left unsigned. | RFC 6409 §6.1 (the envelope); `../mxweb/docs/threat-model.md` requirement 4 | `crates/smtpkit-server/tests/roadmap_stubs.rs::a_from_of_another_account_is_refused` |
+| [open] | `smtp.host.submission.sendas`: the envelope sender and `From` checks ask `mxkit-host` which addresses the account may send as, aliases included (`host.account.addresses`), so the server and a webmail cannot disagree. | RFC 6409 §6.1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::an_alias_of_the_account_may_send` |
+| [open] | `smtp.host.submission.local`: a local-only submission channel on which a named service is identified by the operating system's credentials of the connecting process, not a password, states which account it submits for, and is held to that account's sender rules, limits and signing. | `../mxweb/docs/architecture.md`, sending; D12 | `crates/smtpkit-server/tests/roadmap_stubs.rs::a_named_local_service_submits_for_an_account` |
+| [open] | `smtp.host.accounts.reload`: a new mailbox, address, domain or app password, a revoked one and a disabled account take effect without a restart. | `../mxweb/PLAN.md`, waiting on other projects | `crates/smtpkit-server/tests/roadmap_stubs.rs::account_changes_apply_without_a_restart` |
+| [open] | `smtp.host.tls.reload`: a renewed certificate and key are used for new connections without a restart, and a bad pair leaves the old one in use. | RFC 8314 §3.3 | `crates/smtpkit-server/tests/roadmap_stubs.rs::a_renewed_certificate_is_used_without_a_restart` |
+| [open] | `smtp.host.sessions.revoke`: revoking a password or disabling an account ends that account's live submission sessions, not only its next login. | `../mxweb/docs/threat-model.md` requirement 22 | `crates/smtpkit-server/tests/roadmap_stubs.rs::revoking_ends_a_live_session` |
+| [open] | `smtp.host.limits.auth`: failed logins are limited per account and per source address, across connections; a connection is not dropped before three failures. | RFC 4954 §9 | `crates/smtpkit-server/tests/roadmap_stubs.rs::failed_logins_are_limited_across_connections` |
+| [open] | `smtp.host.limits.send`: messages and recipients per account per period are limited in the server, so that a mail program is bound like a webmail; the refusal is temporary and a program can tell it from any other. | RFC 6409 §6.1 | `crates/smtpkit-server/tests/roadmap_stubs.rs::an_account_over_its_sending_limit_is_told_so` |
+| [open] | `smtp.host.events`: each login and failed login is recorded for its account with time, app password label, source address and outcome, and no secret. | AGENTS.md, no secret in a log | `crates/smtpkit-server/tests/roadmap_stubs.rs::logins_are_recorded_without_secrets` |
+| [open] | `smtp.host.domain.shared`: a domain can be declared shared: mail from a user to an address of it with no mailbox here is sent on, not refused, so this server can serve some of a domain's users. | RFC 5321 §3.3 | `crates/smtpkit-server/tests/roadmap_stubs.rs::a_shared_domain_address_elsewhere_is_sent_on` |
+| [open] | `smtp.host.deploy.example`: `docs/` holds a settings file and a service unit for a server reached over a private network, and a test loads the settings. | `docs/config.md` | `crates/smtpkit-server/tests/roadmap_stubs.rs::the_example_deployment_settings_load` |
+
 ## Open owner decisions
 
+- **D12, the trusted local channel on Windows.** A Unix socket with peer credentials works on Linux. On Windows the
+  nearest is a named pipe with an access list. Recommendation: build the Unix one first and refuse the setting on Windows.
 - **D1, TLS for a server on the internet.** `STARTTLS` and implicit TLS are built. `tlskit`'s server engines had one
   hostile-input review on 2026-12-12; its fixes (denial of service before the handshake among them) are on
   `tlskit`'s `main`, pushed (`3247377`). No external audit, no timing analysis, no RSA blinding; `tlskit` still calls its servers test peers (its D3).
