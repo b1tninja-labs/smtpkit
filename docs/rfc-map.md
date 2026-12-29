@@ -385,3 +385,11 @@ Read for the message `send` writes (2026-12-28; no verified errata on RFC 5322 �
 | RFC 5322 §3.6.1, §3.6.3, §3.6.4 | the date; `Bcc` recipients sent a copy with no `Bcc` field (the first method of §3.6.3); a unique `Message-ID` with a domain on its right |
 | RFC 2046 §4.5.1, §5.1.3 | `application/octet-stream` for what has no type of its own; `multipart/mixed` for attachments |
 | RFC 1870 §6 | the message's size is declared, and one over the server's is not sent |
+
+## Read for the sending limits (2026-12-28)
+
+No verified errata on RFC 3463 §3.8 or RFC 6409 §6.1). RFC 3463 §3.8 gives no code for a sending limit and says `X.7.1` is useful only as a permanent error, so the refusal is `451 4.7.0` with a text of its own. The IANA registry of RFC 5248 could not be read.
+
+| Source | Used for |
+|---|---|
+| RFC 3463 §3.8 | `4.7.0`, a temporary refusal by policy |

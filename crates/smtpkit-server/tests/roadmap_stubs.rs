@@ -47,12 +47,6 @@ fn failed_logins_are_limited_across_connections() {
 }
 
 #[test]
-#[ignore = "smtp.host.limits.send"]
-fn an_account_over_its_sending_limit_is_told_so() {
-    unimplemented!()
-}
-
-#[test]
 #[ignore = "smtp.host.events"]
 fn logins_are_recorded_without_secrets() {
     unimplemented!()

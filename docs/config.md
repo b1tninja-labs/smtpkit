@@ -96,6 +96,26 @@ A wrong password or unknown account is answered 535; the third on one connection
 `auth-failures-per-window` from one address further passwords are answered 454 without being looked at. An attacker
 with many addresses is not held by this: use long passwords.
 
+### Sending limits
+
+```text
+account-messages-per-period 50
+account-recipients-per-period 100
+server-messages-per-period 200
+server-recipients-per-period 400
+send-period 86400
+```
+
+These bound what is submitted, by account and for all accounts together, whatever address or connection is used. There
+is no limit unless its line is given. A recipient is one `RCPT` that was taken. A message is counted when its data has
+arrived, and not if it is then refused. A period starts with the first message counted in it.
+
+The refusal is temporary and has a text of its own: `451 4.7.0 Sending limit of this account reached, try later`, or
+`of this server`. It is given at `MAIL` when nothing is left, at `RCPT` for the recipient that would pass a limit, and
+after the data when another session used the rest in the meantime. A message with more recipients than a whole period
+allows is never taken as it stands. The counts are in memory: a restart starts them again. Mail that arrives on
+`listen`, `listen-tls` or `listen-lmtp`, and the reports the server writes itself, are not counted.
+
 ## Sending on through a smarthost
 
 With these lines an authenticated submitter may also write to other domains. Mail is queued on disk and handed to one
@@ -649,6 +669,11 @@ are not in order, and RFC 8601 §3 relays advice not to treat it as authenticati
 | `octets-per-window` | message octets from one address per window, at least 1 | once | 209715200 |
 | `commands-per-window` | commands from one address per window, at least 1 | once | 2000 |
 | `auth-failures-per-window` | failed authentications from one address per window, at least 1 | once | 10 |
+| `account-messages-per-period` | messages one account submits per period, at least 1 | once | none: no limit |
+| `account-recipients-per-period` | recipients of one account's messages per period, at least 1 | once | none: no limit |
+| `server-messages-per-period` | messages all accounts submit per period, at least 1 | once | none: no limit |
+| `server-recipients-per-period` | recipients of all accounts' messages per period, at least 1 | once | none: no limit |
+| `send-period` | seconds, 1 to 2592000 | once | 86400 |
 | `max-tracked-peers` | addresses the limiter remembers, 1 to 1000000 | once | 10000 |
 | `window` | seconds, 1 to 2592000 | once | 3600 |
 | `command-timeout` | seconds, 1 to 2592000 | once | 300 |

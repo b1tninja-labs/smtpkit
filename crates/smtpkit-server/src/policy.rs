@@ -25,6 +25,7 @@ use crate::Account;
 use crate::directory::{Directory, Resolution, SendAs};
 use crate::extras::{self, Extras};
 use crate::limits::LimitsConfig;
+use crate::sendlimit::SendLimits;
 
 /// Longest configuration text, in octets. It bounds every list the text can build.
 const MAX_CONFIG: usize = 1 << 20;
@@ -88,6 +89,8 @@ pub struct Settings {
     pub policy: Policy,
     /// Connection and rate limits.
     pub limits: LimitsConfig,
+    /// What submitters may send in a period.
+    pub send_limits: SendLimits,
     /// Where submitted mail for other domains goes; without it, nothing is sent on.
     pub relay: Option<RelaySettings>,
     /// How senders of arriving mail are checked; without it, they are not.
@@ -351,6 +354,7 @@ struct Draft {
     max_message_size: Option<usize>,
     max_account_bytes: Option<u64>,
     limits: LimitsConfig,
+    send_limits: SendLimits,
     domains: HashSet<String>,
     mailboxes: Vec<(usize, Account)>,
     aliases: Vec<(usize, Account, Account)>,
@@ -650,6 +654,19 @@ impl Draft {
                 self.relay.line(key, value)?;
             }
             _ if key.starts_with("relay-") => self.relay.line(key, value)?,
+            "account-messages-per-period" => {
+                self.send_limits.account_messages = Some(integer(value, 1, u64::MAX)?);
+            }
+            "account-recipients-per-period" => {
+                self.send_limits.account_recipients = Some(integer(value, 1, u64::MAX)?);
+            }
+            "server-messages-per-period" => {
+                self.send_limits.server_messages = Some(integer(value, 1, u64::MAX)?);
+            }
+            "server-recipients-per-period" => {
+                self.send_limits.server_recipients = Some(integer(value, 1, u64::MAX)?);
+            }
+            "send-period" => self.send_limits.period = seconds(value, 1)?,
             "max-tracked-peers" => limits.max_tracked_peers = integer(value, 1, MAX_TRACKED_PEERS)?,
             "window" => limits.window = seconds(value, 1)?,
             "command-timeout" => limits.command_timeout = seconds(value, 1)?,
@@ -792,6 +809,7 @@ impl Draft {
                 postmaster,
             },
             limits: self.limits,
+            send_limits: self.send_limits,
             relay,
             checks,
             dkim: self.dkim.into_iter().map(|(_, k)| k).collect(),

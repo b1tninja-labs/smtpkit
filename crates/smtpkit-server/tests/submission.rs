@@ -639,3 +639,103 @@ fn header_addresses_need_qualified_domains() {
     }
     assert_eq!(scratch.delivered("bob").len(), 2);
 }
+
+const ACCOUNT_LIMIT: &str = "451 4.7.0 Sending limit of this account reached";
+const SERVER_LIMIT: &str = "451 4.7.0 Sending limit of this server reached";
+
+/// A logged in session of `local`.
+fn logged_in(server: &Running, local: &str) -> Secured {
+    let mut peer = submissions(server);
+    peer.say(&auth_line(local, &format!("{local} test password")), "235");
+    peer
+}
+
+/// One message from `local` to each of `to`, up to and with the reply to its data.
+fn send_one(peer: &mut Secured, local: &str, to: &[&str]) {
+    peer.say(&format!("MAIL FROM:<{local}@example.org>\r\n"), "250");
+    for name in to {
+        peer.say(&format!("RCPT TO:<{name}@example.org>\r\n"), "250");
+    }
+    peer.say("DATA\r\n", "354");
+    peer.say("Subject: counted\r\n\r\nbody\r\n.\r\n", "250");
+}
+
+#[test]
+fn an_account_over_its_sending_limit_is_told_so() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "account-messages-per-period 2\n");
+    let mut peer = logged_in(&server, "alice");
+    send_one(&mut peer, "alice", &["bob"]);
+    send_one(&mut peer, "alice", &["bob"]);
+    peer.say("MAIL FROM:<alice@example.org>\r\n", ACCOUNT_LIMIT);
+    // The account is bound, not the connection; another account is not.
+    let mut again = logged_in(&server, "alice");
+    again.say("MAIL FROM:<alice@example.org>\r\n", ACCOUNT_LIMIT);
+    send_one(&mut logged_in(&server, "bob"), "bob", &["alice"]);
+    assert_eq!(scratch.delivered("bob").len(), 2);
+}
+
+#[test]
+fn recipients_are_counted_against_the_account() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "account-recipients-per-period 3\n");
+    let mut peer = logged_in(&server, "alice");
+    send_one(&mut peer, "alice", &["bob", "sales"]);
+    peer.say("MAIL FROM:<alice@example.org>\r\n", "250");
+    peer.say("RCPT TO:<bob@example.org>\r\n", "250");
+    peer.say("RCPT TO:<sales@example.org>\r\n", ACCOUNT_LIMIT);
+}
+
+#[test]
+fn all_accounts_together_are_held_to_the_server_limit() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "server-messages-per-period 1\n");
+    send_one(&mut logged_in(&server, "alice"), "alice", &["bob"]);
+    logged_in(&server, "bob").say("MAIL FROM:<bob@example.org>\r\n", SERVER_LIMIT);
+
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "server-recipients-per-period 1\n");
+    send_one(&mut logged_in(&server, "alice"), "alice", &["bob"]);
+    logged_in(&server, "bob").say("MAIL FROM:<bob@example.org>\r\n", SERVER_LIMIT);
+}
+
+#[test]
+fn a_message_that_is_not_taken_costs_nothing() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "account-messages-per-period 1\n");
+    let mut peer = logged_in(&server, "alice");
+    let reply = answer_to(&mut peer, "To: bob@sales\r\n");
+    assert!(reply.starts_with("554 "), "{reply}");
+    send_one(&mut peer, "alice", &["bob"]);
+}
+
+#[test]
+fn a_limit_met_between_mail_and_data_still_holds() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "account-messages-per-period 1\n");
+    let mut first = logged_in(&server, "alice");
+    let mut second = logged_in(&server, "alice");
+    second.say("MAIL FROM:<alice@example.org>\r\n", "250");
+    second.say("RCPT TO:<bob@example.org>\r\n", "250");
+    send_one(&mut first, "alice", &["bob"]);
+    second.say("DATA\r\n", "354");
+    second.say("Subject: late\r\n\r\nbody\r\n.\r\n", ACCOUNT_LIMIT);
+    assert_eq!(scratch.delivered("bob").len(), 1);
+}
+
+#[test]
+fn mail_from_elsewhere_is_not_held_to_a_sending_limit() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "server-messages-per-period 1\n");
+    send_one(&mut logged_in(&server, "alice"), "alice", &["bob"]);
+    let mut stream = connect(server.incoming);
+    assert!(clear_reply(&mut stream).starts_with("220 "));
+    for (line, code) in [
+        ("EHLO client.example.com\r\n", "250"),
+        ("MAIL FROM:<x@example.net>\r\n", "250"),
+        ("RCPT TO:<bob@example.org>\r\n", "250"),
+    ] {
+        stream.write_all(line.as_bytes()).unwrap();
+        assert!(clear_reply(&mut stream).starts_with(code), "{line}");
+    }
+}

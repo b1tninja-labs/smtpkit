@@ -22,6 +22,7 @@ use crate::queue::{Envelope, Queued, Staged};
 use crate::relay::{Relay, Site};
 use crate::report::{Action, Failed, Report};
 use crate::seal::Sealer;
+use crate::sendlimit::{Charge, Ledger};
 use crate::signing::Signers;
 use crate::spool::{Joined, Spool};
 use crate::store::{Delivery, MAX_RECIPIENTS, StoreError};
@@ -118,6 +119,8 @@ struct Shared {
     tls_reporting: Option<Arc<TlsReporting>>,
     /// Cloned for each message that is checked.
     resolver: Option<StubResolver>,
+    /// What submitters have sent of their limits.
+    sent: Ledger,
 }
 
 /// Asks a running [`Host`] that sends aggregate reports, DMARC or TLS, to send what it has counted now rather than at
@@ -295,6 +298,7 @@ impl Host {
             Arc::new(TlsReporting::new(from, SystemTime::now(), wait))
         });
         let limiter = Limiter::new(settings.limits.clone());
+        let sent = Ledger::new(settings.send_limits.clone());
         let shared = Arc::new(Shared {
             settings,
             delivery,
@@ -309,6 +313,7 @@ impl Host {
             reporting,
             tls_reporting,
             resolver,
+            sent,
         });
         let settings = &shared.settings;
         let kinds = [
@@ -835,9 +840,12 @@ impl<'a> Connection<'a> {
                 self.declared = mail.size;
                 match self.may_send_as(mail.from.as_ref()) {
                     // A decision is pending, so accepting cannot fail.
-                    SendAs::Allowed => {
-                        let _ = server.accept();
-                    }
+                    SendAs::Allowed => match self.within_send_limit(1) {
+                        Ok(()) => {
+                            let _ = server.accept();
+                        }
+                        Err((code, text)) => reject(server, code, text),
+                    },
                     SendAs::Refused => reject(server, 550, "5.7.1 Not your address"),
                     SendAs::TryLater => reject(server, 451, TRY_ADDRESS_LATER),
                 }
@@ -941,7 +949,43 @@ impl<'a> Connection<'a> {
             .map_or(&[], |(_, accounts)| accounts)
     }
 
+    /// Whether the submitter may still send a message to `recipients`. Asked at `MAIL` and `RCPT` so that a client
+    /// hears early; the count is made, and the last word said, when the message has arrived.
+    fn within_send_limit(&self, recipients: usize) -> Result<(), (u16, &'static str)> {
+        let Some(user) = self.user.as_ref().filter(|_| self.role.submission) else {
+            return Ok(());
+        };
+        self.shared
+            .sent
+            .check(user, recipients as u64, Instant::now())
+            .map_err(|over| {
+                eprintln!("{user} is at a sending limit");
+                over.reply()
+            })
+    }
+
+    /// Count the message against the submitter's sending limits and the server's.
+    fn charge_send(&self) -> Result<Option<Charge<'a>>, (u16, &'static str)> {
+        let Some(user) = self.user.as_ref().filter(|_| self.role.submission) else {
+            return Ok(None);
+        };
+        let shared: &'a Shared = self.shared;
+        let recipients = (self.resolved.len() + self.remote.len()) as u64;
+        match shared.sent.charge(user, recipients, Instant::now()) {
+            Ok(charge) => Ok(Some(charge)),
+            Err(over) => {
+                eprintln!("{user} is at a sending limit");
+                Err(over.reply())
+            }
+        }
+    }
+
     fn recipient(&mut self, server: &mut Server, to: &Recipient) {
+        let with_this_one = self.resolved.len() + self.remote.len() + 1;
+        if let Err((code, text)) = self.within_send_limit(with_this_one) {
+            reject(server, code, text);
+            return;
+        }
         match self.shared.addresses().recipient(to) {
             Resolution::Deliver(accounts) => self.local_recipient(server, to, accounts),
             Resolution::TryLater => reject(server, 451, TRY_ADDRESS_LATER),
@@ -1084,6 +1128,8 @@ impl<'a> Connection<'a> {
         if accounts.is_empty() && self.remote.is_empty() {
             return Err((451, "4.3.0 Local error"));
         }
+        // Counted now, and taken back unless the message is kept.
+        let charge = self.charge_send()?;
         if self.role.submission {
             if let Some(why) = unqualified_address(spool.head()) {
                 return Err((554, why));
@@ -1165,6 +1211,9 @@ impl<'a> Connection<'a> {
             accounts.len(),
             self.remote.len()
         );
+        if let Some(charge) = charge {
+            charge.keep();
+        }
         self.report_on(checked, spool, &id);
         Ok(())
     }

@@ -19,6 +19,7 @@ mod report;
 mod revocation;
 mod schedule;
 mod seal;
+pub mod sendlimit;
 mod signing;
 mod spool;
 pub mod store;
