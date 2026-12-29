@@ -159,6 +159,15 @@ stand in for the public internet, and no exchanger made by others has been tried
 | [ok] | `smtp.client.refusals`: a refusal or a 421 at any stage ends the transaction with that stage and reply. | RFC 5321 §4.3.2 | `crates/smtpkit/tests/client.rs::server_refusals_end_the_transaction` |
 | [ok] | `smtp.client.auth`: `AUTH` with any `mxkit-sasl` mechanism, only inside TLS by default, and nothing is sent when it fails. | RFC 4954 §4 | `crates/smtpkit/tests/client.rs::authenticates_before_mail_inside_tls_only` |
 | [ok] | `smtp.client.pipelining`: commands are grouped when offered, within a window, every reply checked. | RFC 2920 §3.1 | `crates/smtpkit/tests/client.rs::commands_are_grouped_and_every_reply_is_checked` |
+| [ok] | `smtp.client.submit`: `submit` sends one message and envelope through a submission service, `AUTH` after `STARTTLS`, without the caller writing the loop; its login, users and authorities files may start with a byte order mark, and a bundle may have text between certificates. | RFC 8314 §3.3; RFC 4954 §4; RFC 7468 §5.2 | `crates/smtpkit-server/tests/send.rs::a_message_is_submitted_after_starttls` |
+| [ok] | `smtp.client.submit.implicit`: it submits over implicit TLS too. | RFC 8314 §3.3 | `crates/smtpkit-server/tests/send.rs::a_message_is_submitted_over_implicit_tls` |
+| [ok] | `smtp.client.submit.verified`: a certificate with no path to a trusted authority, for another name, or (unless switched off) of unknown revocation status is sent nothing; chain and name cannot be switched off. | RFC 7817 §3; RFC 8314 §3.3 | `crates/smtpkit-server/tests/send.rs::a_certificate_that_does_not_verify_is_sent_nothing` |
+| [ok] | `smtp.client.submit.clear`: without `STARTTLS` nothing is sent, the password least of all. | RFC 3207 §6; RFC 4954 §4 | `crates/smtpkit-server/tests/send.rs::a_server_without_starttls_is_never_given_the_password` |
+| [ok] | `smtp.client.submit.partial`: refused recipients are named, and every one refused is an error. | RFC 5321 §3.3 | `crates/smtpkit-server/tests/send.rs::a_refused_recipient_is_told_of` |
+| [ok] | `smtp.client.submit.unconfirmed`: a session lost after the message and before its reply is told apart from one where nothing was sent. | RFC 5321 §6.1 | `crates/smtpkit-server/tests/send.rs::a_reply_lost_after_the_message_is_said_to_be_unconfirmed` |
+| [ok] | `smtp.client.submit.early`: bare line ends, a bad address and no recipient are refused before anything is connected to. | RFC 5321 §2.3.8, §4.1.1.4 | `crates/smtpkit-server/tests/send.rs::what_may_not_be_sent_is_refused_before_connecting` |
+| [ok] | `smtp.client.submit.secret`: the login is in no `Debug` output and no error. | `AGENTS.md` invariant 7 | `crates/smtpkit-server/tests/send.rs::the_login_is_in_no_debug_output` |
+| [ok] | `smtp.host.send`: `smtpkit-server send` sends a message from a file or standard input, takes the password from a file or standard input and from no argument, and exits 2 when only some recipients got it. | docs/quickstart.md | `crates/smtpkit-server/tests/send.rs::the_send_command_submits_a_file_of_plain_lines` |
 
 ## M4 further extensions
 

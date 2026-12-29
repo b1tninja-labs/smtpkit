@@ -20,7 +20,7 @@ use certpath_fetch::http::{Client, Config, Limits};
 use certpath_tlskit::{TlskitDigests, TlskitVerifier};
 
 use crate::policy::Revocation;
-use crate::verify::Accepted;
+use crate::verify::{Accepted, Judged};
 
 /// The largest CRL read.
 const MAX_CRL: usize = 10 << 20;
@@ -80,6 +80,16 @@ impl Checker {
             private,
             cache: Mutex::new(CrlCache::new(CACHED_CRLS, CACHED_OCTETS)),
         }
+    }
+
+    /// What is found of the certificate a handshake left in `judged`; `None` when none was accepted.
+    pub(crate) fn judged(&self, judged: &Judged) -> Option<Finding> {
+        let accepted = judged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .and_then(Result::ok)?;
+        Some(self.check(&accepted))
     }
 
     pub(crate) fn check(&self, accepted: &Accepted) -> Finding {

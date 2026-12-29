@@ -2,7 +2,9 @@
 
 One setting per line: a key, white space, its value. Empty lines and lines whose first character is `#` are
 ignored; there are no comments after a value. An unknown key, a second use of a key that may occur once, a repeated
-entry and a bad value are errors that name the line. The whole file is at most 1 MiB.
+entry and a bad value are errors that name the line. The whole file is at most 1 MiB. A path is the rest of its
+line, without quotes, and a relative one is taken from the directory the server is started in. To relay through a
+provider on this host alone, start with [`quickstart.md`](quickstart.md).
 
 ## Example
 
@@ -46,11 +48,18 @@ RSA key; the server warns at start. A sender too old to offer the extended main 
 ## Submission
 
 `listen-submission` (port 587, `STARTTLS`) and `listen-submissions` (port 465, TLS at once) take mail from this host's
-own users. Both need `tls-certificate`, `tls-key` and `users`. A submitter:
+own users. Both need `tls-certificate`, `tls-key` and `users`, inside TLS even on loopback. They are not enough alone:
+there has to be a `listen` or `listen-lmtp` line too (`listen 127.0.0.1:2525` where nothing is to arrive from
+outside). A submitter:
 
 - authenticates with `AUTH PLAIN`, offered only inside TLS, under the full address, `alice@example.org`;
 - sends as an address that delivers to their own mailbox (their aliases too), or with `<>`;
 - reaches local mailboxes and, when a smarthost is configured (below), mailboxes in other domains.
+
+A `domain` line makes the whole domain this server's own. An address in it that is no `mailbox` or `alias` is refused
+(`550 5.1.1`) and one that is gets delivered here: neither goes to a smarthost. Since a submitter sends as their own
+mailbox, somebody whose address is at a domain shared with others (a mail provider's) cannot relay to the others at
+it; `smtpkit-server send` can (`quickstart.md`).
 
 Only the envelope sender is checked, not the `From` header field. A message without `Message-ID` is given one. The
 `Received` field of a submitted message shows recipients the address the user sent from.
@@ -75,7 +84,10 @@ One account a line, each a configured `mailbox`; no password is stored. Make a l
 
     smtpkit-server hash-password alice@example.org
 
-which reads the password from standard input (typed input is echoed; pipe it in to avoid that). A line is
+which reads the password from standard input (typed input is echoed; pipe it in to avoid that) and prints the line:
+add it to the file. In Windows PowerShell `>` writes UTF-16, which is refused; write
+`... | Out-File -Encoding ascii users`, and use an ASCII password if it is piped in. A UTF-8 byte order mark at the
+start of the file is left out. A line is
 `account SCRAM-SHA-256 iterations salt stored-key server-key`, the last three in base64, what `SCRAM-SHA-256` stores
 (RFC 5802 section 2.1). Keep the file readable by the server alone: it allows guessing at leisure. A password is
 prepared with `SASLprep` (RFC 4013), and one with a character newer than Unicode 3.2, such as most emoji, is refused. The file is read once, at start.
@@ -99,7 +111,14 @@ queue /var/spool/smtpkit
 - The connection is always inside TLS: `STARTTLS` on port 587, or `relay-tls implicit` on port 465. The smarthost's
   certificate must lead to one of the authorities in `relay-ca` and name `relay-host`. There is no way to switch either
   off. A certificate that signs itself cannot be its own authority here. Revocation is asked about (below).
-- `relay-credentials` is a file of two lines, the user name and the password, in clear: let only the server read it.
+- `relay-credentials` is a file of two lines, the user name and the password, in clear (UTF-8, a byte order mark at
+  its start left out): let only the server read it. They are given with `AUTH PLAIN`, the only mechanism used to a
+  smarthost: not `LOGIN`, and no OAuth. A smarthost that does not offer `PLAIN` is sent nothing.
+- `relay-ca` is a file of PEM certificates; text between them, as a system's bundle has, is ignored. Linux has
+  `/etc/ssl/certs/ca-certificates.crt`. Windows has no such file; Git for Windows ships
+  `C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt`.
+- Reports and delay notices are files under `<store>/<domain>/<local>/new` (`store.md`). This server has no way to
+  read them but the directory.
 - The queue directory holds messages and their addresses; it belongs to one server. A submitter is told 250 once the
   message is there.
 - A recipient, sender or message the smarthost refuses with a 5yz reply is reported to the submitter at once, in a

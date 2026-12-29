@@ -96,6 +96,7 @@ impl Secured {
         self.flush();
     }
 
+    #[allow(dead_code)] // Not every test binary drives a client.
     pub fn reply(&mut self) -> String {
         loop {
             let text = String::from_utf8_lossy(&self.received).into_owned();
@@ -125,6 +126,7 @@ impl Secured {
         }
     }
 
+    #[allow(dead_code)]
     pub fn say(&mut self, text: &str, code: &str) -> String {
         self.client.send_application_data(text.as_bytes()).unwrap();
         self.flush();

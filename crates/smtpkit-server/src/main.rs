@@ -2,24 +2,34 @@
 //!
 //! `smtpkit-server hash-password <local@domain>` reads a password from standard input and prints the line for the
 //! users file.
+//!
+//! `smtpkit-server send ...` sends one message through a submission service (`smtpkit_server::submit`).
 
+use std::ffi::OsString;
 use std::io::{BufRead, Read};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use smtpkit::Domain;
 use smtpkit_server::auth::{DEFAULT_ITERATIONS, random_salt, users_line};
 use smtpkit_server::driver::Host;
-use smtpkit_server::policy::Settings;
+use smtpkit_server::policy::{Revocation, Settings};
 use smtpkit_server::store::DirStore;
+use smtpkit_server::submit::{Login, Server, Tls, submit};
 use smtpkit_server::{Account, unsubscribe_address};
 
 const USAGE: &str = "usage: smtpkit-server <settings-file> [--stop-on-stdin-eof]
        smtpkit-server hash-password <local@domain>
-       smtpkit-server unsubscribe-address <settings-file>";
+       smtpkit-server unsubscribe-address <settings-file>
+       smtpkit-server send --host <name> --ca <file> [--login <file>|-] --from <address> --to <address>...
+                           [--implicit-tls] [--port <number>] [--hostname <name>]
+                           [--revocation require|if-available|off] [<message-file>|-]";
 /// No settings file needs to be larger than this.
 const MAX_SETTINGS: u64 = 1 << 20;
 /// Longest password line read.
 const MAX_PASSWORD_LINE: u64 = 1024;
+/// The largest message `send` reads.
+const MAX_SEND: u64 = 64 << 20;
 /// Longest URI line read.
 const MAX_URI_LINE: u64 = 4096;
 
@@ -35,7 +45,8 @@ fn hash_password(account: &str) -> Result<(), String> {
         .take(MAX_PASSWORD_LINE)
         .read_line(&mut line)
         .map_err(|e| format!("cannot read the password: {e}"))?;
-    let password = line.strip_suffix('\n').unwrap_or(&line);
+    let line = line.strip_prefix('\u{feff}').unwrap_or(&line);
+    let password = line.strip_suffix('\n').unwrap_or(line);
     let password = password.strip_suffix('\r').unwrap_or(password);
     let salt = random_salt().ok_or("the system gave no random octets")?;
     let entry = users_line(&account, password, &salt, DEFAULT_ITERATIONS)
@@ -63,6 +74,136 @@ fn unsubscriber(settings: &Settings) -> Result<(), String> {
     let (list, recipient) = unsubscribe_address(settings, line.trim())?;
     println!("{list} {recipient}");
     Ok(())
+}
+
+/// What `send` was told to do.
+struct Send {
+    server: Server,
+    login: Option<OsString>,
+    from: Option<String>,
+    to: Vec<String>,
+    message: Option<OsString>,
+}
+
+/// Read the arguments of `send`. A refusal never quotes one: it may be a password put where none belongs.
+fn send_arguments(arguments: &[OsString]) -> Option<Send> {
+    let (mut host, mut ca, mut port, mut login, mut from) = (None, None, None, None, None);
+    let (mut name, mut message, mut revocation) = (None, None, None);
+    let (mut to, mut implicit) = (Vec::new(), false);
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let text = argument.to_str();
+        let mut value = || arguments.next();
+        let mut word = || value().and_then(|v| v.to_str()).map(str::to_owned);
+        match text {
+            Some("--host") if host.is_none() => host = Some(word()?),
+            Some("--ca") if ca.is_none() => ca = Some(value()?.clone()),
+            Some("--port") if port.is_none() => {
+                port = Some(word()?.parse().ok().filter(|&p: &u16| p != 0)?);
+            }
+            Some("--login") if login.is_none() => login = Some(value()?.clone()),
+            Some("--from") if from.is_none() => from = Some(word()?),
+            Some("--to") => to.push(word()?),
+            Some("--hostname") if name.is_none() => name = Some(Domain::parse(&word()?).ok()?),
+            Some("--implicit-tls") => implicit = true,
+            Some("--revocation") if revocation.is_none() => {
+                revocation = Some(match word()?.as_str() {
+                    "require" => Revocation::Require,
+                    "if-available" => Revocation::IfAvailable,
+                    "off" => Revocation::Off,
+                    _ => return None,
+                });
+            }
+            Some(option) if option.len() > 1 && option.starts_with('-') => return None,
+            _ if message.is_none() => message = Some(argument.clone()),
+            _ => return None,
+        }
+    }
+    let message = message.filter(|m| m != "-");
+    // Standard input holds one of the two.
+    if to.is_empty() || (message.is_none() && login.as_ref().is_some_and(|l| l == "-")) {
+        return None;
+    }
+    let tls = if implicit {
+        Tls::Implicit
+    } else {
+        Tls::StartTls
+    };
+    let mut server = Server::new(&host?, tls, ca?);
+    server.port = port.unwrap_or(server.port);
+    server.name = name;
+    server.revocation = revocation.unwrap_or(server.revocation);
+    Some(Send {
+        server,
+        login,
+        from: from.map(|f| if f == "<>" { String::new() } else { f }),
+        to,
+        message,
+    })
+}
+
+/// The message in `path`, or on standard input. A text file whose lines end in a line feed alone, as an editor on
+/// Unix writes it, is given its carriage returns; one that holds any carriage return is left as it is.
+fn read_message(path: Option<&OsString>) -> Result<Vec<u8>, String> {
+    let mut message = Vec::new();
+    let read = match path {
+        Some(path) => {
+            std::fs::File::open(path).and_then(|f| f.take(MAX_SEND + 1).read_to_end(&mut message))
+        }
+        None => std::io::stdin()
+            .lock()
+            .take(MAX_SEND + 1)
+            .read_to_end(&mut message),
+    };
+    read.map_err(|e| format!("cannot read the message: {e}"))?;
+    if message.len() as u64 > MAX_SEND {
+        return Err("the message is over 64 MiB".into());
+    }
+    if message.is_empty() {
+        return Err("the message is empty".into());
+    }
+    if !message.contains(&b'\r') {
+        message = message
+            .split(|&b| b == b'\n')
+            .collect::<Vec<_>>()
+            .join(&b"\r\n"[..]);
+    }
+    Ok(message)
+}
+
+/// `Ok(false)` when the message went to some of the recipients and not to all.
+fn send_one(arguments: &[OsString]) -> Result<bool, String> {
+    let Send {
+        mut server,
+        login,
+        from,
+        to,
+        message,
+    } = send_arguments(arguments).ok_or(USAGE)?;
+    // `--from` has to be said, `<>` included.
+    let from = from.ok_or(USAGE)?;
+    server.login = match login {
+        Some(file) if file == "-" => {
+            Some(Login::read(std::io::stdin().lock()).map_err(|e| format!("standard input: {e}"))?)
+        }
+        Some(file) => Some(Login::from_file(file.as_ref())?),
+        None => None,
+    };
+    let message = read_message(message.as_ref())?;
+    let to: Vec<&str> = to.iter().map(String::as_str).collect();
+    let from = Some(from.as_str()).filter(|f| !f.is_empty());
+    let sent = submit(&server, from, &to, &message).map_err(|e| format!("not sent: {e}"))?;
+    for recipient in &sent.accepted {
+        println!("sent to {recipient}");
+    }
+    for (recipient, reply) in &sent.refused {
+        eprintln!(
+            "not sent to {recipient}: {} {}",
+            reply.code(),
+            reply.lines().join(" ")
+        );
+    }
+    Ok(sent.refused.is_empty())
 }
 
 fn run() -> Result<(), String> {
@@ -128,6 +269,18 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|a| a == "send") {
+        return match send_one(&arguments[1..]) {
+            Ok(true) => ExitCode::SUCCESS,
+            // Some went and some did not.
+            Ok(false) => ExitCode::from(2),
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

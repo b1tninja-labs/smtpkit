@@ -101,6 +101,8 @@ impl Users {
         let mut entries = HashMap::new();
         let mut iterations = DEFAULT_ITERATIONS;
         let mut seen_any = false;
+        // Some editors and shells put a byte order mark first.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {

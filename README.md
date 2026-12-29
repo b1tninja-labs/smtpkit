@@ -38,6 +38,18 @@ checks are new and have met only a loopback DNS server, and the TLS engine has h
 on loopback only; sending on was tried against a Python `ssl` (OpenSSL) peer over TLS 1.3 and 1.2, and against no real
 smarthost. It expects `../mxkit`, `../cryptokit`, `../certpath`, `../dnskit` and `../tlskit` (with `pemkit`, `x509kit`, `berkit`) beside this repository.
 
+## Sending mail now
+
+[`docs/quickstart.md`](docs/quickstart.md) sends through your provider: one message with `smtpkit-server send`, or a
+relay on `127.0.0.1`. From a program, `smtpkit_server::submit::submit` sends message octets with an envelope over
+verified TLS and blocks until the server has answered:
+
+```rust,ignore
+let mut server = Server::new("smtp.provider.example", Tls::StartTls, "ca-bundle.crt");
+server.login = Some(Login::from_file(Path::new("login"))?);
+let sent = submit(&server, Some("me@example.org"), &["you@example.net"], message)?;
+```
+
 ## Receiving, in your own program
 
 ```rust

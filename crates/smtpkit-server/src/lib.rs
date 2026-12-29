@@ -23,6 +23,7 @@ mod signing;
 mod spool;
 pub mod store;
 mod sts;
+pub mod submit;
 pub mod tls;
 mod tlsreport;
 pub mod trace;

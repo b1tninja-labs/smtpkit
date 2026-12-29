@@ -29,7 +29,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -42,8 +42,7 @@ use smtpkit::{
 };
 use smtpkit_lookup::ascii_form;
 use tlskit::Alert;
-use tlskit::tls::{ConfigBuilder, Event};
-use tlskit_io::random;
+use tlskit::tls::Event;
 
 use crate::Account;
 use crate::aggregate;
@@ -57,7 +56,7 @@ use crate::schedule::{self, Limits, Schedule};
 use crate::spool::{self, Joined};
 use crate::store::Delivery;
 use crate::tlsreport::{Https, QUEUE_PREFIX, TlsReporting};
-use crate::verify::{Anchors, Judged, Verifier};
+use crate::verify::{self, Anchors, Judged, Verifier};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -73,11 +72,63 @@ pub(crate) const NO_TLS: &str = "5.7.10";
 /// How much of a greeting is looked at for the server's name.
 const MAX_GREETING: usize = 512;
 
-/// The name and password for the smarthost. `Debug` shows neither.
+/// The name and password for a smarthost. `Debug` shows neither.
 #[derive(Clone)]
-pub(crate) struct Login {
-    name: String,
-    password: String,
+pub struct Login {
+    pub(crate) name: String,
+    pub(crate) password: String,
+}
+
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Login(redacted)")
+    }
+}
+
+impl Login {
+    /// A name and a password to authenticate with `AUTH PLAIN`.
+    ///
+    /// # Errors
+    ///
+    /// A text that holds neither, for one that cannot be sent.
+    pub fn new(name: &str, password: &str) -> Result<Self, String> {
+        PlainClient::new("", name, password)
+            .map_err(|_| "a name or password that cannot be sent")?;
+        Ok(Self {
+            name: name.into(),
+            password: password.into(),
+        })
+    }
+
+    /// The two lines of a credentials file, the user name and the password. A byte order mark is left out.
+    ///
+    /// # Errors
+    ///
+    /// A text that holds nothing of what was read.
+    pub fn read(source: impl Read) -> Result<Self, String> {
+        let mut text = String::new();
+        source
+            .take(MAX_CREDENTIALS)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let mut lines = text.strip_prefix('\u{feff}').unwrap_or(&text).lines();
+        let (Some(name), Some(password), None) = (lines.next(), lines.next(), lines.next()) else {
+            return Err("expected the user name and the password, a line each".into());
+        };
+        Self::new(name, password)
+    }
+
+    /// As [`read`](Self::read), from a file.
+    ///
+    /// # Errors
+    ///
+    /// A text that names the file and never its content.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(Self::read)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
 }
 
 /// Where mail goes.
@@ -218,7 +269,7 @@ impl Drop for Claim<'_> {
 
 /// How long the reply awaited at `stage` may take: the minimum per-command timeouts of RFC 5321 section 4.5.3.2,
 /// which a sender SHOULD allow. It names none for `EHLO`, `STARTTLS` or `AUTH`, which are given what `MAIL` is.
-fn reply_timeout(stage: Option<Stage>) -> Duration {
+pub(crate) fn reply_timeout(stage: Option<Stage>) -> Duration {
     let minutes = match stage {
         Some(Stage::Data) => 2,
         Some(Stage::Content) => 10,
@@ -268,7 +319,11 @@ impl Relay {
         let anchors = Anchors::load(&settings.ca)?;
         let way = match &settings.route {
             Route::Smarthost(smarthost) => {
-                let login = smarthost.credentials.as_ref().map(read_login).transpose()?;
+                let login = smarthost
+                    .credentials
+                    .as_deref()
+                    .map(Login::from_file)
+                    .transpose()?;
                 Way::Smarthost(smarthost.clone(), login)
             }
             Route::Direct(direct) => {
@@ -844,45 +899,17 @@ impl Relay {
         hop: &Hop<'_>,
         judged: &Judged,
     ) -> Result<tlskit::tls::Client<Verifier>, Trouble> {
-        let name = hop.name;
-        // An address is not sent as a server name.
-        let config = ConfigBuilder {
-            server_name: name
-                .parse::<std::net::IpAddr>()
-                .is_err()
-                .then(|| name.to_owned()),
-            ..ConfigBuilder::default()
-        };
-        let broken = |e: tlskit::Error| Trouble::Network(format!("TLS: {e}"));
-        let verifier = Verifier::new(
-            self.anchors.clone(),
-            name,
-            Arc::clone(judged),
-            !matches!(hop.demand, Demand::Verified | Demand::Dane),
-        );
-        let verifier = match hop.dane {
-            Some(records) => verifier.by_records(Arc::clone(records)),
-            None => verifier,
-        };
-        tlskit::tls::Client::new(
-            config
-                .build()
-                .map_err(|e| Trouble::Network(format!("TLS: {e}")))?,
-            random::boxed(),
-            verifier,
-        )
-        .map_err(broken)
+        let lenient = !matches!(hop.demand, Demand::Verified | Demand::Dane);
+        verify::client(&self.anchors, hop.name, judged, lenient, hop.dane).map_err(Trouble::Network)
     }
 
     /// Whether the certificate just accepted may be used, by what is known of its revocation.
     fn unrevoked(&self, judged: &Judged) -> Result<(), Trouble> {
-        let accepted = judged
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .and_then(Result::ok)
+        let found = self
+            .revocation
+            .judged(judged)
             .ok_or_else(|| Trouble::Tls("TLS: the certificate was not judged".into()))?;
-        match self.revocation.check(&accepted) {
+        match found {
             Finding::Good => Ok(()),
             Finding::Revoked => Err(Trouble::Tls(
                 "TLS: the server's certificate is revoked".into(),
@@ -1086,7 +1113,11 @@ pub(crate) fn prepare(stream: &TcpStream) -> io::Result<()> {
 }
 
 /// Write all of `data`, and no longer than until `deadline` for a peer that takes it an octet at a time.
-fn write_by(stream: &mut TcpStream, mut data: &[u8], deadline: Option<Instant>) -> io::Result<()> {
+pub(crate) fn write_by(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     while !data.is_empty() {
         if deadline.is_some_and(|d| Instant::now() > d) {
             return Err(ErrorKind::TimedOut.into());
@@ -1137,7 +1168,7 @@ fn send_content(
 }
 
 /// Write protocol octets. While a handshake runs they wait in the client.
-fn send(
+pub(crate) fn send(
     stream: &mut TcpStream,
     tls: Option<&mut tlskit::tls::Client<Verifier>>,
     secured: bool,
@@ -1282,27 +1313,6 @@ fn permanent(error: &ClientError) -> Option<(String, Option<String>)> {
         }
         _ => None,
     }
-}
-
-fn read_login(path: &PathBuf) -> Result<Login, String> {
-    let wrong = |what: &str| format!("{}: {what}", path.display());
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_CREDENTIALS).read_to_string(&mut text))
-        .map_err(|e| wrong(&e.to_string()))?;
-    let mut lines = text.lines();
-    let (Some(name), Some(password), None) = (lines.next(), lines.next(), lines.next()) else {
-        return Err(wrong(
-            "expected the user name and the password, a line each",
-        ));
-    };
-    // Refused now rather than on every attempt.
-    PlainClient::new("", name, password)
-        .map_err(|_| wrong("a name or password that cannot be sent"))?;
-    Ok(Login {
-        name: name.into(),
-        password: password.into(),
-    })
 }
 
 #[cfg(test)]

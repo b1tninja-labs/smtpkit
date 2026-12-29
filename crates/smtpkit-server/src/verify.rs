@@ -24,7 +24,9 @@ use certpath_tlskit::TlskitVerifier;
 use cryptokit::sha2::{sha256, sha512};
 use smtpkit_resolver::Tlsa;
 use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::tls::ConfigBuilder;
 use tlskit::{Alert, sigverify};
+use tlskit_io::random;
 use tlskit_pki::{pem, spki};
 
 use crate::dane::{DANE_EE, DANE_TA, Dane};
@@ -61,7 +63,10 @@ impl Anchors {
         std::fs::File::open(file)
             .and_then(|f| f.take(MAX_ANCHOR_FILE).read_to_string(&mut text))
             .map_err(|e| wrong(&e.to_string()))?;
-        let blocks = pem::parse_all(&text).map_err(|_| wrong("not PEM"))?;
+        // A system's bundle has the name of each authority above it, which only the lenient reading takes. A byte
+        // order mark would hide the first certificate in that text.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let blocks = pem::parse_all_with(text, pem::Mode::Lenient).map_err(|_| wrong("not PEM"))?;
         let mut anchors: Vec<Vec<u8>> = blocks
             .into_iter()
             .filter(|b| b.label == "CERTIFICATE")
@@ -93,6 +98,29 @@ pub(crate) struct Accepted {
 
 /// Where a [`Verifier`] leaves its judgement of the certificate.
 pub(crate) type Judged = Arc<Mutex<Option<Result<Accepted, Alert>>>>;
+
+/// A TLS client for one connection to `name`, that judges the server's certificate into `judged`: by `anchors`, or by
+/// `dane`'s records when there are some. With `lenient` the connection goes on whatever the judgement is.
+pub(crate) fn client(
+    anchors: &Anchors,
+    name: &str,
+    judged: &Judged,
+    lenient: bool,
+    dane: Option<&Arc<Dane>>,
+) -> Result<tlskit::tls::Client<Verifier>, String> {
+    // An address is not sent as a server name.
+    let config = ConfigBuilder {
+        server_name: name.parse::<IpAddr>().is_err().then(|| name.to_owned()),
+        ..ConfigBuilder::default()
+    };
+    let config = config.build().map_err(|e| format!("TLS: {e}"))?;
+    let verifier = Verifier::new(anchors.clone(), name, Arc::clone(judged), lenient);
+    let verifier = match dane {
+        Some(records) => verifier.by_records(Arc::clone(records)),
+        None => verifier,
+    };
+    tlskit::tls::Client::new(config, random::boxed(), verifier).map_err(|e| format!("TLS: {e}"))
+}
 
 /// The judgement of one handshake with the host `name`.
 #[derive(Debug)]

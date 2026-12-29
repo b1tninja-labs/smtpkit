@@ -364,3 +364,15 @@ assured only as far as the smarthost; what is counted is not kept across a resta
 
 Choices: `CNAME` is followed as for every other question; a `CAA` record that cannot be read fails the whole set, since
 dropping it could hide a restriction; the value of a `CAA` record is handed over uninterpreted.
+
+## Read for sending one message (2026-12-28)
+
+No verified errata on these sections.
+
+| Section | What it governs |
+|---|---|
+| RFC 8314 §3.3 | implicit TLS on 465 and `STARTTLS` on 587; the client validates the certificate as RFC 7817 says |
+| RFC 5321 §4.1.4 | an address literal as the `EHLO` argument where there is no host name to give |
+| RFC 5321 §6.1 | what a 250 takes on, and why a lost reply leaves the outcome unknown |
+| RFC 7468 §5.2 | explanatory text between the certificates of a bundle |
+
