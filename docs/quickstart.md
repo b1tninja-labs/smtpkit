@@ -36,8 +36,42 @@ You need:
 
 ## Send one message
 
-Write the message to a file, header section, empty line, body. Nothing is added to it, so give it these fields
-yourself:
+The program can write the message from options, or send one you wrote yourself. In PowerShell, with `$smtp` set to
+`C:\path\to\smtpkit-server.exe` and each command on one line:
+
+    & $smtp send --host smtp.provider.example --ca ca-bundle.crt --login login --from you@example.org --to friend@example.net --subject "a test" --text body.txt
+
+With a display name, more recipients, an HTML body beside the text and two files:
+
+    & $smtp send --host smtp.provider.example --ca ca-bundle.crt --login login --from you@example.org --from-name "Your Name" --to friend@example.net --cc other@example.net --bcc hidden@example.net --subject "the report" --text body.txt --html body.html --attach report.pdf --attach photo.jpg
+
+The text from a pipe, and a look at the message without sending it:
+
+    "It works." | & $smtp send --host smtp.provider.example --ca ca-bundle.crt --login login --from you@example.org --to friend@example.net --subject "a test" --text -
+
+    & $smtp send --dry-run --from you@example.org --to friend@example.net --subject "a test" --text body.txt | Out-File -Encoding ascii preview.eml
+
+- The program writes `Date` (in UTC), a `Message-ID` of its own and the MIME structure. It needs `--text`, `--html`
+  or `--attach`; `--subject` alone is refused.
+- `--to`, `--cc`, `--bcc` and `--attach` may be repeated; at least one recipient is needed. Addresses are bare,
+  `local@domain`; only `From` can have a name (`--from-name`). `--bcc` recipients get the message and are written
+  nowhere in it. `--from "<>"` cannot be used here.
+- `--text` and `--html` files are UTF-8, with or without a byte order mark; `-` reads standard input, for one of
+  `--text`, `--html` and `--login`. **Windows PowerShell 5.1** pipes ASCII to programs unless `$OutputEncoding`
+  is set, turning other letters into `?`, and its `>` writes UTF-16: for such text give a file saved as UTF-8
+  (`Set-Content -Encoding utf8`).
+- An attachment's type is taken from its extension: `csv`, `gif`, `htm`, `html`, `jpeg`, `jpg`, `json`, `md`,
+  `pdf`, `png`, `txt`, `zip`; anything else is `application/octet-stream`. No character set is declared for an
+  attached text file, so a reader may show one that is not ASCII wrongly.
+- Text, HTML and attachments together are at most 64 MiB. Attachments grow by about a third in the message, and a
+  server that states a smaller `SIZE` is not sent it: `message larger than the server accepts`.
+- `--dry-run` writes the message to standard output and connects to nothing; `--host`, `--ca` and `--login` are
+  not needed and no login is read.
+- These options cannot be given together with a message file.
+
+### A message you wrote yourself
+
+Write it to a file, header section, empty line, body. Nothing is added to it, so give it these fields yourself:
 
     From: you@example.org
     To: friend@example.net
@@ -54,7 +88,8 @@ Then, on one line:
 - Port 587 with `STARTTLS` unless told otherwise; `--implicit-tls` for port 465; `--port` for another.
 - The certificate must lead to an authority in `--ca` and name `--host`, and the password is sent only inside TLS.
   Neither can be switched off.
-- Repeat `--to` for more recipients. `--from "<>"` is the null sender.
+- Repeat `--to` for more recipients; they are the envelope, whatever the header says. `--from "<>"` is the null
+  sender.
 - Leave out the file, or write `-`, to read the message from standard input. `--login -` reads the two login lines
   from standard input instead, and then the message has to be a file. No option takes the password.
 - A message whose lines end in a line feed alone is given carriage returns; one that holds any carriage return is
@@ -66,7 +101,7 @@ Then, on one line:
   could not be asked. `--revocation if-available` sends anyway, still refusing a certificate known to be revoked.
 - Nothing is queued or retried.
 
-From Rust, the same is `smtpkit_server::submit::submit`, which takes the envelope and the message octets.
+Sending from Rust is `smtpkit_server::submit::submit`, which takes the envelope and the message octets.
 
 ## A relay on 127.0.0.1
 

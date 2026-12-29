@@ -376,3 +376,12 @@ No verified errata on these sections.
 | RFC 5321 §6.1 | what a 250 takes on, and why a lost reply leaves the outcome unknown |
 | RFC 7468 §5.2 | explanatory text between the certificates of a bundle |
 
+
+Read for the message `send` writes (2026-12-28; no verified errata on RFC 5322 §3.6.1, §3.6.3 or §3.6.4, or on RFC 2046
+§4.5.1 and §5.1.3):
+
+| Section | What it governs |
+|---|---|
+| RFC 5322 §3.6.1, §3.6.3, §3.6.4 | the date; `Bcc` recipients sent a copy with no `Bcc` field (the first method of §3.6.3); a unique `Message-ID` with a domain on its right |
+| RFC 2046 §4.5.1, §5.1.3 | `application/octet-stream` for what has no type of its own; `multipart/mixed` for attachments |
+| RFC 1870 §6 | the message's size is declared, and one over the server's is not sent |

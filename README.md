@@ -41,7 +41,8 @@ smarthost. It expects `../mxkit`, `../cryptokit`, `../certpath`, `../dnskit` and
 ## Sending mail now
 
 [`docs/quickstart.md`](docs/quickstart.md) sends through your provider: one message with `smtpkit-server send`, or a
-relay on `127.0.0.1`. From a program, `smtpkit_server::submit::submit` sends message octets with an envelope over
+relay on `127.0.0.1`. `send` takes a whole message from a file, or writes one from `--subject`, `--text`, `--html`,
+`--attach`, `--cc` and `--bcc`, and `--dry-run` shows it without connecting. From a program, `smtpkit_server::submit::submit` sends message octets with an envelope over
 verified TLS and blocks until the server has answered:
 
 ```rust,ignore

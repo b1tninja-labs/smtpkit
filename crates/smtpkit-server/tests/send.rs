@@ -37,6 +37,11 @@ struct Service {
 
 impl Service {
     fn start(listener: &str) -> Self {
+        Self::start_with(listener, "")
+    }
+
+    /// The same with more settings lines; dave and erin have mailboxes too.
+    fn start_with(listener: &str, more: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let directory = std::env::temp_dir().join(format!(
             "smtpkit-send-{}-{}",
@@ -63,8 +68,9 @@ impl Service {
         let text = format!(
             "hostname smarthost.test\nlisten 127.0.0.1:0\n{listener} 127.0.0.1:0\nstore {}\n\
              domain example.org\ndomain remote.example\nmailbox alice@example.org\n\
-             mailbox carol@remote.example\npostmaster alice@example.org\nusers {}\n\
-             tls-certificate {}\ntls-key {}\n",
+             mailbox carol@remote.example\nmailbox dave@remote.example\n\
+             mailbox erin@remote.example\npostmaster alice@example.org\nusers {}\n\
+             tls-certificate {}\ntls-key {}\n{more}",
             directory.display(),
             directory.join("users").display(),
             data("relay-test-only-cert.pem"),
@@ -88,7 +94,11 @@ impl Service {
     }
 
     fn delivered(&self) -> Vec<String> {
-        let new = self.directory.join("remote.example/carol/new");
+        self.delivered_to("carol")
+    }
+
+    fn delivered_to(&self, name: &str) -> Vec<String> {
+        let new = self.directory.join(format!("remote.example/{name}/new"));
         let Ok(entries) = std::fs::read_dir(new) else {
             return Vec::new();
         };
@@ -404,4 +414,301 @@ fn the_send_command_submits_a_file_of_plain_lines() {
         "{said}"
     );
     assert_eq!(service.delivered().len(), 2);
+}
+
+/// An empty directory of its own for the files of a test.
+fn files(name: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("smtpkit-compose-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+/// The value of the first header field `name` of `message`.
+fn field<'a>(message: &'a str, name: &str) -> &'a str {
+    let header = message.split("\r\n\r\n").next().unwrap();
+    header
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("no {name}: {header}"))
+}
+
+/// The message a dry run writes.
+fn dry_run(arguments: &[&str], input: &[u8]) -> String {
+    let done = command(&[&["--dry-run"], arguments].concat(), input);
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(done.stderr, b"", "{done:?}");
+    String::from_utf8(done.stdout).unwrap()
+}
+
+#[test]
+fn the_send_command_writes_the_message_itself() {
+    let service = Service::start("listen-submission");
+    let port = service.address.port().to_string();
+    let file = |name: &str| service.directory.join(name).display().to_string();
+    let (ca, login) = (file("ca.pem"), file("login"));
+    // A byte order mark, as some editors write first, is not part of the body.
+    std::fs::write(file("body.html"), format!("{BOM}<p>in HTML</p>\n")).unwrap();
+    std::fs::write(file("Report.PDF"), b"%PDF-1.7 not really").unwrap();
+    std::fs::write(file("data.unknown"), [0, 13, 0xff]).unwrap();
+    let (html, pdf, data) = (file("body.html"), file("Report.PDF"), file("data.unknown"));
+    let arguments = [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--ca",
+        &ca,
+        "--revocation",
+        "off",
+        "--login",
+        &login,
+        "--from",
+        "alice@example.org",
+        "--from-name",
+        "Alice Example",
+        "--to",
+        "carol@remote.example",
+        "--cc",
+        "dave@remote.example",
+        "--bcc",
+        "erin@remote.example",
+        "--subject",
+        "Gr\u{fc}\u{df}e",
+        "--text",
+        "-",
+        "--html",
+        &html,
+        "--attach",
+        &pdf,
+        "--attach",
+        &data,
+    ];
+    let done = command(&arguments, b"in plain text\n");
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(
+        done.stdout,
+        b"sent to carol@remote.example\nsent to dave@remote.example\nsent to erin@remote.example\n"
+    );
+
+    // Each of To, Cc and Bcc has it, and nothing in it names the Bcc.
+    for name in ["carol", "dave", "erin"] {
+        let delivered = service.delivered_to(name);
+        assert_eq!(delivered.len(), 1, "{name}");
+        assert!(!delivered[0].contains("erin"), "{}", delivered[0]);
+        assert!(!delivered[0].contains("Bcc"), "{}", delivered[0]);
+    }
+    let message = &service.delivered()[0];
+    for expected in [
+        "From: Alice Example <alice@example.org>\r\n",
+        "To: carol@remote.example\r\n",
+        "Cc: dave@remote.example\r\n",
+        "Subject: =?UTF-8?B?R3LDvMOfZQ==?=\r\n",
+        "Content-Type: multipart/mixed;",
+        "Content-Type: multipart/alternative;",
+        "Content-Type: text/plain; charset=\"us-ascii\"\r\n",
+        "\r\nin plain text\r\n",
+        "Content-Type: text/html; charset=\"us-ascii\"\r\n",
+        "\r\n<p>in HTML</p>\r\n",
+        "Content-Type: application/pdf\r\n",
+        "Content-Disposition: attachment; filename=\"Report.PDF\"\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "filename=\"data.unknown\"\r\n",
+        "\r\nAA3/\r\n",
+    ] {
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+}
+
+#[test]
+fn a_written_message_has_a_date_and_an_identifier_and_boundaries_of_its_own() {
+    let directory = files("unique");
+    std::fs::write(directory.join("a.png"), b"png").unwrap();
+    let attach = directory.join("a.png").display().to_string();
+    let arguments = [
+        "--from",
+        "alice@example.org",
+        "--to",
+        "carol@remote.example",
+        "--text",
+        "-",
+        "--attach",
+        &attach,
+    ];
+    let one = dry_run(&arguments, b"hello\n");
+    let two = dry_run(&arguments, b"hello\n");
+    assert!(field(&one, "Date").ends_with(" +0000"), "{one}");
+    let id = field(&one, "Message-ID");
+    assert!(id.starts_with('<') && id.ends_with("@example.org>"), "{id}");
+    assert_ne!(id, field(&two, "Message-ID"));
+    let boundary = |m: &str| m.split("boundary=").nth(1).unwrap()[..24].to_owned();
+    assert_ne!(boundary(&one), boundary(&two));
+    assert!(one.contains("Content-Type: image/png\r\n"), "{one}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_dry_run_writes_the_message_and_connects_to_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let ca = data("relay-test-only-ca.pem");
+    // The login file is not opened: there is none.
+    let server = [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--ca",
+        &ca,
+        "--login",
+        "no-such-file",
+        "--from",
+        "alice@example.org",
+        "--to",
+        "carol@remote.example",
+    ];
+    let written = dry_run(
+        &[&server[..], &["--subject", "s", "--text", "-"]].concat(),
+        b"hello\n",
+    );
+    assert!(written.ends_with("\r\n\r\nhello\r\n"), "{written}");
+    // A message given as it is comes out as it would be sent.
+    let given = dry_run(&server, b"Subject: a\n\nb\n");
+    assert_eq!(given, "Subject: a\r\n\r\nb\r\n");
+    let connected = listener.accept();
+    assert!(connected.is_err(), "{connected:?}");
+}
+
+#[test]
+fn the_two_forms_are_not_mixed_and_nothing_is_injected() {
+    let from = ["--dry-run", "--from", "alice@example.org"];
+    let to = ["--to", "carol@remote.example"];
+    let refused = |arguments: &[&str]| {
+        let done = command(arguments, b"");
+        assert_eq!(done.status.code(), Some(1), "{arguments:?}: {done:?}");
+        assert_eq!(done.stdout, b"", "{arguments:?}");
+        String::from_utf8(done.stderr).unwrap()
+    };
+    let with = |more: &[&str]| refused(&[&from[..], &to, more].concat());
+
+    for option in [
+        "--subject",
+        "--text",
+        "--html",
+        "--attach",
+        "--cc",
+        "--bcc",
+        "--from-name",
+    ] {
+        for message in ["message.eml", "-"] {
+            let said = with(&[option, "a@example.org", message]);
+            assert!(said.contains("two ways to send"), "{option}: {said}");
+        }
+    }
+    let alone = with(&["--subject", "s"]);
+    assert!(alone.contains("--text, --html or --attach"), "{alone}");
+    for twice in [
+        ["--text", "-", "--html", "-"],
+        ["--text", "-", "--login", "-"],
+    ] {
+        let said = with(&twice);
+        assert!(said.contains("standard input"), "{said}");
+    }
+
+    for (option, value) in [
+        ("--subject", "s\r\nBcc: mallory@example.net"),
+        ("--subject", "s\nBcc: mallory@example.net"),
+        ("--from-name", "a\r\nBcc: mallory@example.net"),
+    ] {
+        let said = with(&[option, value, "--text", "-"]);
+        assert!(said.contains("cannot write"), "{said}");
+        assert!(!said.contains("mallory"), "{said}");
+    }
+    for option in ["--to", "--cc", "--bcc"] {
+        for value in [
+            "mallory@example.net\r\nBcc: x@example.net",
+            "Mallory <mallory@example.net>",
+            "mallory@example.net, x@example.net",
+            "mallory",
+        ] {
+            let said = with(&[option, value, "--text", "-"]);
+            assert!(said.contains(option), "{value:?}: {said}");
+            assert!(!said.contains("mallory"), "{said}");
+        }
+    }
+    // A header field needs an address.
+    let null = refused(&[
+        "--dry-run",
+        "--from",
+        "<>",
+        "--to",
+        "carol@remote.example",
+        "--text",
+        "-",
+    ]);
+    assert!(null.contains("--from"), "{null}");
+}
+
+#[test]
+fn what_is_read_for_a_message_is_bounded() {
+    let directory = files("bounds");
+    let large = directory.join("large.bin");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let large = large.display().to_string();
+    let common = [
+        "--dry-run",
+        "--from",
+        "alice@example.org",
+        "--to",
+        "carol@remote.example",
+    ];
+    // One octet of text and a file that alone would fit.
+    let done = command(
+        &[&common[..], &["--text", "-", "--attach", &large]].concat(),
+        b"x",
+    );
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    assert_eq!(done.stdout, b"");
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(said.contains("over 64 MiB"), "{said}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_message_over_the_servers_size_is_not_sent() {
+    let service = Service::start_with("listen-submission", "max-message-size 70000\n");
+    let port = service.address.port().to_string();
+    let file = |name: &str| service.directory.join(name).display().to_string();
+    let (ca, login, large) = (file("ca.pem"), file("login"), file("large.bin"));
+    std::fs::write(&large, vec![0; 100_000]).unwrap();
+    let done = command(
+        &[
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--ca",
+            &ca,
+            "--revocation",
+            "off",
+            "--login",
+            &login,
+            "--from",
+            "alice@example.org",
+            "--to",
+            "carol@remote.example",
+            "--attach",
+            &large,
+        ],
+        b"",
+    );
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(said.contains("larger than the server accepts"), "{said}");
+    assert_eq!(service.delivered(), [] as [String; 0]);
 }
