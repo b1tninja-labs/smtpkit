@@ -4,14 +4,36 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Sans-I/O SMTP client and server protocol library in Rust."
+description = "Sans-I/O mail libraries: the DNS questions trait, and as features the SMTP client and server protocol, SPF, DKIM, DMARC, MTA-STS and the mail reports."
 readme = "../../README.md"
 publish = false
 
+# No default features: a program that only checks policy gets neither the protocol, SASL nor any cryptography.
+[features]
+# The SMTP client and server and the codec they share, at the crate root, with SASL.
+protocol = ["dep:cryptokit", "dep:mxkit", "mxkit/sasl"]
+# SPF (RFC 7208), the module `spf`.
+spf = []
+# DKIM and ARC, the module `dkim`.
+dkim = ["dep:cryptokit", "cryptokit/bignum", "cryptokit/ed25519", "cryptokit/rsa", "cryptokit/sha2", "dep:mxkit"]
+# DMARC policy discovery and evaluation, the module `dmarc`.
+dmarc = []
+# MTA-STS, the module `mtasts`.
+mtasts = []
+# TLS reports (RFC 8460), the module `tlsrpt`.
+tlsrpt = ["dep:mxkit", "mxkit/message"]
+# Feedback reports (RFC 5965), the module `feedback`.
+feedback = ["dep:mxkit", "mxkit/message"]
+# DMARC aggregate reports (RFC 9990), the module `dmarc_report`.
+dmarc-report = ["dmarc", "dep:mxkit", "mxkit/message"]
+
 [dependencies]
-cryptokit = { path = "../../../cryptokit", version = "0.2.0", default-features = false }
-mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
-mxkit-sasl = { path = "../../../mxkit/crates/mxkit-sasl", version = "0.1.0" }
+cryptokit = { path = "../../../cryptokit", version = "0.2.0", default-features = false, optional = true }
+mxkit = { path = "../../../mxkit/crates/mxkit", version = "0.1.0", optional = true }
+
+[dev-dependencies]
+# The crate's own tests run with every feature, so that plain `cargo test` covers them.
+smtpkit = { path = ".", features = ["dkim", "dmarc-report", "feedback", "mtasts", "protocol", "spf", "tlsrpt"] }
 
 [lints]
 workspace = true

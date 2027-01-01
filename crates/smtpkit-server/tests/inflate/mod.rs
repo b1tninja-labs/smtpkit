@@ -1,4 +1,4 @@
-//! Enough of RFC 1951 to read a report's attachment, as `smtpkit-report`'s tests read it.
+//! Enough of RFC 1951 to read a report's attachment, as `smtpkit::report`'s tests read it.
 
 /// Bits from the least significant end of each octet.
 struct Reader<'a> {

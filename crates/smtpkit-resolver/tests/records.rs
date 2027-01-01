@@ -4,7 +4,7 @@ mod common;
 
 use common::{Server, a, cname, encode, name, record, response, zone};
 use dnskit::wire::{Rcode, Rdata, Record, Soa as WireSoa, Type};
-use smtpkit_lookup::{Caa, LookupError, RecordLookup, Soa};
+use smtpkit::lookup::{Caa, LookupError, RecordLookup, Soa};
 
 const CAA: Type = Type(257);
 

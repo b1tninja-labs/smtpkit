@@ -8,7 +8,7 @@
 //! An answer the resolver could not validate is a failure (`SERVFAIL`), and a failed `TLSA` question leaves the
 //! exchanger unused: it is never read as "no records". An answer without `AD` is as good as none.
 
-use smtpkit_lookup::LookupError;
+use smtpkit::lookup::LookupError;
 use smtpkit_resolver::{StubResolver, Tlsa};
 
 /// The most usable `TLSA` records of one name that are kept. A name with more is not used.

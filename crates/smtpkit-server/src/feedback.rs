@@ -9,8 +9,8 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use smtpkit_dmarc::{Author, author_domain};
-use smtpkit_feedback::{FeedbackError, FeedbackReport, FeedbackType};
+use smtpkit::dmarc::{Author, author_domain};
+use smtpkit::feedback::{FeedbackError, FeedbackReport, FeedbackType};
 
 use crate::Account;
 use crate::seal::Sealer;

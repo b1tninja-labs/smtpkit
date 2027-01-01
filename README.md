@@ -5,8 +5,14 @@ policy and report libraries have their own sections.
 
 | Crate | What |
 |---|---|
-| `smtpkit` | sans-I/O, `no_std`: the receiving server, the sending client and the codec they share |
+| `smtpkit` | sans-I/O, `no_std`: the libraries; each part below is a cargo feature |
 | `smtpkit-server` | the server you can run: sockets, mailboxes, delivery store, trace fields, limits |
+| `smtpkit-resolver` | the DNS stub resolver that answers `smtpkit::lookup` questions |
+
+`smtpkit` has no default features. `smtpkit::lookup` is always built. `protocol` is the receiving server, the sending
+client, the codec they share and `smtpkit::sasl`. `spf`, `dkim`, `dmarc`, `mtasts`, `tlsrpt` and `feedback` are each
+the module of the same name, and `dmarc-report` is `smtpkit::dmarc_report`. RSA and Ed25519 come with `dkim` only, so
+a program that checks policy builds no cryptography unless it asks.
 
 ## Running the server
 
@@ -53,6 +59,8 @@ let sent = submit(&server, Some("me@example.org"), &["you@example.net"], message
 
 ## Receiving, in your own program
 
+With the feature `protocol`:
+
 ```rust
 use smtpkit::{Config, Domain, Event, Reply, Server};
 
@@ -91,37 +99,38 @@ With a `resolver` configured, the server checks arriving mail and writes `Authen
 DMARC policy only if told to (`docs/config.md`). An ARC chain is validated and its result recorded, as is whether the peer's reverse name leads back to it (`iprev`); a passing chain
 does not soften DMARC. The checks are libraries with no I/O:
 
-| Crate | What it does | Not yet |
+| Module | What it does | Not yet |
 |---|---|---|
-| `smtpkit-spf` | SPF evaluation (RFC 7208) | |
-| `smtpkit-dkim` | DKIM verification with `rsa-sha256` and `ed25519-sha256`, signing with `rsa-sha256` | Ed25519 signing; RSA signing has no blinding |
-| `smtpkit-dkim`, `arc` | ARC validation and sealing (RFC 8617, experimental) | the server seals nothing; untried against other implementations |
-| `smtpkit-dmarc` | DMARC policy discovery and alignment (RFC 9989) | IDNA2008 validity tests |
+| `smtpkit::spf` | SPF evaluation (RFC 7208) | |
+| `smtpkit::dkim` | DKIM verification with `rsa-sha256` and `ed25519-sha256`, signing with `rsa-sha256` | Ed25519 signing; RSA signing has no blinding |
+| `smtpkit::dkim`, `arc` | ARC validation and sealing (RFC 8617, experimental) | the server seals nothing; untried against other implementations |
+| `smtpkit::dmarc` | DMARC policy discovery and alignment (RFC 9989) | IDNA2008 validity tests |
 
 All three take internationalized domain names (RFC 8616): U-labels are lower-cased and Punycode-encoded before they
 are looked up or compared, without the IDNA2008 validity tests, which need the Unicode tables.
 
-They ask DNS questions through the `smtpkit-lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
+They ask DNS questions through the `smtpkit::lookup` trait. `smtpkit-resolver` answers them over UDP and TCP with
 `dnskit`, from resolvers you name, using dnskit's stub resolver for retries and the memory of failures; it does not validate
 DNSSEC; with `dane on` the server believes what a validating resolver on the same host says it validated.
 For a caller that looks at what a domain publishes, `RecordLookup` asks for `MX` preferences, `SOA` and `CAA`.
 
 ## Policies and reports
 
-Libraries with no I/O. The server uses four: `smtpkit-dmarc-report`, to send DMARC aggregate reports about what
-arrives, `smtpkit-feedback`, to read abuse reports, `smtpkit-mtasts`, to honour policies when delivering directly,
-and `smtpkit-tlsrpt`, to report on the TLS of those deliveries; each only when configured (`docs/config.md`). None of
+Libraries with no I/O. The server uses four: `smtpkit::dmarc_report`, to send DMARC aggregate reports about what
+arrives, `smtpkit::feedback`, to read abuse reports, `smtpkit::mtasts`, to honour policies when delivering directly,
+and `smtpkit::tlsrpt`, to report on the TLS of those deliveries; each only when configured (`docs/config.md`). None of
 them has been tried against another implementation.
 
-| Crate | What it does | Left to the caller |
+| Module | What it does | Left to the caller |
 |---|---|---|
-| `smtpkit-mtasts` | MTA-STS records, policies, MX matching and caching decisions (RFC 8461) | the HTTPS fetch, the cache, applying it when sending |
-| `smtpkit-tlsrpt` | TLS reports: the record, the JSON, the message (RFC 8460) | gathering results, DKIM signing, sending by mail or HTTPS |
-| `smtpkit-dmarc-report` | DMARC aggregate reports: rows, XML, destinations, the message (RFC 9990) | keeping a period's results, DKIM signing, sending |
-| `smtpkit-feedback` | reading abuse feedback reports (RFC 5965) | receiving them, checking who sent them |
-| `smtpkit-report` | what the report crates share: gzip, `mailto` addresses, dates, the report message | |
+| `smtpkit::mtasts` | MTA-STS records, policies, MX matching and caching decisions (RFC 8461) | the HTTPS fetch, the cache, applying it when sending |
+| `smtpkit::tlsrpt` | TLS reports: the record, the JSON, the message (RFC 8460) | gathering results, DKIM signing, sending by mail or HTTPS |
+| `smtpkit::dmarc_report` | DMARC aggregate reports: rows, XML, destinations, the message (RFC 9990) | keeping a period's results, DKIM signing, sending |
+| `smtpkit::feedback` | reading abuse feedback reports (RFC 5965) | receiving them, checking who sent them |
+
+`tlsrpt` and `dmarc_report` share a private module: gzip, `mailto` addresses, dates and the report message.
 
 ## Documents
 
 `PLAN.md` design, `ROADMAP.md` obligations and owner decisions, `docs/rfc-map.md` the RFC spine. Build with the four
-commands in `AGENTS.md`; it expects `../mxkit` beside this repository. Apache-2.0.
+commands in `AGENTS.md`; it expects `../mxkit` and `../cryptokit` beside this repository. Apache-2.0.

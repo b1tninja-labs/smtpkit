@@ -6,11 +6,11 @@ mod common;
 use common::{Server, record, zone};
 use cryptokit::rsa::RsaPrivateKey;
 use dnskit::wire::Rdata;
-use smtpkit_dkim::{SignOptions, VerifyOptions, sign, verify};
-use smtpkit_dmarc::{Author, DmarcResult, Identifiers, Spf};
-use smtpkit_spf::{Client, SpfResult, check_mail_from};
+use smtpkit::dkim::{SignOptions, VerifyOptions, sign, verify};
+use smtpkit::dmarc::{Author, DmarcResult, Identifiers, Spf};
+use smtpkit::spf::{Client, SpfResult, check_mail_from};
 
-const KEY: &str = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+const KEY: &str = include_str!("../../smtpkit/tests/data/throwaway-rsa2048.txt");
 const BODY: &str = "Subject: hello\r\nFrom: <a@lab.test>\r\n\r\nHi.\r\n";
 
 fn value(name: &str) -> &'static str {
@@ -59,14 +59,14 @@ fn check(peer: &str, message: &str) -> (SpfResult, Vec<String>, DmarcResult) {
     )
     .unwrap();
     let signed: Vec<&str> = report.passing_domains().collect();
-    let evaluation = smtpkit_dmarc::evaluate(
+    let evaluation = smtpkit::dmarc::evaluate(
         &mut dns,
         Author::Domain("lab.test"),
         &Identifiers {
             spf: Some(Spf {
                 result: match spf {
-                    SpfResult::Pass => smtpkit_dmarc::SpfResult::Pass,
-                    _ => smtpkit_dmarc::SpfResult::Fail,
+                    SpfResult::Pass => smtpkit::dmarc::SpfResult::Pass,
+                    _ => smtpkit::dmarc::SpfResult::Fail,
                 },
                 domain: "lab.test",
             }),

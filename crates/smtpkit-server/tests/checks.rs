@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use cryptokit::rsa::RsaPrivateKey;
 use dnskit::wire::{Rcode, Rdata, Record};
-use smtpkit_dkim::arc::{ChainStatus, SealOptions, seal};
-use smtpkit_dkim::{SignOptions, sign};
+use smtpkit::dkim::arc::{ChainStatus, SealOptions, seal};
+use smtpkit::dkim::{SignOptions, sign};
 use smtpkit_server::driver::{Host, StopHandle};
 use smtpkit_server::policy::{Problem, Settings};
 use smtpkit_server::store::DirStore;
 
-const KEY: &str = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+const KEY: &str = include_str!("../../smtpkit/tests/data/throwaway-rsa2048.txt");
 const LETTER: &str = "Subject: hello\r\nFrom: <a@lab.test>\r\n\r\nHi.\r\n";
 
 fn value(name: &str) -> &'static str {

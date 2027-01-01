@@ -1,9 +1,16 @@
 # Instructions for coding agents
 
 `smtpkit` is a Rust workspace (edition 2024, MSRV 1.85): a sans-I/O SMTP client and server protocol library.
-Lines, dot-stuffing and base64 come from `../mxkit/crates/mxkit-core`; do not copy them here.
+Lines, dot-stuffing and base64 come from `../mxkit/crates/mxkit`; do not copy them here.
 `PLAN.md` is the design, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/rfc-map.md` the RFC
 spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project.
+
+## Crates
+
+Three: `smtpkit` (the sans-I/O libraries), `smtpkit-resolver` (DNS I/O) and `smtpkit-server`. `smtpkit` has no default
+features: `lookup` is always built; `protocol`, `spf`, `dkim`, `dmarc`, `mtasts`, `tlsrpt`, `feedback` and
+`dmarc-report` are the rest. Programs that only check policy must not gain the protocol, SASL or cryptography from it.
+A new dependency of `smtpkit` is optional and belongs to the features that use it.
 
 ## Commands
 
@@ -12,7 +19,12 @@ Run these from this directory; all must pass before a change is done.
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test
-    cargo doc --no-deps          # with RUSTDOCFLAGS=-D warnings
+    cargo doc --no-deps --all-features   # with RUSTDOCFLAGS=-D warnings
+
+Tests and `--all-targets` turn every feature on, so also check each feature set by itself:
+
+    cargo clippy -p smtpkit --no-default-features -- -D warnings
+    cargo clippy -p smtpkit --no-default-features --features <feature> -- -D warnings
 
 ## Invariants
 
@@ -21,8 +33,7 @@ Run these from this directory; all must pass before a change is done.
    in, never delete them. `roadmap_rows.rs` checks this.
 2. **No number or wording from memory.** RFCs through the `rfc_*` tools of `primarysource`, errata included. Read a
    section before building on it and record it in `docs/rfc-map.md`.
-3. **Sans-I/O.** No socket, clock, file or entropy source in the protocol crates (`smtpkit`, `smtpkit-lookup`,
-   `-spf`, `-dkim`, `-dmarc`); only `smtpkit-server` and `smtpkit-resolver` do I/O. Randomness is a caller's
+3. **Sans-I/O.** No socket, clock, file or entropy source in the protocol crates (`smtpkit`); only `smtpkit-server` and `smtpkit-resolver` do I/O. Randomness is a caller's
    argument.
 4. **The peer is hostile, at both ends.** Bound every line, list and count before allocating for it. A bare CR or LF
    is an error, never repaired.

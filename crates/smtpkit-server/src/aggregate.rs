@@ -20,14 +20,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use smtpkit::{MailDsn, RcptDsn};
-use smtpkit_dkim::SignatureResult;
-use smtpkit_dmarc::{DmarcResult, Evaluation, Policy as Published, SpfResult};
-use smtpkit_dmarc_report::{
+use smtpkit::dkim::SignatureResult;
+use smtpkit::dmarc::{DmarcResult, Evaluation, Policy as Published, SpfResult};
+use smtpkit::dmarc_report::{
     Address, Aggregator, Disposition, Dkim, DkimResult, Metadata, Observation, ObserveError,
     OverrideType, Reason, Report, Spf, destinations,
 };
-use smtpkit_lookup::Lookup;
+use smtpkit::lookup::Lookup;
+use smtpkit::{MailDsn, RcptDsn};
 
 use crate::Account;
 use crate::checks::dkim_result;
@@ -578,8 +578,8 @@ fn queue(
 
 #[cfg(test)]
 mod tests {
-    use smtpkit_dmarc::{Author, Identifiers, evaluate};
-    use smtpkit_lookup::MemoryLookup;
+    use smtpkit::dmarc::{Author, Identifiers, evaluate};
+    use smtpkit::lookup::MemoryLookup;
 
     use super::*;
 

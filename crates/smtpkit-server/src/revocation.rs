@@ -14,9 +14,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use certpath::{CertView, Inputs, MissingInfo, Reason, TrustAnchor};
-use certpath_fetch::check::{Event, FetchOptions, fetch_and_check};
-use certpath_fetch::crl::{CrlCache, CrlPolicy};
-use certpath_fetch::http::{Client, Config, Limits};
+use certpath_cli::fetch::check::{Event, FetchOptions, fetch_and_check};
+use certpath_cli::fetch::crl::{CrlCache, CrlPolicy};
+use certpath_cli::fetch::http::{Client, Config, Limits};
 use certpath_tlskit::{TlskitDigests, TlskitVerifier};
 
 use crate::policy::Revocation;

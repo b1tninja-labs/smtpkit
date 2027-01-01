@@ -54,8 +54,14 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The tests turn every feature on, so each set is also built by itself.
+      - run: |
+          cargo clippy -p smtpkit --no-default-features -- -D warnings
+          for feature in protocol spf dkim dmarc mtasts tlsrpt feedback dmarc-report; do
+            cargo clippy -p smtpkit --no-default-features --features "$feature" -- -D warnings
+          done
       - run: cargo test
-      - run: cargo doc --no-deps
+      - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
   msrv:

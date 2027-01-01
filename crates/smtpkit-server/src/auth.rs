@@ -1,10 +1,10 @@
 //! Who may submit mail: the credential hook, `PLAIN` (RFC 4616), and the users file.
 //!
 //! No password is stored. A line of the users file holds what `SCRAM-SHA-256` would store (RFC 5802 section 2.1),
-//! derived from the password with `mxkit-sasl`; `PLAIN` is checked by deriving it again from what was presented.
+//! derived from the password with `mxkit::sasl`; `PLAIN` is checked by deriving it again from what was presented.
 //! The line is still worth protecting: whoever reads it can try passwords against it at leisure.
 //!
-//! A password is prepared with `SASLprep` (RFC 4013) by `mxkit-sasl` before it is hashed, as RFC 4616 recommends. One
+//! A password is prepared with `SASLprep` (RFC 4013) by `mxkit::sasl` before it is hashed, as RFC 4616 recommends. One
 //! that preparation refuses, such as a character newer than Unicode 3.2, is refused rather than compared unprepared.
 
 use std::collections::HashMap;

@@ -22,16 +22,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use certpath_fetch::http::{Client, Config, Limits, Redirects, Request, Resolver};
-use certpath_fetch::https::TlskitConnector;
-use certpath_fetch::url::Url;
-use smtpkit_lookup::Lookup;
-use smtpkit_mtasts::{
+use certpath_cli::fetch::http::{Client, Config, Limits, Redirects, Request, Resolver};
+use certpath_cli::fetch::https::TlskitConnector;
+use certpath_cli::fetch::url::Url;
+use smtpkit::lookup::Lookup;
+use smtpkit::mtasts::{
     CachedPolicy, MAX_POLICY, Mode, Policy, RETRY_FETCH_AFTER, Step, discover,
     may_fail_permanently, next_step, policy_url, record_name,
 };
+use smtpkit::tlsrpt::ResultType;
 use smtpkit_resolver::StubResolver;
-use smtpkit_tlsrpt::ResultType;
 
 use crate::revocation::{Checker, Finding};
 use crate::verify::{Anchors, Judged, Verifier};

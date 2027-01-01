@@ -35,10 +35,10 @@ use std::time::{Duration, Instant};
 
 use smtpkit::ClientError;
 use smtpkit::Stage;
-use smtpkit_lookup::{LookupError, ascii_form};
-use smtpkit_mtasts::Mode;
+use smtpkit::lookup::{LookupError, ascii_form};
+use smtpkit::mtasts::Mode;
+use smtpkit::tlsrpt::{FailureDetail, Policy as ReportPolicy, PolicyType, ResultType};
 use smtpkit_resolver::{Config, StubResolver};
-use smtpkit_tlsrpt::{FailureDetail, Policy as ReportPolicy, PolicyType, ResultType};
 use tlskit::Alert;
 use tlskit::tls::Random;
 use tlskit_io::random::OsRandom;
@@ -82,7 +82,7 @@ pub(crate) fn permitted(address: IpAddr, private: bool) -> bool {
     let nobody = address.is_unspecified()
         || address.is_multicast()
         || matches!(address, IpAddr::V4(v4) if v4.is_broadcast());
-    !nobody && (private || certpath_fetch::addr::is_global(address))
+    !nobody && (private || certpath_cli::fetch::addr::is_global(address))
 }
 
 /// The exchangers of a domain, with their preferences, best first.

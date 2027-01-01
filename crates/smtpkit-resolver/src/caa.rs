@@ -1,7 +1,7 @@
 //! `CAA` RDATA (RFC 8659 section 4.1), which dnskit carries as opaque octets.
 
 use dnskit::wire::{Rdata, Type};
-use smtpkit_lookup::Caa;
+use smtpkit::lookup::Caa;
 
 /// The `CAA` type code (the IANA registry of DNS resource record types).
 pub(crate) const TYPE: Type = Type(257);

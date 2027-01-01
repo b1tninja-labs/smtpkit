@@ -35,12 +35,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use smtpkit::lookup::ascii_form;
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
     Client, ClientConfig, ClientError, ClientEvent, ContentScan, Domain, MAX_TEXT_LINE, Mailbox,
     RcptDsn, Recipient, Reply, Return, Stage, TlsPolicy,
 };
-use smtpkit_lookup::ascii_form;
 use tlskit::Alert;
 use tlskit::tls::Event;
 

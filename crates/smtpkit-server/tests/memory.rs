@@ -23,7 +23,7 @@ use common::{Secured, data, start_tls};
 use cryptokit::rsa::RsaPrivateKey;
 use dnskit::wire::{Rdata, Record};
 use smtpkit::base64_encode;
-use smtpkit_dkim::{SignOptions, Signer};
+use smtpkit::dkim::{SignOptions, Signer};
 use smtpkit_server::Account;
 use smtpkit_server::auth::users_line;
 use smtpkit_server::driver::{Host, StopHandle};
@@ -43,7 +43,7 @@ const ALLOWED: u64 = 12 * MIB as u64;
 /// The same while a report returns a message of 9.4 MiB.
 const ALLOWED_RETURNING: u64 = 5 * MIB as u64;
 const PASSWORD: &str = "alice test password";
-const KEY: &str = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+const KEY: &str = include_str!("../../smtpkit/tests/data/throwaway-rsa2048.txt");
 const HEADER: &str = "Subject: large\r\nFrom: <a@lab.test>\r\nTo: <alice@example.org>\r\n\r\n";
 const OWN_HEADER: &str =
     "Subject: large\r\nFrom: <alice@example.org>\r\nTo: <carol@remote.example>\r\n\r\n";

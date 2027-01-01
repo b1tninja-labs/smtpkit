@@ -6,9 +6,9 @@
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mxkit_message::header::{self, Limits};
+use mxkit::message::header::{self, Limits};
+use smtpkit::dmarc::{AddressField, check_address_field};
 use smtpkit::{Domain, Mailbox};
-use smtpkit_dmarc::{AddressField, check_address_field};
 
 /// A message with this many `Received` fields is taken to be looping (RFC 5321 section 6.3).
 const MAX_HOPS: usize = 100;

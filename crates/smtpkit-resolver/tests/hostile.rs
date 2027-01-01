@@ -10,7 +10,7 @@ use common::{
     Server, a, config, encode, name, patient, record, respond, responder, response, zone,
 };
 use dnskit::wire::{Message, Rcode, Rdata, Type};
-use smtpkit_lookup::{Lookup, LookupError};
+use smtpkit::lookup::{Lookup, LookupError};
 use smtpkit_resolver::{Config, ConfigError, Random, RandomError, StubResolver};
 
 const GOOD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);

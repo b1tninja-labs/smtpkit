@@ -6,7 +6,7 @@
 //! [`unsubscribe_address`], takes the recipient off the list, and keeps the rules of RFC 8058 section 3.1.
 
 use smtpkit::Recipient;
-use smtpkit_dmarc::author_mailboxes;
+use smtpkit::dmarc::author_mailboxes;
 
 use crate::extras::ListSettings;
 use crate::policy::Settings;

@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cryptokit::rsa::RsaPrivateKey;
-use smtpkit_dkim::{DEFAULT_OVERSIGNED_FIELDS, SignOptions, Signer, sign};
-use smtpkit_dmarc::author_mailboxes;
+use smtpkit::dkim::{DEFAULT_OVERSIGNED_FIELDS, SignOptions, Signer, sign};
+use smtpkit::dmarc::author_mailboxes;
 
 use crate::policy::DkimSettings;
 use crate::spool::{self, Joined};

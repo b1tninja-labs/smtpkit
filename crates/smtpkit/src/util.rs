@@ -6,13 +6,13 @@ use alloc::vec::Vec;
 /// Base64 (RFC 4648 section 4), as `AUTH` carries it.
 #[must_use]
 pub fn base64_encode(data: &[u8]) -> String {
-    mxkit_core::base64::encode(data)
+    mxkit::base64::encode(data)
 }
 
 /// Canonical base64 only; `None` for anything else.
 #[must_use]
 pub fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
-    mxkit_core::base64::decode(text).ok()
+    mxkit::base64::decode(text).ok()
 }
 
 /// Compare two secrets without stopping at the first difference. Their lengths are not hidden.

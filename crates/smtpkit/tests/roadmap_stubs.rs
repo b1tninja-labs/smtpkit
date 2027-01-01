@@ -89,3 +89,5 @@ fn mail_host_arc_seal() {
 // mail.feedback: built, see ROADMAP.md.
 
 // mail.unsubscribe: built, see ROADMAP.md.
+
+// mail.dkim.ed25519: built, see ROADMAP.md.

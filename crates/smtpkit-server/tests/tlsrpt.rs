@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dnskit::wire::{Rdata, Record};
 use smtpkit::base64_decode;
-use smtpkit_dkim::{VerifyOptions, verify};
-use smtpkit_lookup::MemoryLookup;
+use smtpkit::dkim::{VerifyOptions, verify};
+use smtpkit::lookup::MemoryLookup;
 use smtpkit_server::policy::{Problem, Settings};
 use world::{
     Peer, PolicyHost, Running, Scratch, Script, at, far_server_with, mx, sender, sender_text,
@@ -139,7 +139,7 @@ fn signed_fields(message: &str) -> Vec<String> {
     let passed: Vec<_> = report
         .signatures
         .iter()
-        .filter(|s| s.verdict == smtpkit_dkim::Verdict::Pass)
+        .filter(|s| s.verdict == smtpkit::dkim::Verdict::Pass)
         .collect();
     let [signature] = passed[..] else {
         panic!("not signed once: {message}");

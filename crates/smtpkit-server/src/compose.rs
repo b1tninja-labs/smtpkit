@@ -1,5 +1,5 @@
 //! The message `smtpkit-server send` writes itself, from `--subject`, `--text`, `--html`, `--attach` and the rest,
-//! with `mxkit_message::builder`. The date, the `Message-ID` and the boundary seed come from the system's clock and
+//! with `mxkit::message::builder`. The date, the `Message-ID` and the boundary seed come from the system's clock and
 //! random source. No refusal quotes an argument: it may be a password put where none belongs.
 
 use std::ffi::{OsStr, OsString};
@@ -7,10 +7,10 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mxkit_message::address::{AddrSpec, Address, parse_address};
-use mxkit_message::builder::{Attachment, Contact, Draft, MAX_PARTS};
-use mxkit_message::date::DateTime;
-use mxkit_message::structured::ListLimits;
+use mxkit::message::address::{AddrSpec, Address, parse_address};
+use mxkit::message::builder::{Attachment, Contact, Draft, MAX_PARTS};
+use mxkit::message::date::DateTime;
+use mxkit::message::structured::ListLimits;
 use tlskit::tls::Random;
 use tlskit_io::random::OsRandom;
 
@@ -49,7 +49,7 @@ pub(crate) struct Compose {
     pub(crate) attach: Vec<OsString>,
 }
 
-/// A message and its envelope, as [`mxkit_message::builder::Envelope`] has it.
+/// A message and its envelope, as [`mxkit::message::builder::Envelope`] has it.
 pub(crate) struct Composed {
     pub(crate) message: Vec<u8>,
     pub(crate) sender: String,

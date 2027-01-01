@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mxkit_message::header::{self, Limits};
+use mxkit::message::header::{self, Limits};
 use smtpkit_server::trace::{TraceInfo, too_many_hops, trace_fields};
 
 fn info() -> TraceInfo<'static> {

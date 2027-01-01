@@ -48,9 +48,9 @@ behind `STARTTLS` are refused. The client refuses content holding a bare CR or L
 
 | RFC | Title | Status | Why not here |
 |---|---|---|---|
-| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit-mtasts`; `smtpkit-server` fetches over DNS and HTTPS, checks the certificates and asks `Client` for `TlsPolicy::Required` |
+| 8461 | MTA-STS | Proposed Standard; no verified errata, four reported | the record, the policy and the decisions are in `smtpkit::mtasts`; `smtpkit-server` fetches over DNS and HTTPS, checks the certificates and asks `Client` for `TlsPolicy::Required` |
 | 7672 | DANE for SMTP | Proposed Standard; 1 verified erratum (5395) | `smtpkit-server` applies it in direct delivery with the `AD` bit of a resolver on loopback; it validates nothing itself |
-| 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit-tlsrpt`; `smtpkit-server` counts the sessions of direct delivery, signs and sends |
+| 8460 | SMTP TLS Reporting | Proposed Standard; 1 verified erratum (8070) | the record, the report and its message are in `smtpkit::tlsrpt`; `smtpkit-server` counts the sessions of direct delivery, signs and sends |
 
 ## Read for DANE (2026-12-13)
 
@@ -172,13 +172,13 @@ Read for the mailbox quota (2026-12-25; no errata on RFC 1870 or RFC 2033, none 
 
 | RFC | For | Sections read | Errata that changed the code |
 |---|---|---|---|
-| 7208 | `smtpkit-spf` | §2 to §8, §11, §12, appendix A | 4001, 4453 (held), 6216, 4751 (reported) |
-| 8616 | `smtpkit-spf`, `smtpkit-dkim`, `smtpkit-dmarc`, `smtpkit-lookup` | §3 to §6 | none on file |
-| 6376 | `smtpkit-dkim` | §2.8, §2.11, §3, §5.3 to §5.6, §6, §8 | 5252, 8998, 5070, 5839, 3017 (held) |
-| 8301 | `smtpkit-dkim` | §3 | |
-| 8463 | `smtpkit-dkim` | §3 to §6, appendix A | |
-| 8058 | `smtpkit-dkim`, the fields signed by default | §4 | |
-| 9989 | `smtpkit-dmarc` | §3.2, §4.4 to §4.10, §5.3, §5.4, §7 to §9, §11, appendices A and B | 9295 (held); 9235, 9236, 9237 (rejected) |
+| 7208 | `smtpkit::spf` | §2 to §8, §11, §12, appendix A | 4001, 4453 (held), 6216, 4751 (reported) |
+| 8616 | `smtpkit::spf`, `smtpkit::dkim`, `smtpkit::dmarc`, `smtpkit::lookup` | §3 to §6 | none on file |
+| 6376 | `smtpkit::dkim` | §2.8, §2.11, §3, §5.3 to §5.6, §6, §8 | 5252, 8998, 5070, 5839, 3017 (held) |
+| 8301 | `smtpkit::dkim` | §3 | |
+| 8463 | `smtpkit::dkim` | §3 to §6, appendix A | |
+| 8058 | `smtpkit::dkim`, the fields signed by default | §4 | |
+| 9989 | `smtpkit::dmarc` | §3.2, §4.4 to §4.10, §5.3, §5.4, §7 to §9, §11, appendices A and B | 9295 (held); 9235, 9236, 9237 (rejected) |
 | 1034, 1035, 2181, 2308, 3596, 5452, 6604, 6891, 7505, 7766 | `smtpkit-resolver` | 1034 §3.6.2; 1035 §3.3.11, §3.5, §5.1; 2181 §9; 2308 §2; 3596 §2.5; 5452 §9; 6604 §3; 6891 §7; 7505 §3; 7766 §5 | |
 | 8601 | `smtpkit-server`, the results field and the removal of forged ones | §2.2, §2.5, §2.7.1 to §2.7.3, §3, §4, §5, appendix B.4 by grep | 6026, 6027, 6790 (reported); none verified |
 | 9989 | `smtpkit-server`, what to do on a failure | §5.4 | |
@@ -193,9 +193,9 @@ reference).
 
 | RFC | For | Sections read | What it decided |
 |---|---|---|---|
-| 8617 | `smtpkit-dkim`, `arc` | §3, §4, §5, §9, §11, appendix B | the three fields, instances 1 to 50, the validator's steps, what each seal covers, `cv=fail` |
+| 8617 | `smtpkit::dkim`, `arc` | §3, §4, §5, §9, §11, appendix B | the three fields, instances 1 to 50, the validator's steps, what each seal covers, `cv=fail` |
 | 8617 | `smtpkit-server` | §6, §7.2, §10 | the `arc` method, `smtp.remote-ip`, `header.oldest-pass`; no override of DMARC |
-| 5322 | `smtpkit-dkim`, `arc` | §3.2.2 (no errata) | comments around the instance tag |
+| 5322 | `smtpkit::dkim`, `arc` | §3.2.2 (no errata) | comments around the instance tag |
 | 8601, 2045 | `smtpkit-server` | 8601 §2.2; 2045 §5.1, `tspecials` by grep | an IPv6 address is a quoted value |
 
 Choices where the text leaves room: `ed25519-sha256` is accepted as in DKIM, though RFC 8617 does not mention it; a
@@ -247,7 +247,7 @@ not told of failures that are not reported (§5.2, a SHOULD for the null path: t
 
 ## Read for MTA-STS (2026-12-13)
 
-RFC 8461, Proposed Standard, current; `smtpkit-mtasts`. No verified errata, four reported (6253, 6285, 6525, 7282).
+RFC 8461, Proposed Standard, current; `smtpkit::mtasts`. No verified errata, four reported (6253, 6285, 6525, 7282).
 
 | Section | What it governs |
 |---|---|
@@ -263,13 +263,13 @@ over, which the grammar does not provide for; an answer with no `Content-Type` i
 
 ## Read for TLS reports (2026-12-13)
 
-RFC 8460, Proposed Standard, current; `smtpkit-tlsrpt`. Verified erratum 8070 (the reporter, not the receiver, chooses
+RFC 8460, Proposed Standard, current; `smtpkit::tlsrpt`. Verified erratum 8070 (the reporter, not the receiver, chooses
 the endpoint); held 5889 and 6241; reported 8303; rejected 8582.
 
 | RFC | Sections read | What it governs |
 |---|---|---|
 | 8460 | §3, §4, §5 | the record, the JSON members and result types, the file name, gzip, the message and its fields |
-| 1951 | §3.2 (two reported errata) | DEFLATE blocks and the fixed codes, in `smtpkit-report` |
+| 1951 | §3.2 (two reported errata) | DEFLATE blocks and the fixed codes, in `smtpkit::report` |
 | 1952 | §2, §8 (verified erratum 7517, editorial) | the gzip member and its CRC |
 | 6068 | §2 (verified errata 4020, 7919) | the address of a `mailto` URI |
 | 3339 | §5.6 | the report's date and time |
@@ -288,7 +288,7 @@ over. The gzip output was compared by hand with Python's `gzip` module; no recei
 
 ## Read for feedback reports (2026-12-13)
 
-RFC 5965, Proposed Standard, current, updated by 6650; `smtpkit-feedback`. Verified erratum 4421 (an example), held
+RFC 5965, Proposed Standard, current, updated by 6650; `smtpkit::feedback`. Verified erratum 4421 (an example), held
 3120 (the third part where the message was never received), reported 5446, rejected 7091.
 
 | RFC | Sections read | What it decided |
@@ -302,12 +302,12 @@ addresses and domains are handed over unvalidated. No report from another implem
 
 ## Read for DMARC aggregate reports (2026-12-13)
 
-RFC 9990, Proposed Standard, current, obsoletes 7489; `smtpkit-dmarc-report`. No errata.
+RFC 9990, Proposed Standard, current, obsoletes 7489; `smtpkit::dmarc_report`. No errata.
 
 | Text | Sections read | What it decided |
 |---|---|---|
 | RFC 9990 | §3, §4, appendices A and B | the elements and their order, one report a Policy Domain, the override reason, 100 signatures and their priority, the file name, subject and message, external destinations |
-| RFC 9989 | §4.10.2, through `find_organizational_domain` in `smtpkit-dmarc` | what is external |
+| RFC 9989 | §4.10.2, through `find_organizational_domain` in `smtpkit::dmarc` | what is external |
 | XML 1.0 (Fifth Edition), W3C | §2.2, §2.4 | which characters may be written and which are escaped |
 | RFC 1951, 1952, 6068 | as for TLS reports | gzip and `mailto` |
 
@@ -352,7 +352,7 @@ assured only as far as the smarthost; what is counted is not kept across a resta
 
 ## Read for the record questions (2026-12-27)
 
-`RecordLookup` in `smtpkit-lookup`, answered by `smtpkit-resolver`.
+`RecordLookup` in `smtpkit::lookup`, answered by `smtpkit-resolver`.
 
 | Text | Sections read | What it decided |
 |---|---|---|

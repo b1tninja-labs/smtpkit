@@ -17,13 +17,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{Secured, clear_reply, connect, data, start_tls};
+use smtpkit::dkim::{SignatureResult, Verdict as DkimVerdict, VerifyOptions, verify};
+use smtpkit::lookup::MemoryLookup;
 use smtpkit::sasl::PlainClient;
 use smtpkit::{
     Client, ClientConfig, ClientEvent, Domain, Mailbox, Recipient, TlsPolicy, Transaction,
     base64_encode,
 };
-use smtpkit_dkim::{SignatureResult, Verdict as DkimVerdict, VerifyOptions, verify};
-use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::{Credentials, Users, Verdict, check_plain, users_line};
 use smtpkit_server::driver::{Host, Role, StartError, StopHandle};

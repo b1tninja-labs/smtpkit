@@ -18,8 +18,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use smtpkit::lookup::ascii_form;
 use smtpkit::{Domain, Recipient};
-use smtpkit_lookup::ascii_form;
 
 use crate::Account;
 use crate::directory::{Directory, Resolution, SendAs};

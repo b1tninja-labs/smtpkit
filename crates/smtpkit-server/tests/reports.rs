@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use common::{Secured, clear_reply, connect, data, start_tls};
 use cryptokit::rsa::RsaPrivateKey;
 use dnskit::wire::{Rdata, Record};
+use smtpkit::dkim::{SignOptions, VerifyOptions, sign, verify};
+use smtpkit::lookup::MemoryLookup;
 use smtpkit::{base64_decode, base64_encode};
-use smtpkit_dkim::{SignOptions, VerifyOptions, sign, verify};
-use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::{Users, users_line};
 use smtpkit_server::directory::{Directory, Resolution, SendAs};
@@ -184,7 +184,7 @@ fn signatures(message: &str) -> Vec<(String, Vec<String>)> {
     report
         .signatures
         .iter()
-        .filter(|s| s.verdict == smtpkit_dkim::Verdict::Pass)
+        .filter(|s| s.verdict == smtpkit::dkim::Verdict::Pass)
         .map(|s| (s.domain.clone().unwrap(), s.signed_fields.clone()))
         .collect()
 }
@@ -339,9 +339,9 @@ fn unsubscribe_settings() {
     assert!(!error.to_string().contains("secret"), "{error}");
 }
 
-/// The key of `smtpkit-dkim`'s tests, with which the other side signs, and its record.
+/// The key of `smtpkit::dkim`'s tests, with which the other side signs, and its record.
 fn their_key() -> (RsaPrivateKey, String) {
-    let file = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+    let file = include_str!("../../smtpkit/tests/data/throwaway-rsa2048.txt");
     let value = |name: &str| {
         file.lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))

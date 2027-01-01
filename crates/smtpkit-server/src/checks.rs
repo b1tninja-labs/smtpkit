@@ -14,12 +14,12 @@ use std::io;
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use smtpkit_dkim::arc::{ChainStatus, ValidateOptions, Validator};
-use smtpkit_dkim::{PermFail, SignatureResult, Verdict, Verifier, VerifyOptions};
-use smtpkit_dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
-use smtpkit_lookup::{Lookup, LookupError, ascii_form};
+use smtpkit::dkim::arc::{ChainStatus, ValidateOptions, Validator};
+use smtpkit::dkim::{PermFail, SignatureResult, Verdict, Verifier, VerifyOptions};
+use smtpkit::dmarc::{Author, AuthorError, DmarcResult, Identifiers, Policy, Problem, Spf};
+use smtpkit::lookup::{Lookup, LookupError, ascii_form};
+use smtpkit::spf::{Client, SpfResult};
 use smtpkit_resolver::{Config, ConfigError, StubResolver};
-use smtpkit_spf::{Client, SpfResult};
 
 use crate::aggregate::Seen;
 use crate::policy::CheckSettings;
@@ -144,7 +144,7 @@ fn assess_with<L: Lookup>(
         .now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let helo = smtpkit_spf::check_helo(lookup, &client).result;
+    let helo = smtpkit::spf::check_helo(lookup, &client).result;
     results.push(resinfo(
         "spf",
         helo.as_str(),
@@ -154,7 +154,7 @@ fn assess_with<L: Lookup>(
     // With the null path the identity is `postmaster` at the HELO domain (RFC 7208 section 2.4), checked above.
     let (spf, spf_domain) = match (subject.mail_from, subject.mail_from_domain) {
         (Some(path), domain) => {
-            let result = smtpkit_spf::check_mail_from(lookup, &client, path).result;
+            let result = smtpkit::spf::check_mail_from(lookup, &client, path).result;
             // The domain alone: the local part is not what SPF authenticated (RFC 8601 section 2.7.2).
             results.push(resinfo(
                 "spf",
@@ -172,7 +172,7 @@ fn assess_with<L: Lookup>(
     let dkim_pass: Vec<&str> = signed.iter().map(String::as_str).collect();
     let dkim_temperror: Vec<&str> = dkim_temperror.iter().map(String::as_str).collect();
 
-    let evaluation = smtpkit_dmarc::evaluate(
+    let evaluation = smtpkit::dmarc::evaluate(
         lookup,
         Author::Header(subject.content),
         &Identifiers {
@@ -239,8 +239,8 @@ fn assess_with<L: Lookup>(
     })
 }
 
-fn dmarc_spf(result: SpfResult) -> smtpkit_dmarc::SpfResult {
-    use smtpkit_dmarc::SpfResult as Out;
+fn dmarc_spf(result: SpfResult) -> smtpkit::dmarc::SpfResult {
+    use smtpkit::dmarc::SpfResult as Out;
     match result {
         SpfResult::None => Out::None,
         SpfResult::Neutral => Out::Neutral,
@@ -603,7 +603,7 @@ mod tests {
             rest: None,
             now: UNIX_EPOCH,
         };
-        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        let mut dns = smtpkit::lookup::MemoryLookup::default();
         assert_eq!(
             arc(&mut dns, 0, &subject(b"From: a@b.test\r\n\r\n"))
                 .unwrap()
@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn a_spent_budget_answers_nothing() {
-        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        let mut dns = smtpkit::lookup::MemoryLookup::default();
         dns.add_txt("example.test", "v=spf1 -all");
         let mut lookup = Bounded {
             inner: dns,
@@ -641,7 +641,7 @@ mod tests {
         let here = "192.0.2.7".parse().unwrap();
         let elsewhere = "192.0.2.8".parse().unwrap();
 
-        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        let mut dns = smtpkit::lookup::MemoryLookup::default();
         assert_eq!(iprev(&mut dns, peer), "permerror");
         dns.add_ptr(peer, "gone.test");
         // A name that does not exist, then one with no address, then one with another address.
@@ -700,7 +700,7 @@ mod tests {
     }
 
     fn throwaway_key() -> (cryptokit::rsa::RsaPrivateKey, String) {
-        let file = include_str!("../../smtpkit-dkim/tests/data/throwaway-rsa2048.txt");
+        let file = include_str!("../../smtpkit/tests/data/throwaway-rsa2048.txt");
         let value = |name: &str| {
             file.lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
@@ -729,12 +729,12 @@ mod tests {
         const ASCII: &str = "xn--bcher-kva.example";
         let (key, record) = throwaway_key();
         let message = "From: J\u{fc}rgen <j\u{fc}rgen@b\u{fc}cher.example>\r\nSubject: gr\u{fc}n\r\n\r\nHallo.\r\n";
-        let options = smtpkit_dkim::SignOptions::new("b\u{fc}cher.example", "sel");
-        let signature = smtpkit_dkim::sign(message.as_bytes(), &key, &options).unwrap();
+        let options = smtpkit::dkim::SignOptions::new("b\u{fc}cher.example", "sel");
+        let signature = smtpkit::dkim::sign(message.as_bytes(), &key, &options).unwrap();
         assert!(signature.contains("d=b\u{fc}cher.example"), "{signature}");
         let signed = format!("{signature}{message}");
 
-        let mut dns = smtpkit_lookup::MemoryLookup::default();
+        let mut dns = smtpkit::lookup::MemoryLookup::default();
         dns.add_txt(&format!("sel._domainkey.{ASCII}"), &record);
         dns.add_txt(&format!("_dmarc.{ASCII}"), "v=DMARC1; p=reject");
         dns.add_txt(ASCII, "v=spf1 ip4:192.0.2.7 -all");

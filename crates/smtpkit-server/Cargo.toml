@@ -9,29 +9,20 @@ readme = "../../README.md"
 publish = false
 
 [dependencies]
-smtpkit = { path = "../smtpkit", version = "0.1.0" }
+# The protocol; SPF, DKIM and DMARC on what arrives, over the DNS resolver (DKIM also signs what is submitted); DMARC
+# aggregate reports about what arrives; feedback reports about what was sent; the sender's side of MTA-STS, and TLS
+# reports about what it sends.
+smtpkit = { path = "../smtpkit", version = "0.1.0", features = ["dkim", "dmarc", "dmarc-report", "feedback", "mtasts", "protocol", "spf", "tlsrpt"] }
 # The smarthost's certificate: a path to a trust anchor and the host name, with tlskit checking the signatures.
 certpath = { path = "../../../certpath", version = "0.1.0" }
 # Its CRLs and OCSP answers, fetched over plain HTTP with bounds and an address rule; MTA-STS policies over HTTPS.
-certpath-fetch = { path = "../../../certpath/extras/certpath-fetch", version = "0.1.0", features = ["https"] }
+certpath-cli = { path = "../../../certpath/extras/certpath-cli", version = "0.1.0", features = ["https"] }
 certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
-mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
+mxkit = { path = "../../../mxkit/crates/mxkit", version = "0.1.0", features = ["message"] }
 # Reads the DKIM signing keys: tlskit-pki's loader gives a key of another cryptokit build.
 pemkit = { path = "../../../pemkit", version = "0.1.0" }
 cryptokit = { path = "../../../cryptokit", version = "0.2.0", default-features = false, features = ["rsa", "bignum", "sha2", "chacha"] }
-# SPF, DKIM and DMARC on what arrives, over the DNS resolver; DKIM also signs what is submitted.
-smtpkit-dkim = { path = "../smtpkit-dkim", version = "0.1.0" }
-smtpkit-dmarc = { path = "../smtpkit-dmarc", version = "0.1.0" }
-# DMARC aggregate reports about what arrives.
-smtpkit-dmarc-report = { path = "../smtpkit-dmarc-report", version = "0.1.0" }
-# Feedback reports about what was sent.
-smtpkit-feedback = { path = "../smtpkit-feedback", version = "0.1.0" }
-smtpkit-lookup = { path = "../smtpkit-lookup", version = "0.1.0" }
-# The sender's side of MTA-STS, and TLS reports about what it sends.
-smtpkit-mtasts = { path = "../smtpkit-mtasts", version = "0.1.0" }
-smtpkit-tlsrpt = { path = "../smtpkit-tlsrpt", version = "0.1.0" }
 smtpkit-resolver = { path = "../smtpkit-resolver", version = "0.1.0" }
-smtpkit-spf = { path = "../smtpkit-spf", version = "0.1.0" }
 tlskit = { path = "../../../tlskit", version = "0.3.0" }
 tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.3.0" }
 tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.3.0" }

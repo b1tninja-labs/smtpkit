@@ -13,7 +13,7 @@
 //!   answer with more, or with none, is taken as [`TryLater`](Resolution::TryLater) rather than cut short.
 
 use smtpkit::Recipient;
-use smtpkit_lookup::ascii_form;
+use smtpkit::lookup::ascii_form;
 
 use crate::Account;
 use crate::policy::Policy;

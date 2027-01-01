@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 
 use dnskit::wire::{MAX_NAME_LEN, Name};
-use smtpkit_lookup::LookupError;
+use smtpkit::lookup::LookupError;
 
 /// Read a presentation-format name, with the `\X` and `\DDD` escapes of RFC 1035 5.1. The empty string, a control
 /// character, a non-ASCII character (a caller converts to A-labels first), an empty label and anything over the wire

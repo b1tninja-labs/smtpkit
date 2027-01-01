@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use common::{Server, a, cname, encode, name, record, response, zone};
 use dnskit::wire::{Rcode, Rdata, Type};
-use smtpkit_lookup::{Lookup, LookupError};
+use smtpkit::lookup::{Lookup, LookupError};
 
 fn lab() -> Server {
     let mx = |preference, exchange: &str| {

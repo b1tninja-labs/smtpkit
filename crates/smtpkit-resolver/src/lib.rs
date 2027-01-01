@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use dnskit::client::stub::{self, Policy, Step};
 use dnskit::wire::{Name, Rcode, Rdata, Type};
-use smtpkit_lookup::{Caa, Lookup, LookupError, RecordLookup, Soa};
+use smtpkit::lookup::{Caa, Lookup, LookupError, RecordLookup, Soa};
 
 pub use tlskit::tls::{Random, RandomError};
 /// The operating system's generator, the default source of query IDs.

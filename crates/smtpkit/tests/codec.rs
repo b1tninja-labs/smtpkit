@@ -1,6 +1,6 @@
 //! Addresses, commands, replies, `EHLO` keywords, message data and xtext.
 
-use mxkit_core::LineBuffer;
+use mxkit::LineBuffer;
 use smtpkit::{
     AddressError, Command, CommandError, DataError, DataReader, Domain, EnhancedCode, Extensions,
     Mailbox, Param, Recipient, Reply, ReplyError, ReplyParser, Secret, write_data, xtext_decode,

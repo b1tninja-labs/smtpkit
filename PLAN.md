@@ -9,7 +9,7 @@ The portfolio takes no third-party stack, so the protocol is built here.
 
 ## Shape
 
-A sans-I/O protocol library, `no_std` + `alloc`, no `unsafe`, no third-party dependency. Octets in, octets and events
+A sans-I/O protocol library (the `protocol` feature of `smtpkit`), `no_std` + `alloc`, no `unsafe`, no third-party dependency. Octets in, octets and events
 out. The caller supplies sockets, TLS, time, storage and every policy decision.
 
 - `Server`: one connection's receiving state machine. It refuses whatever the caller does not accept.
@@ -38,16 +38,16 @@ The owner, 2026-12-12: "yes i think a python sibling / or optional feature using
 | Need | State |
 |---|---|
 | TLS server | `tlskit`, used; reviewed once, unaudited (D1) |
-| SASL for submission | `mxkit-sasl`, used: `PLAIN` in both directions |
+| SASL for submission | `mxkit::sasl`, used: `PLAIN` in both directions |
 | DNS | `smtpkit-resolver` over `dnskit`; `MX` delivery to other domains is later |
-| Message parsing | `mxkit-message`, not needed to receive and store |
+| Message parsing | `mxkit::message`, not needed to receive and store |
 
 ## Not in scope
 
 - In the protocol crate, a queue or retry: the client sends one transaction. The server crate queues and retries for
   one smarthost or, directly, for each recipient domain's `MX` hosts.
 - IMAP and POP3 access to stored mail (`imapkit`, `pop3kit`).
-- In the protocol crate, SPF, DKIM and DMARC (their own crates, D5). MTA-STS, DANE, TLS reporting, spam filtering.
+- In the protocol, SPF, DKIM and DMARC (their own modules and features of `smtpkit`, D5). MTA-STS, DANE, TLS reporting, spam filtering.
 - The obsolete `SEND`, `SOML`, `SAML` and `TURN`.
 
 ## Threats

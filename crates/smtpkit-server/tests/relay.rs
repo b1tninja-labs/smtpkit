@@ -14,9 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Secured, data, start_tls};
+use smtpkit::dkim::{VerifyOptions, verify};
+use smtpkit::lookup::MemoryLookup;
 use smtpkit::{Config, Domain, MailFrom, Notify, Return, Server, base64_encode};
-use smtpkit_dkim::{VerifyOptions, verify};
-use smtpkit_lookup::MemoryLookup;
 use smtpkit_server::Account;
 use smtpkit_server::auth::users_line;
 use smtpkit_server::driver::{Host, StartError, StopHandle};

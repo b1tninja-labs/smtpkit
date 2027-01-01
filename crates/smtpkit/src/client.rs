@@ -13,8 +13,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use mxkit_core::base64;
-use mxkit_sasl::{ClientMechanism, Secret as SaslSecret};
+use mxkit::base64;
+use mxkit::sasl::{ClientMechanism, Secret as SaslSecret};
 
 use crate::address::{Domain, Mailbox, Recipient};
 use crate::command::{Command, CommandError, MAX_COMMAND_LINE, Secret};
@@ -127,7 +127,7 @@ pub enum ClientError {
     /// The server does not offer `AUTH` with the mechanism.
     AuthUnavailable,
     /// The mechanism could not go on, or the server did not prove what it must.
-    Auth(mxkit_sasl::Error),
+    Auth(mxkit::sasl::Error),
 }
 
 impl fmt::Display for ClientError {
@@ -771,7 +771,7 @@ impl Client {
             334 => {
                 let text = reply.lines().first().map_or("", |l| l.as_str());
                 let response = base64::decode(text.as_bytes())
-                    .map_err(|_| mxkit_sasl::Error::Syntax("challenge is not base64"))
+                    .map_err(|_| mxkit::sasl::Error::Syntax("challenge is not base64"))
                     .and_then(|challenge| match auth.held.take() {
                         Some(held) if challenge.is_empty() => Ok(held),
                         _ => auth.mechanism.respond(&challenge),

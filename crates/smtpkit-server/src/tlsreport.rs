@@ -18,14 +18,14 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use certpath_fetch::http::{Client, Config, Limits, Redirects, Request};
-use certpath_fetch::https::TlskitConnector;
-use certpath_fetch::url::Url;
-use smtpkit_resolver::StubResolver;
-use smtpkit_tlsrpt::{
+use certpath_cli::fetch::http::{Client, Config, Limits, Redirects, Request};
+use certpath_cli::fetch::https::TlskitConnector;
+use certpath_cli::fetch::url::Url;
+use smtpkit::tlsrpt::{
     Address, Collector, Destination, FailureDetail, MEDIA_TYPE_GZIP, Metadata, Policy, Report,
     discover,
 };
+use smtpkit_resolver::StubResolver;
 
 use crate::Account;
 use crate::aggregate::{Outbox, Sent, send_report};
