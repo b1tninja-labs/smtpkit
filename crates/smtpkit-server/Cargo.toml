@@ -17,7 +17,6 @@ smtpkit = { path = "../smtpkit", version = "0.1.0", features = ["dkim", "dmarc",
 certpath = { path = "../../../certpath", version = "0.1.0" }
 # Its CRLs and OCSP answers, fetched over plain HTTP with bounds and an address rule; MTA-STS policies over HTTPS.
 certpath-cli = { path = "../../../certpath/extras/certpath-cli", version = "0.1.0", features = ["https"] }
-certpath-tlskit = { path = "../../../certpath/extras/certpath-tlskit", version = "0.1.0" }
 mxkit = { path = "../../../mxkit/crates/mxkit", version = "0.1.0", features = ["message"] }
 # Reads the DKIM signing keys: tlskit-pki's loader gives a key of another cryptokit build.
 pemkit = { path = "../../../pemkit", version = "0.1.0" }

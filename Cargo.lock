@@ -20,19 +20,10 @@ version = "0.1.0"
 dependencies = [
  "berkit",
  "certpath",
- "certpath-tlskit",
  "pemkit",
  "tlskit",
  "tlskit-io",
- "x509kit",
-]
-
-[[package]]
-name = "certpath-tlskit"
-version = "0.1.0"
-dependencies = [
- "certpath",
- "tlskit",
+ "tlskit-pki",
  "x509kit",
 ]
 
@@ -90,7 +81,6 @@ version = "0.1.0"
 dependencies = [
  "certpath",
  "certpath-cli",
- "certpath-tlskit",
  "cryptokit 0.2.0",
  "dnskit",
  "mxkit",

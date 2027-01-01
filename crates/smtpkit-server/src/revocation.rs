@@ -17,7 +17,7 @@ use certpath::{CertView, Inputs, MissingInfo, Reason, TrustAnchor};
 use certpath_cli::fetch::check::{Event, FetchOptions, fetch_and_check};
 use certpath_cli::fetch::crl::{CrlCache, CrlPolicy};
 use certpath_cli::fetch::http::{Client, Config, Limits};
-use certpath_tlskit::{TlskitDigests, TlskitVerifier};
+use tlskit_pki::verifier::{TlskitDigests, TlskitVerifier};
 
 use crate::policy::Revocation;
 use crate::verify::{Accepted, Judged};

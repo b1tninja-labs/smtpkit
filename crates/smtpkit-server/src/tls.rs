@@ -147,13 +147,9 @@ impl Identity {
     /// A description that holds no key material.
     pub fn session(&self) -> Result<Session, &'static str> {
         let (signer13, signer12) = signers(&self.key_pem)?;
-        let tls13 = ServerTls13::new(
-            tls13_server::ServerConfig {
-                certificate_chain: self.chain.clone(),
-                ..tls13_server::ServerConfig::default()
-            },
-            signer13,
-        );
+        let mut config13 = tls13_server::ServerConfig::default();
+        config13.certificate_chain.clone_from(&self.chain);
+        let tls13 = ServerTls13::new(config13, signer13);
         let tls12 = tls12_server::ServerConfig::new(vec![tls12_server::Credential::ecdhe(
             self.chain.clone(),
             signer12,

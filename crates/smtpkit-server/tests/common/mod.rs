@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
-use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::auth::{Authenticator, Proof, ServerAuth, Verdict};
 use tlskit::tls::{Client, ConfigBuilder, Event};
 use tlskit_io::random;
 
@@ -21,7 +21,8 @@ struct AcceptAll;
 
 impl Authenticator for AcceptAll {
     fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> Verdict {
-        Verdict::Accept
+        // The test client trusts every peer.
+        Verdict::Accept(Proof::dangerously_assume_signature_verified())
     }
 }
 
@@ -58,10 +59,8 @@ pub struct Secured {
 
 impl Secured {
     pub fn new(stream: TcpStream) -> Self {
-        let config = ConfigBuilder {
-            server_name: Some("mx.example.org".into()),
-            ..ConfigBuilder::default()
-        };
+        let mut config = ConfigBuilder::default();
+        config.server_name = Some("mx.example.org".into());
         let client = Client::new(config.build().unwrap(), random::boxed(), AcceptAll).unwrap();
         let mut secured = Self {
             stream,

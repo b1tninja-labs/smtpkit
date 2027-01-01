@@ -20,13 +20,13 @@ use certpath::hostname::{self, Options, Reference};
 use certpath::path_build::{self, Limits};
 use certpath::revocation::AssumeNotRevoked;
 use certpath::{CertView, Inputs, Purpose, TrustAnchor, validate};
-use certpath_tlskit::TlskitVerifier;
 use cryptokit::sha2::{sha256, sha512};
 use smtpkit_resolver::Tlsa;
-use tlskit::auth::{Authenticator, ServerAuth, Verdict};
+use tlskit::auth::{Authenticator, Proof, ServerAuth, Verdict};
 use tlskit::tls::ConfigBuilder;
 use tlskit::{Alert, sigverify};
 use tlskit_io::random;
+use tlskit_pki::verifier::TlskitVerifier;
 use tlskit_pki::{pem, spki};
 
 use crate::dane::{DANE_EE, DANE_TA, Dane};
@@ -109,10 +109,8 @@ pub(crate) fn client(
     dane: Option<&Arc<Dane>>,
 ) -> Result<tlskit::tls::Client<Verifier>, String> {
     // An address is not sent as a server name.
-    let config = ConfigBuilder {
-        server_name: name.parse::<IpAddr>().is_err().then(|| name.to_owned()),
-        ..ConfigBuilder::default()
-    };
+    let mut config = ConfigBuilder::default();
+    config.server_name = name.parse::<IpAddr>().is_err().then(|| name.to_owned());
     let config = config.build().map_err(|e| format!("TLS: {e}"))?;
     let verifier = Verifier::new(anchors.clone(), name, Arc::clone(judged), lenient);
     let verifier = match dane {
@@ -152,7 +150,7 @@ impl Verifier {
         self
     }
 
-    fn judge(&self, auth: &ServerAuth<'_>, now: SystemTime) -> Result<Accepted, Alert> {
+    fn judge(&self, auth: &ServerAuth<'_>, now: SystemTime) -> Result<(Accepted, Proof), Alert> {
         if auth.certificates.is_empty() || auth.certificates.len() > MAX_CHAIN {
             return Err(Alert::BadCertificate);
         }
@@ -163,15 +161,15 @@ impl Verifier {
             }
             Some(dane) => associated(auth, now, dane)?,
         };
-        signed(auth)?;
-        Ok(accepted)
+        let proof = signed(auth)?;
+        Ok((accepted, proof))
     }
 }
 
 /// Whether the key of the server's certificate signed this handshake.
-fn signed(auth: &ServerAuth<'_>) -> Result<(), Alert> {
-    let key =
-        spki::public_key_of_certificate(auth.certificates[0]).map_err(|_| Alert::BadCertificate)?;
+fn signed(auth: &ServerAuth<'_>) -> Result<Proof, Alert> {
+    let leaf = auth.certificates.first().ok_or(Alert::BadCertificate)?;
+    let key = spki::public_key_of_certificate(leaf).map_err(|_| Alert::BadCertificate)?;
     if !key.admits_scheme(auth.scheme) {
         return Err(Alert::IllegalParameter);
     }
@@ -316,9 +314,16 @@ impl Authenticator for Verifier {
     fn authenticate_server(&mut self, auth: &ServerAuth<'_>) -> Verdict {
         let judged = self.judge(auth, SystemTime::now());
         let mut kept = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
-        let verdict = match &judged {
-            Err(alert) if !self.lenient => Verdict::Reject(*alert),
-            _ => Verdict::Accept,
+        let (judged, verdict) = match judged {
+            Ok((accepted, proof)) => (Ok(accepted), Verdict::Accept(proof)),
+            Err(alert) if !self.lenient => (Err(alert), Verdict::Reject(alert)),
+            // Opportunistic TLS goes on whatever was found. A signature that does verify is handed over as such; only
+            // here, where the judgement asks for nothing, is one assumed.
+            Err(alert) => {
+                let proof =
+                    signed(auth).unwrap_or_else(|_| Proof::dangerously_assume_signature_verified());
+                (Err(alert), Verdict::Accept(proof))
+            }
         };
         *kept = Some(judged);
         verdict
